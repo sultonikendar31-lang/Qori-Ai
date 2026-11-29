@@ -3722,7 +3722,9 @@ LOGIN_LOGO_SVG = (
 
 
 def render_login():
-    bg_login = asset_b64("login-bg-portrait.jpeg")
+    bg_login = "data:image/jpeg;base64," + base64.b64encode(
+        (BASE_DIR / "login-bg-portrait.jpeg").read_bytes()
+    ).decode("ascii")
     st.markdown(
         "<style>"
         "@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap');"
