@@ -11,9 +11,11 @@ import json
 import os
 import random
 import re
+import secrets
 import time
 import urllib.error
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -54,21 +56,11 @@ def kredensial(nama: str) -> str:
 
 OPENAI_API_KEY = kredensial("OPENAI_API_KEY")
 DATA_DIR = BASE_DIR / "data"
-STORE = DATA_DIR / "qori.json"
 ASSETS = BASE_DIR / "assets"
-USERS_FILE = DATA_DIR / "users.json"
-NILAI_FILE = DATA_DIR / "nilai.json"
-PENGUMUMAN_FILE = DATA_DIR / "pengumuman.json"
-NOTIF_FILE = DATA_DIR / "notifikasi.json"
 FOTO_DIR = ASSETS / "profile_pics"
 MATERI_FILE = DATA_DIR / "materi.json"
 SOAL_FILE = DATA_DIR / "soal.json"
-SETTINGS_FILE = DATA_DIR / "settings.json"
-IZIN_FILE = DATA_DIR / "permintaan_izin.json"
-CHAT_AI_FILE = DATA_DIR / "chat_ai.json"
-KURIKULUM_FILE = DATA_DIR / "materi_kurikulum.json"
 MATERI_ASSET_DIR = ASSETS / "materi"
-LEADERBOARD_FILE = DATA_DIR / "leaderboard.json"
 
 
 def asset_b64(nama: str) -> str:
@@ -81,6 +73,31 @@ def asset_b64(nama: str) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode()
 
 
+def _aset_data(rel):
+    rel = str(rel or "").strip()
+    if not rel:
+        return None
+    remote = (st.session_state.get("_asset_supabase") or {}).get(rel)
+    if remote:
+        try:
+            header, content = remote.split(",", 1)
+            mime = header[5:].split(";", 1)[0]
+            return base64.b64decode(content), mime, Path(rel).name
+        except (ValueError, TypeError):
+            return None
+    path = ASSETS / rel
+    try:
+        path.resolve().relative_to(ASSETS.resolve())
+    except ValueError:
+        return None
+    if not path.exists():
+        return None
+    mime = {".pdf": "application/pdf", ".mp3": "audio/mpeg",
+            ".wav": "audio/wav", ".png": "image/png"}.get(
+                path.suffix.lower(), "image/jpeg")
+    return path.read_bytes(), mime, path.name
+
+
 def foto_data_uri(foto) -> str:
     if not foto or not foto.get("data"):
         return ""
@@ -89,6 +106,7 @@ def foto_data_uri(foto) -> str:
 
 BATAS_TUNTAS = 75
 MAX_LEVEL = 6
+AUTOSAVE_RPC_TIMEOUT = 2
 XP_PER_LEVEL = 200
 MODE_LIST = ["Iqro'", "Tahsin", "Tahfidz"]
 MODE_COLOR = {"Iqro'": "#08ae7c", "Tahsin": "#1677e8", "Tahfidz": "#9145dc"}
@@ -97,6 +115,11 @@ MODE_DESKRIPSI = {
     "Iqro'": "Latihan mengenal huruf hijaiyah, harakat, dan membaca bertahap tingkat Iqro' 1–6.",
     "Tahsin": "Latihan makharijul huruf, sifat huruf, hukum nun/mim sukun, mad, dan tajwid.",
     "Tahfidz": "Latihan hafalan dan muraja'ah melalui sambung ayat serta penguatan hafalan.",
+}
+UJIAN_MATERI = {
+    "Iqro'": [f"Iqro' {i}" for i in range(1, 7)],
+    "Tahsin": ["Makhraj", "Nun Sukun", "Mad", "Qalqalah", "Mim Sukun", "Waqaf"],
+    "Tahfidz": ["Al-Fatihah", "An-Nas", "Al-Falaq", "Al-Ikhlas", "Al-Mulk"],
 }
 
 PENGELOLA = {}
@@ -965,42 +988,6 @@ st.set_page_config(
     initial_sidebar_state="auto",
 )
 
-# --- AUTOSAVE PENGATURAN: muat dari disk agar tetap setelah refresh ---
-AUTOSAVE_FILE = BASE_DIR / "pengaturan_qori.json"
-
-
-def _baca_autosave() -> dict:
-    try:
-        with open(AUTOSAVE_FILE, "r", encoding="utf-8") as f:
-            isi = json.load(f)
-        return isi if isinstance(isi, dict) else {}
-    except Exception:
-        return {}
-
-
-_DISK_CFG = _baca_autosave()
-if _DISK_CFG:
-    st.session_state.setdefault("data_tersimpan", _DISK_CFG)
-    for _kunci, _field in (
-        ("set_nama", "nama"),
-        ("set_lembaga", "sekolah"),
-        ("set_suara", "qori"),
-        ("set_mode", "level"),
-        ("set_iqro", "level_iqro"),
-        ("set_target", "target"),
-        ("set_reminder", "notifikasi"),
-        ("set_huruf", "huruf"),
-        ("set_kecepatan", "kecepatan"),
-        ("set_autoplay", "autoplay"),
-        ("set_tajwid", "tajwid"),
-        ("set_notif_leader", "notif_leader"),
-    ):
-        _nilai = _DISK_CFG.get(_field)
-        if _nilai in (None, ""):
-            continue
-        if _kunci == "set_suara" and _nilai not in QORI_LIST:
-            continue
-        st.session_state.setdefault(_kunci, _nilai)
 
 # --- TEMA & BAHASA GLOBAL ---
 _BAHASA_OPSI = ["Bahasa Indonesia", "English", "العربية (Arab)"]
@@ -1012,13 +999,11 @@ if _MENU_AWAL == "Pengaturan":
     if st.session_state.get("tema_aplikasi") not in _TEMA_OPSI:
         st.session_state["tema_aplikasi"] = next(
             (v for v in (_MIRROR_TAMPILAN.get("tema"),
-                         _DISK_CFG.get("tema"),
                          _CFG_AWAL.get("tema_aplikasi"), "Terang")
              if v in _TEMA_OPSI), "Terang")
     if st.session_state.get("bahasa_aplikasi") not in _BAHASA_OPSI:
         st.session_state["bahasa_aplikasi"] = next(
             (v for v in (_MIRROR_TAMPILAN.get("bahasa"),
-                         _DISK_CFG.get("bahasa"),
                          _CFG_AWAL.get("bahasa_aplikasi"), "Bahasa Indonesia")
              if v in _BAHASA_OPSI), "Bahasa Indonesia")
     tema = st.session_state["tema_aplikasi"]
@@ -1030,12 +1015,10 @@ else:
     st.session_state.pop("bahasa_aplikasi", None)
     tema = next(
         (v for v in (_MIRROR_TAMPILAN.get("tema"),
-                     _DISK_CFG.get("tema"),
                      _CFG_AWAL.get("tema_aplikasi"), "Terang")
          if v in _TEMA_OPSI), "Terang")
     bahasa = next(
         (v for v in (_MIRROR_TAMPILAN.get("bahasa"),
-                     _DISK_CFG.get("bahasa"),
                      _CFG_AWAL.get("bahasa_aplikasi"), "Bahasa Indonesia")
          if v in _BAHASA_OPSI), "Bahasa Indonesia")
 
@@ -1056,7 +1039,7 @@ st.session_state["T"] = T
 # --- AUTOSAVE PENGATURAN GLOBAL ---
 def _kumpulkan_pengaturan() -> dict:
     mirror = st.session_state.get("_tampilan_aktif", {}) or {}
-    sebelumnya = st.session_state.get("data_tersimpan") or _DISK_CFG or {}
+    sebelumnya = st.session_state.get("data_tersimpan") or {}
     qori = st.session_state.get("set_suara")
     if qori not in QORI_LIST:
         qori = sebelumnya.get("qori")
@@ -1070,9 +1053,19 @@ def _kumpulkan_pengaturan() -> dict:
         (v for v in (st.session_state.get("bahasa_aplikasi"), mirror.get("bahasa"),
                      sebelumnya.get("bahasa"), bahasa)
          if v in _BAHASA_OPSI), "Bahasa Indonesia")
+    jam = st.session_state.get("set_jam_input") or sebelumnya.get("jam_pengingat") or "19:00"
+    if hasattr(jam, "strftime"):
+        jam = jam.strftime("%H:%M")
+    else:
+        jam = str(jam)[:5]
     return {
-        "nama": st.session_state.get("set_nama") or sebelumnya.get("nama") or "Kendar Sultoni",
-        "sekolah": st.session_state.get("set_lembaga") or sebelumnya.get("sekolah") or "TPQ Nurul Ilmi",
+        "nama": (st.session_state.get("set_nama")
+                 or st.session_state.get("data", {}).get("profil", {}).get("nama")
+                 or st.session_state.get("user_name") or sebelumnya.get("nama") or ""),
+        "sekolah": (st.session_state["set_lembaga"] if "set_lembaga" in st.session_state
+                    else sebelumnya.get("sekolah") or ""),
+        "email": (st.session_state["set_email"] if "set_email" in st.session_state
+                  else sebelumnya.get("email") or ""),
         "qori": qori,
         "tema": tema_aktif,
         "bahasa": bahasa_aktif,
@@ -1080,6 +1073,7 @@ def _kumpulkan_pengaturan() -> dict:
         "level_iqro": st.session_state.get("set_iqro") or sebelumnya.get("level_iqro") or "Iqro' 3",
         "target": st.session_state.get("set_target", sebelumnya.get("target", 30)),
         "notifikasi": bool(st.session_state.get("set_reminder", sebelumnya.get("notifikasi", True))),
+        "jam_pengingat": jam,
         "huruf": st.session_state.get("set_huruf") or sebelumnya.get("huruf") or "Sedang",
         "kecepatan": st.session_state.get("set_kecepatan") or sebelumnya.get("kecepatan") or "Normal (1x)",
         "autoplay": bool(st.session_state.get("set_autoplay", sebelumnya.get("autoplay", True))),
@@ -1089,31 +1083,11 @@ def _kumpulkan_pengaturan() -> dict:
     }
 
 
-def autosave_pengaturan():
-    data = _kumpulkan_pengaturan()
-    data["terakhir_disimpan"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    st.session_state["data_tersimpan"] = data
-    sukses, error = save_settings_supabase(data)
-    st.session_state["_settings_supabase_ok"] = sukses
-    if error:
-        st.session_state["_settings_supabase_error"] = error
-    else:
-        st.session_state.pop("_settings_supabase_error", None)
-    try:
-        AUTOSAVE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                 encoding="utf-8")
-    except Exception:
-        pass
-    st.session_state["_sig_autosave"] = json.dumps(
-        _kumpulkan_pengaturan(), sort_keys=True, default=str)
-    return data
-
-
 def qori_terpilih() -> str:
     pilihan = st.session_state.get("set_suara")
     if pilihan in QORI_LIST:
         return pilihan
-    pilihan = (st.session_state.get("data_tersimpan") or _DISK_CFG or {}).get("qori")
+    pilihan = (st.session_state.get("data_tersimpan") or {}).get("qori")
     return pilihan if pilihan in QORI_LIST else QORI_LIST[0]
 
 _CSS_TEMA = ""
@@ -1616,38 +1590,70 @@ def aku_super_admin() -> bool:
 
 
 def _muat_permintaan_izin() -> list:
-    if st.session_state.get("_izin_supabase_ok"):
-        daftar = st.session_state.get("permintaan_izin", [])
-        return daftar if isinstance(daftar, list) else []
-    isi = _baca_json(IZIN_FILE, {"versi": 1, "permintaan": []})
-    daftar = isi.get("permintaan") if isinstance(isi, dict) else None
-    if not isinstance(daftar, list):
-        daftar = []
-    st.session_state["permintaan_izin"] = daftar
-    return daftar
+    daftar = st.session_state.get("permintaan_izin")
+    if isinstance(daftar, list):
+        return daftar
+    state = st.session_state.get("_qori_user_state") or {}
+    daftar = state.get("permissions") if isinstance(state, dict) else []
+    st.session_state["permintaan_izin"] = list(daftar) if isinstance(daftar, list) else []
+    return st.session_state["permintaan_izin"]
+
+
+def _antre_autosave_bersama(action: dict):
+    item = dict(action)
+    item.setdefault("action_id", secrets.token_hex(8))
+    item.setdefault("reset_action_id", str(st.session_state.get("_qori_reset_action_id") or ""))
+    if str(item.get("rpc") or "") in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
+        if not item.get("created_at"):
+            item["created_at"] = _timestamp_rpc()
+        item.setdefault("created_at_trusted", True)
+    if str(item.get("rpc") or "") == "qori_hasil_reset_save":
+        item["username"] = str(st.session_state.get("user_username") or "")
+    st.session_state.setdefault("_autosave_shared_actions", []).append(item)
+    return item
+
+
+def _normalisasi_aksi_hasil(action: dict) -> dict:
+    item = dict(action)
+    rpc = str(item.get("rpc") or "")
+    if rpc == "qori_hasil_save":
+        rpc = "qori_hasil_game_save"
+        item["rpc"] = rpc
+        item.setdefault("tipe", "game")
+    if rpc in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
+        if not item.get("autosave_key"):
+            dasar = {key: value for key, value in item.items()
+                     if key not in ("autosave_key", "action_id", "reset_action_id",
+                                    "created_at_trusted")}
+            item["autosave_key"] = hashlib.sha256(
+                json.dumps(dasar, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        if not item.get("created_at"):
+            item["created_at"] = _timestamp_rpc()
+        item.setdefault("created_at_trusted", False)
+    return item
+
+
+def _batalkan_autosave_bersama_gagal():
+    st.session_state["_autosave_failed_sig"] = json.dumps(
+        {"settings": _kumpulkan_pengaturan(), "state": _kumpulkan_state()},
+        sort_keys=True, default=str)
 
 
 def _simpan_permintaan_izin(daftar: list):
     st.session_state["permintaan_izin"] = daftar
-    _tulis_json(IZIN_FILE, {"versi": 1, "permintaan": daftar})
+    state = st.session_state.get("_qori_user_state")
+    if not isinstance(state, dict):
+        state = _state_default()
+        st.session_state["_qori_user_state"] = state
+    state["permissions"] = copy.deepcopy(daftar)
+    return autosave_supabase()
 
 
-def _pulihkan_tahap7_json():
-    peng = _baca_json(PENGUMUMAN_FILE, {})
-    notif = _baca_json(NOTIF_FILE, {})
-    izin = _baca_json(IZIN_FILE, {})
-    st.session_state.pengumuman = (
-        peng.get("pengumuman", []) if isinstance(peng, dict) else [])
-    st.session_state.notif = notif.get("notif", {}) if isinstance(notif, dict) else {}
-    st.session_state.notif_dilihat = {
-        k: set(v) for k, v in (notif.get("dilihat") or {}).items()
-    } if isinstance(notif, dict) else {}
-    st.session_state.notif_dihapus = {
-        k: set(v) for k, v in (notif.get("notif_dihapus") or {}).items()
-    } if isinstance(notif, dict) else {}
-    st.session_state.notif_seq = int(notif.get("seq", 0) or 0) if isinstance(notif, dict) else 0
-    daftar = izin.get("permintaan", []) if isinstance(izin, dict) else []
-    st.session_state.permintaan_izin = daftar if isinstance(daftar, list) else []
+def _pulihkan_permintaan_izin(daftar: list):
+    st.session_state["permintaan_izin"] = copy.deepcopy(daftar)
+    state = st.session_state.get("_qori_user_state")
+    if isinstance(state, dict):
+        state["permissions"] = copy.deepcopy(daftar)
 
 
 def _izin_aktif(nama: str | None = None) -> bool:
@@ -1696,9 +1702,11 @@ def _batas_izin_teks(p: dict) -> str:
 
 
 def kirim_permintaan_izin(aksi: str, alasan: str):
-    daftar = _muat_permintaan_izin()
+    daftar = copy.deepcopy(_muat_permintaan_izin())
+    item_id = f"iz{secrets.token_hex(12)}"
     daftar.insert(0, {
-        "id": f"iz{int(datetime.now().timestamp() * 1000)}",
+        "id": item_id,
+        "local_id": item_id,
         "username": _username_pengelola(),
         "nama": st.session_state.get("user_name") or rapikan_nama(_username_pengelola()),
         "aksi": aksi,
@@ -1707,7 +1715,15 @@ def kirim_permintaan_izin(aksi: str, alasan: str):
         "status": "menunggu",
         "berlaku_hingga": "",
     })
-    _simpan_permintaan_izin(daftar)
+    _antre_autosave_bersama({
+        "rpc": "qori_izin_request_save", "local_id": item_id,
+        "aksi": aksi, "alasan": alasan,
+    })
+    hasil = _simpan_permintaan_izin(daftar)
+    if not hasil.get("ok") and not hasil.get("shared_committed"):
+        _pulihkan_permintaan_izin(daftar[1:])
+        _batalkan_autosave_bersama_gagal()
+    return hasil
 
 
 def form_minta_izin(konteks: str):
@@ -1722,6 +1738,9 @@ def form_minta_izin(konteks: str):
     pesan = st.session_state.pop(f"_izin_info_{konteks}", None)
     if pesan:
         st.success(pesan)
+    error_izin = st.session_state.pop(f"_izin_error_{konteks}", None)
+    if error_izin:
+        st.error(error_izin)
     if terakhir and terakhir.get("status") == "menunggu":
         st.info("📨 Permintaan izin Anda masih menunggu persetujuan Pengelola 1: "
                 + str(terakhir.get("aksi") or "-"))
@@ -1738,25 +1757,27 @@ def form_minta_izin(konteks: str):
             if not apa.strip():
                 st.warning("Isi dulu bagian 'Mau ubah apa?'.")
             else:
-                kirim_permintaan_izin(apa.strip(), alasan.strip())
-                st.session_state[f"_izin_info_{konteks}"] = (
-                    "✅ Permintaan izin terkirim. Menunggu persetujuan "
-                    "Pengelola 1 (Kendar Sultoni).")
+                hasil = kirim_permintaan_izin(apa.strip(), alasan.strip())
+                if hasil.get("ok"):
+                    st.session_state[f"_izin_info_{konteks}"] = (
+                        "✅ Permintaan izin terkirim. Menunggu persetujuan "
+                        "Pengelola 1 (Kendar Sultoni).")
+                else:
+                    st.session_state[f"_izin_error_{konteks}"] = (
+                        "Gagal Tersimpan: " + str(hasil.get("error") or "Supabase tidak tersedia."))
                 st.rerun()
 
 
 def data_awal():
-    kelas_opsi = KELAS_OPSI
-    siswa = [
-        {"nama": rapikan_nama(nama), "program": program, "kelas": kelas_opsi[i % len(kelas_opsi)]}
-        for i, (nama, program) in enumerate(SISWA_AWAL)
-    ]
     return {
         "profil": {"nama": "", "peran": "", "target": 15},
-        "progress": {"Iqro'": {"xp": 0}, "Tahsin": {"xp": 0}, "Tahfidz": {"xp": 0}},
+        "progress": {mode: {"xp": 0, "level": 1, "halaman": 1,
+                            "skor_terakhir": None, "jumlah_percobaan": 0,
+                            "materi_selesai": []}
+                     for mode in MODE_LIST},
         "hasil": [],
         "papan": {},
-        "siswa": siswa,
+        "siswa": [],
     }
 
 
@@ -1768,12 +1789,6 @@ def _baca_json(path: Path, default):
     except (json.JSONDecodeError, OSError):
         pass
     return default
-
-
-def _tulis_json(path: Path, isi):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(isi, f, ensure_ascii=False, indent=2)
 
 
 def _slug_nama(nama: str) -> str:
@@ -1794,80 +1809,10 @@ def _hapus_berkas_foto(nama: str, kecuali: str | None = None):
 def _pastikan_berkas_data():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     FOTO_DIR.mkdir(parents=True, exist_ok=True)
-    bawaan = {
-        USERS_FILE: {"siswa": [], "papan": {}, "foto": {}, "login_pertama": []},
-        NILAI_FILE: {"hasil": []},
-        PENGUMUMAN_FILE: {"pengumuman": []},
-        NOTIF_FILE: {"notif": {}, "dilihat": {}, "seq": 0},
-        MATERI_FILE: {"versi": 1, "materi": {}},
-        SOAL_FILE: {"versi": 1, "banks": {}},
-        SETTINGS_FILE: {"versi": 1, "terakhir_simpan": ""},
-        IZIN_FILE: {"versi": 1, "permintaan": []},
-    }
-    for path, isi in bawaan.items():
-        if not path.exists():
-            _tulis_json(path, isi)
 
 
-def _tulis_semua(data):
-    foto_map = {}
-    for nama, f in st.session_state.get("foto_profil", {}).items():
-        if not f or not f.get("data"):
-            continue
-        ext = "png" if "png" in str(f.get("mime") or "png") else "jpg"
-        FOTO_DIR.mkdir(parents=True, exist_ok=True)
-        berkas = f"{_slug_nama(nama)}.{ext}"
-        (FOTO_DIR / berkas).write_bytes(f["data"])
-        foto_map[nama] = f"profile_pics/{berkas}"
-
-    users_lama = _baca_json(USERS_FILE, {})
-    if not isinstance(users_lama, dict):
-        users_lama = {}
-    if st.session_state.get("supabase_session_token"):
-        nama_aktif = st.session_state.get("user_name") or data.get("profil", {}).get("nama", "")
-        st.session_state["_foto_profil_aktif"] = (
-            foto_map.get(nama_aktif) or data.get("profil", {}).get("foto") or "")
-        sukses_users, err_users = save_users_supabase()
-        sukses_progress, err_progress = save_progress_supabase()
-        if sukses_users and sukses_progress:
-            st.session_state.pop("supabase_users_error", None)
-        else:
-            st.session_state["supabase_users_error"] = (
-                err_users or err_progress or "Supabase gagal menyimpan akun/profil/progres.")
-
-    users_baru = dict(users_lama)
-    users_baru.update({
-        "versi": 1,
-        "siswa": users_lama.get("siswa", data.get("siswa", [])),
-        "papan": data.get("papan", {}),
-        "foto": foto_map,
-        "login_pertama": sorted(st.session_state.get("login_pertama", set())),
-        "nilai_mode": st.session_state.get("nilai_mode", "contoh"),
-    })
-    _tulis_json(USERS_FILE, users_baru)
-    _tulis_json(NILAI_FILE, {"versi": 1, "hasil": data.get("hasil", [])})
-    _tulis_json(PENGUMUMAN_FILE, {
-        "versi": 1, "pengumuman": st.session_state.get("pengumuman", []),
-    })
-    _tulis_json(NOTIF_FILE, {
-        "versi": 1,
-        "notif": st.session_state.get("notif", {}),
-        "dilihat": {k: sorted(v) for k, v in
-                    st.session_state.get("notif_dilihat", {}).items()},
-        "notif_dihapus": {k: sorted(v) for k, v in
-                          st.session_state.get("notif_dihapus", {}).items()},
-        "seq": st.session_state.get("notif_seq", 0),
-    })
-    materi_cadangan = st.session_state.get("_materi_json_cadangan", MATERI)
-    _tulis_json(MATERI_FILE, {
-        "versi": 1,
-        "materi": {m: {str(lvl): html for lvl, html in levels.items()}
-                   for m, levels in materi_cadangan.items()},
-    })
-    _tulis_json(SOAL_FILE, {"versi": 1, "banks": BANKS})
-    cap_waktu = datetime.now().strftime("%d/%m/%Y %H:%M")
-    st.session_state["terakhir_simpan"] = cap_waktu
-    _tulis_json(SETTINGS_FILE, {"versi": 1, "terakhir_simpan": cap_waktu})
+def _tulis_semua(_data=None):
+    return autosave_supabase()
 
 
 def _muat_pengelola():
@@ -1884,24 +1829,8 @@ def _muat_pengelola():
 
 def load_all_data():
     _pastikan_berkas_data()
-    lama = _baca_json(STORE, {})
-    users = _baca_json(USERS_FILE, {})
-    nilai = _baca_json(NILAI_FILE, {})
-    peng = _baca_json(PENGUMUMAN_FILE, {})
-    notif = _baca_json(NOTIF_FILE, {})
     materi = _baca_json(MATERI_FILE, {})
     soal = _baca_json(SOAL_FILE, {})
-    settings = _baca_json(SETTINGS_FILE, {})
-
-    data = data_awal()
-    data["siswa"] = users.get("siswa") or lama.get("siswa") or data["siswa"]
-    data["papan"] = users.get("papan") if "papan" in users else (lama.get("papan") or {})
-    if nilai.get("versi"):
-        data["hasil"] = nilai.get("hasil", [])
-    elif lama.get("hasil"):
-        data["hasil"] = lama["hasil"]
-    for i, s in enumerate(data.get("siswa", [])):
-        s.setdefault("kelas", KELAS_OPSI[i % len(KELAS_OPSI)])
 
     for mode, levels in (materi.get("materi") or {}).items():
         if mode in MATERI:
@@ -1914,57 +1843,63 @@ def load_all_data():
         if mode in BANKS and isinstance(bank, list) and bank:
             BANKS[mode] = bank
 
-    st.session_state.pengumuman = peng.get("pengumuman", [])
-    st.session_state.notif = notif.get("notif", {})
-    st.session_state.notif_dilihat = {
-        k: set(v) for k, v in (notif.get("dilihat") or {}).items()
-    }
-    st.session_state.notif_dihapus = {
-        k: set(v) for k, v in (notif.get("notif_dihapus") or {}).items()
-    }
-    st.session_state.notif_seq = int(notif.get("seq", 0) or 0)
-    st.session_state.login_pertama = set(users.get("login_pertama", []))
-    st.session_state.nilai_mode = users.get("nilai_mode") or "contoh"
-    st.session_state.mode_pengelola = ("Contoh" if st.session_state.nilai_mode == "contoh"
-                                       else "Asli")
+    st.session_state.pengumuman = []
+    st.session_state.notif = {}
+    st.session_state.notif_dilihat = {}
+    st.session_state.notif_dihapus = {}
+    st.session_state.notif_seq = 0
+    st.session_state.login_pertama = set()
+    st.session_state.nilai_mode = "contoh"
+    st.session_state.mode_pengelola = "Contoh"
     st.session_state.login_baru = []
     st.session_state.peringkat_terakhir = {}
-    st.session_state.terakhir_simpan = settings.get("terakhir_simpan") or ""
-
-    foto = {}
-    for nama, rel in (users.get("foto") or {}).items():
-        path = ASSETS / str(rel)
-        if path.exists():
-            mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-            foto[nama] = {"data": path.read_bytes(), "mime": mime, "path": str(path)}
-    st.session_state.foto_profil = foto
-
-    if (not users.get("versi") or not nilai.get("versi")
-            or not materi.get("materi") or not soal.get("banks")):
-        _tulis_semua(data)
-    return data
+    st.session_state.terakhir_simpan = ""
+    st.session_state.foto_profil = {}
+    return data_awal()
 
 
 def save_all_data():
-    _tulis_semua(st.session_state.data)
+    return autosave_supabase()
+
+
+def _terapkan_materi_personal():
+    dasar = st.session_state.get("_materi_dasar")
+    if isinstance(dasar, dict):
+        MATERI.clear()
+        MATERI.update(copy.deepcopy(dasar))
+    state = st.session_state.get("_qori_user_state") or {}
+    materials = state.get("materials") or {}
+    if not isinstance(materials, dict):
+        return
+    for key, content in materials.items():
+        try:
+            mode, level_text = str(key).split("|", 1)
+            level = int(level_text)
+        except (TypeError, ValueError):
+            continue
+        if mode not in MODE_LIST or not 1 <= level <= MAX_LEVEL or not isinstance(content, str):
+            continue
+        MATERI.setdefault(mode, {})[level] = content
 
 
 def _segarkan_materi():
-    """Muat materi tersimpan setiap rerun agar tambahan AI tidak hilang."""
-    if st.session_state.get("_materi_level_supabase_ok"):
-        return
-    tersimpan = _baca_json(MATERI_FILE, {})
-    levels = tersimpan.get("materi") if isinstance(tersimpan, dict) else None
-    if not isinstance(levels, dict):
-        return
-    for mode, isi_level in levels.items():
-        if mode not in MATERI or not isinstance(isi_level, dict):
-            continue
-        for lvl, isi in isi_level.items():
-            try:
-                MATERI[mode][int(lvl)] = isi
-            except (ValueError, TypeError):
-                continue
+    dasar = st.session_state.get("_materi_dasar")
+    if isinstance(dasar, dict):
+        MATERI.clear()
+        MATERI.update(copy.deepcopy(dasar))
+    else:
+        tersimpan = _baca_json(MATERI_FILE, {})
+        levels = tersimpan.get("materi") if isinstance(tersimpan, dict) else None
+        if isinstance(levels, dict):
+            for mode, isi_level in levels.items():
+                if mode not in MATERI or not isinstance(isi_level, dict):
+                    continue
+                for lvl, isi in isi_level.items():
+                    try:
+                        MATERI[mode][int(lvl)] = isi
+                    except (ValueError, TypeError):
+                        continue
+    _terapkan_materi_personal()
 
 
 def _pulihkan_konten_json():
@@ -2064,17 +1999,10 @@ def get_supabase_client():
 
 
 def _rpc_users(nama: str, payload: dict):
-    client, error = get_supabase_client()
-    if error:
-        return None, error
-    try:
-        result = client.rpc(nama, payload).execute()
-        return result.data, None
-    except Exception as exc:
-        return None, f"RPC {nama} gagal: {exc}"
+    return _rpc_konten(nama, payload)
 
 
-def _rpc_konten(nama: str, payload: dict):
+def _rpc_konten(nama: str, payload: dict, timeout: int = 30):
     url = kredensial("SUPABASE_URL")
     key = kredensial("SUPABASE_KEY") or kredensial("SUPABASE_ANON_KEY")
     if not url or not key:
@@ -2092,7 +2020,7 @@ def _rpc_konten(nama: str, payload: dict):
     )
     try:
         opener = build_opener(ProxyHandler({}))
-        with opener.open(request, timeout=30) as response:
+        with opener.open(request, timeout=timeout) as response:
             body = response.read().decode("utf-8")
             return json.loads(body) if body else None, None
     except urllib.error.HTTPError as exc:
@@ -2106,17 +2034,989 @@ def _rpc_konten(nama: str, payload: dict):
         return None, f"RPC {nama} gagal: {exc}"
 
 
-def save_settings_supabase(data: dict):
+def _int_aman(value, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+def _serializable_state(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _serializable_state(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_serializable_state(item) for item in value]
+    return value
+
+
+def _datetime_state(value):
+    if isinstance(value, datetime):
+        return value
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
+
+
+def _tanggal_seed(value):
+    parsed = _datetime_state(value)
+    return (parsed or datetime.now()).strftime("%Y-%m-%d")
+
+
+def _quiz_penyimpanan(quiz):
+    if not isinstance(quiz, dict):
+        return None
+    hasil = copy.deepcopy(quiz)
+    if not hasil.get("judul"):
+        hasil.pop("soal", None)
+        hasil["level_awal"] = _int_aman(hasil.get("level_awal", hasil.get("level")), 1)
+        hasil["seed_date"] = _tanggal_seed(hasil.get("seed_date") or hasil.get("mulai"))
+    return _serializable_state(hasil)
+
+
+def _ujian_penyimpanan(ujian):
+    if not isinstance(ujian, dict):
+        return None
+    hasil = copy.deepcopy(ujian)
+    hasil.pop("soal", None)
+    hasil["seed_date"] = _tanggal_seed(hasil.get("seed_date") or hasil.get("mulai"))
+    return _serializable_state(hasil)
+
+
+def _state_default() -> dict:
+    return {
+        "schema_version": 3,
+        "profile": {"username": "", "level": "", "avatar": ""},
+        "progress": {
+            mode: {"xp": 0, "level": 1, "halaman": 1, "skor_terakhir": None,
+                   "jumlah_percobaan": 0, "materi_selesai": []}
+            for mode in MODE_LIST
+        },
+        "tahfidz": {"surah": "", "ayat": 1, "hafalan": 0},
+        "streak": {"current": 0, "longest": 0, "last_active_date": ""},
+        "badges": [],
+        "favorites": {"mode": "", "materi": []},
+        "notes": [],
+        "permissions": [],
+        "curriculum": {"selesai": [], "dipelajari": [], "custom": []},
+        "communications": {"pengumuman": [], "notifications": [], "read": [], "deleted": []},
+        "ui": {"mode_pengelola": "Contoh", "nilai_mode": "contoh", "menu": "Dashboard"},
+        "ai": {"conversations": [], "active": "", "deleted": [],
+               "kuis": None, "kuis_hasil": None},
+        "sessions": {"quiz": None, "mini": None, "ujian": None, "ujian_ai": {}},
+        "materials": {},
+    }
+
+
+def _profile_payload_supabase() -> dict:
+    profil = st.session_state.get("data", {}).get("profil", {})
+    target_value = (st.session_state["set_target"] if "set_target" in st.session_state
+                    else profil.get("target"))
+    email = (st.session_state["set_email"] if "set_email" in st.session_state
+             else profil.get("email"))
+    try:
+        target = int(target_value or 15)
+    except (TypeError, ValueError):
+        target = 15
+    return {
+        "p_token": st.session_state.get("supabase_session_token") or "",
+        "p_nama": profil.get("nama") or st.session_state.get("user_name") or "",
+        "p_email": email or "",
+        "p_foto": (st.session_state.get("_foto_profil_aktif")
+                   or profil.get("foto") or ""),
+        "p_target": target,
+    }
+
+
+def _progress_metadata(current) -> dict:
+    current = current if isinstance(current, dict) else {}
+    try:
+        xp = max(0, int(current.get("xp") or 0))
+    except (TypeError, ValueError):
+        xp = 0
+    return {
+        "xp": xp,
+        "level": max(1, min(MAX_LEVEL, _int_aman(current.get("level"), 1))),
+        "halaman": max(1, _int_aman(current.get("halaman"), 1)),
+        "skor_terakhir": current.get("skor_terakhir"),
+        "jumlah_percobaan": max(0, _int_aman(current.get("jumlah_percobaan"))),
+        "materi_selesai": [str(item) for item in current.get("materi_selesai") or []],
+    }
+
+
+def _progress_payload_supabase(state=None) -> dict:
+    progress = (state.get("progress") if isinstance(state, dict)
+                else st.session_state.get("data", {}).get("progress", {}))
+    payload = {}
+    for mode in MODE_LIST:
+        current = progress.get(mode) or {}
+        payload[mode] = {
+            **_progress_metadata(current),
+            "revision": max(0, _int_aman(current.get("revision"))),
+        }
+    return payload
+
+
+def _lencana_otomatis(state: dict) -> list[str]:
+    badges = {str(item) for item in state.get("badges", []) if str(item)}
+    streak = state.get("streak") or {}
+    try:
+        if int(streak.get("current") or 0) >= 7:
+            badges.add("Rajin 7 Hari")
+    except (TypeError, ValueError):
+        pass
+    for mode, progres in (state.get("progress") or {}).items():
+        try:
+            if int((progres or {}).get("level") or 0) >= MAX_LEVEL:
+                badges.add(f"Master {mode}")
+        except (TypeError, ValueError):
+            continue
+    return sorted(badges)
+
+
+def _tutup_sesi(kunci: str):
+    st.session_state.pop(kunci, None)
+    state = st.session_state.get("_qori_user_state")
+    if isinstance(state, dict):
+        sessions = state.setdefault("sessions", {})
+        sessions[kunci] = {} if kunci == "ujian_ai" else None
+
+
+def _kumpulkan_state() -> dict:
+    sebelumnya = st.session_state.get("_qori_user_state")
+    if not isinstance(sebelumnya, dict):
+        sebelumnya = (st.session_state.get("data_tersimpan") or {}).get("_qori_state")
+    state = copy.deepcopy(sebelumnya if isinstance(sebelumnya, dict) else _state_default())
+    for key, value in _state_default().items():
+        if key not in state:
+            state[key] = value
+    state["schema_version"] = 3
+
+    nama = st.session_state.get("user_name") or ""
+    username = (st.session_state.get("user_username")
+                or " ".join(nama.strip().lower().split()))
+    profil = st.session_state.get("data", {}).get("profil", {})
+    state["profile"] = {
+        "username": username,
+        "level": (st.session_state.get("pengelola_level")
+                  or level_pengelola() if st.session_state.get("user_role") == "Pengelola"
+                  else (st.session_state.get("data", {}).get("progress", {})
+                        .get(kelas_siswa() or "", {}).get("level", 1))),
+        "avatar": (st.session_state.get("_foto_profil_aktif")
+                   or profil.get("foto") or ""),
+    }
+
+    kurikulum = st.session_state.get("_kurikulum") or {}
+    selesai = [str(item) for item in (kurikulum.get("selesai") or {}).get(nama, [])]
+    dipelajari = [str(item) for item in (kurikulum.get("dipelajari") or {}).get(nama, [])]
+    ref = {str(item.get("id")): item for item in DAFTAR_MATERI}
+    for item in list(kurikulum.get("kustom") or []) + list(
+            st.session_state.get("_materi_supabase") or []):
+        if isinstance(item, dict) and item.get("id"):
+            ref[str(item["id"])] = item
+    mode_kategori = {"Iqro'": "Iqro'", "Tajwid": "Tahsin", "Tahfidz": "Tahfidz"}
+    progress = st.session_state.get("data", {}).get("progress", {})
+    observed = st.session_state.get("_qori_progress_observed")
+    if not isinstance(observed, dict):
+        observed = {}
+        st.session_state["_qori_progress_observed"] = observed
+    for mode in MODE_LIST:
+        current = progress.get(mode) or {}
+        xp = max(0, _int_aman(current.get("xp")))
+        level = max(1, min(MAX_LEVEL, _int_aman(current.get("level"), level_dari_xp(xp)[0])))
+        materi_selesai = []
+        for materi_id in selesai:
+            materi = ref.get(materi_id)
+            if materi and mode_kategori.get(str(materi.get("kategori") or "")) == mode:
+                materi_selesai.append(materi_id)
+        metadata = {
+            "xp": xp,
+            "level": level,
+            "halaman": max(1, _int_aman(current.get("halaman"), level)),
+            "skor_terakhir": current.get("skor_terakhir"),
+            "jumlah_percobaan": max(0, _int_aman(current.get("jumlah_percobaan"))),
+            "materi_selesai": materi_selesai,
+        }
+        previous = (state.get("progress") or {}).get(mode) or {}
+        known = observed.get(mode)
+        if not isinstance(known, dict):
+            known = {
+                "metadata": _progress_metadata(previous),
+                "revision": max(0, _int_aman(previous.get("revision"))),
+            }
+        revision = max(
+            max(0, _int_aman(previous.get("revision"))),
+            max(0, _int_aman(known.get("revision"))),
+        )
+        if known.get("metadata") != metadata:
+            revision = max(revision + 1, time.time_ns())
+        observed[mode] = {"metadata": metadata, "revision": revision}
+        state["progress"][mode] = {**metadata, "revision": revision}
+
+    siswa = next((s for s in st.session_state.get("data", {}).get("siswa", [])
+                  if rapikan_nama(str(s.get("nama") or "")).casefold() == nama.casefold()), {})
+    tahfidz_lama = state.get("tahfidz") or {}
+    state["tahfidz"] = {
+        "surah": tahfidz_lama.get("surah") or siswa.get("surah_terakhir") or "",
+        "ayat": max(1, _int_aman(tahfidz_lama.get("ayat"), 1)),
+        "hafalan": max(0, _int_aman(tahfidz_lama.get("hafalan"),
+                                    _int_aman(siswa.get("jumlah_hafalan")))),
+    }
+    state["curriculum"] = {
+        "selesai": selesai,
+        "dipelajari": dipelajari,
+        "custom": copy.deepcopy(kurikulum.get("kustom") or []),
+    }
+    favorites = state.get("favorites") if isinstance(state.get("favorites"), dict) else {}
+    state["favorites"] = {
+        "mode": st.session_state.get("set_mode") or favorites.get("mode") or "",
+        "materi": list(favorites.get("materi") or []),
+    }
+    state["notes"] = list(state.get("notes") or [])
+    state["permissions"] = copy.deepcopy(
+        st.session_state.get("permintaan_izin") or state.get("permissions") or [])
+    communications = state.get("communications")
+    if not isinstance(communications, dict):
+        communications = _state_default()["communications"]
+    nama_notif = str(st.session_state.get("user_name") or nama)
+    state["communications"] = {
+        "pengumuman": copy.deepcopy(st.session_state.get("pengumuman")
+                                    or communications.get("pengumuman") or []),
+        "notifications": copy.deepcopy(
+            (st.session_state.get("notif") or {}).get(nama_notif)
+            or communications.get("notifications") or []),
+        "read": sorted(st.session_state.get("notif_dilihat", {}).get(nama_notif, set())
+                       | set(communications.get("read") or [])),
+        "deleted": sorted(st.session_state.get("notif_dihapus", {}).get(nama_notif, set())
+                          | set(communications.get("deleted") or [])),
+    }
+    ui = state.get("ui") if isinstance(state.get("ui"), dict) else {}
+    state["ui"] = {
+        "mode_pengelola": (st.session_state.get("mode_pengelola")
+                           or ui.get("mode_pengelola") or "Contoh"),
+        "nilai_mode": (st.session_state.get("nilai_mode")
+                       or ui.get("nilai_mode") or "contoh"),
+        "menu": st.session_state.get("menu") or ui.get("menu") or "Dashboard",
+    }
+    state["streak"] = {
+        "current": max(0, _int_aman((state.get("streak") or {}).get("current"))),
+        "longest": max(0, _int_aman((state.get("streak") or {}).get("longest"))),
+        "last_active_date": str((state.get("streak") or {}).get("last_active_date") or ""),
+    }
+    state["badges"] = _lencana_otomatis(state)
+    ai = state.get("ai") if isinstance(state.get("ai"), dict) else {}
+    state["ai"] = {
+        "conversations": copy.deepcopy(st.session_state.get("ai_percakapan")
+                                       or ai.get("conversations") or []),
+        "active": st.session_state.get("ai_chat_aktif") or ai.get("active") or "",
+        "deleted": sorted(st.session_state.get("ai_dihapus")
+                          or set(ai.get("deleted") or [])),
+        "kuis": copy.deepcopy(st.session_state["ai_kuis"] if "ai_kuis" in st.session_state
+                              else ai.get("kuis")),
+        "kuis_hasil": (st.session_state.get("ai_kuis_hasil")
+                       if "ai_kuis_hasil" in st.session_state else ai.get("kuis_hasil")),
+    }
+    sessions = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
+    state["sessions"] = {
+        "quiz": _quiz_penyimpanan(st.session_state["quiz"] if "quiz" in st.session_state
+                                  else sessions.get("quiz")),
+        "mini": _serializable_state(copy.deepcopy(
+            st.session_state["mini"] if "mini" in st.session_state else sessions.get("mini"))),
+        "ujian": _ujian_penyimpanan(st.session_state["ujian"] if "ujian" in st.session_state
+                                    else sessions.get("ujian")),
+        "ujian_ai": copy.deepcopy(st.session_state["ujian_ai"] if "ujian_ai" in st.session_state
+                                  else sessions.get("ujian_ai") or {}),
+    }
+    return _serializable_state(state)
+
+
+def _gabung_percakapan(lama, baru):
+    peta = {}
+    for c in list(lama or []) + list(baru or []):
+        if not isinstance(c, dict) or not c.get("id"):
+            continue
+        if c["id"] not in peta:
+            peta[c["id"]] = {
+                **c,
+                "pesan": [dict(m) for m in c.get("pesan", []) if isinstance(m, dict)],
+            }
+            continue
+        target = peta[c["id"]]
+        for kunci in ("judul", "waktu", "mode"):
+            if c.get(kunci):
+                target[kunci] = c[kunci]
+        pesan = {m.get("id"): m for m in target["pesan"]}
+        for m in c.get("pesan", []):
+            if isinstance(m, dict) and m.get("id"):
+                pesan[m["id"]] = m
+        target["pesan"] = sorted(pesan.values(), key=lambda m: str(m.get("id", "")))
+    return sorted(peta.values(), key=lambda c: str(c.get("id", "")))
+
+
+def _terapkan_state_supabase(state: dict):
+    if not isinstance(state, dict):
+        return
+    st.session_state["_qori_user_state"] = copy.deepcopy(state)
+    progress = st.session_state.setdefault("data", {}).setdefault("progress", {})
+    progress_remote = st.session_state.get("_qori_progress_supabase") or {}
+    for mode in MODE_LIST:
+        remote = (state.get("progress") or {}).get(mode)
+        current = progress.setdefault(mode, {})
+        if isinstance(remote, dict):
+            for key in ("xp", "level", "halaman", "skor_terakhir", "jumlah_percobaan", "revision"):
+                if key not in remote:
+                    continue
+                if key == "xp":
+                    try:
+                        current[key] = max(int(current.get(key) or 0), int(remote[key] or 0))
+                    except (TypeError, ValueError):
+                        current[key] = int(remote[key] or 0)
+                else:
+                    current[key] = remote[key]
+            current["materi_selesai"] = list(remote.get("materi_selesai") or [])
+        tabel_progress = progress_remote.get(mode)
+        if isinstance(tabel_progress, dict):
+            for key in ("level", "halaman", "skor_terakhir", "jumlah_percobaan", "revision"):
+                if key not in tabel_progress:
+                    continue
+                if key == "revision":
+                    try:
+                        current[key] = max(int(current.get(key) or 0), int(tabel_progress[key] or 0))
+                    except (TypeError, ValueError):
+                        current[key] = int(tabel_progress[key] or 0)
+                else:
+                    current[key] = tabel_progress[key]
+            current["materi_selesai"] = list(tabel_progress.get("materi_selesai") or [])
+        if mode == "Tahfidz":
+            current.update(state.get("tahfidz") or {})
+
+    nama = st.session_state.get("user_name") or ""
+    curriculum = state.get("curriculum") or {}
+    st.session_state["_kurikulum"] = {
+        "selesai": {nama: list(curriculum.get("selesai") or [])} if nama else {},
+        "dipelajari": {nama: list(curriculum.get("dipelajari") or [])} if nama else {},
+        "kustom": [dict(item) for item in curriculum.get("custom") or []
+                   if isinstance(item, dict)],
+    }
+    if nama:
+        selesai = st.session_state["_kurikulum"]["selesai"].setdefault(nama, [])
+        for mode in MODE_LIST:
+            for materi_id in progress.get(mode, {}).get("materi_selesai") or []:
+                if materi_id not in selesai:
+                    selesai.append(materi_id)
+    st.session_state["_qori_streak"] = copy.deepcopy(state.get("streak") or {})
+    st.session_state["_qori_badges"] = list(state.get("badges") or [])
+    st.session_state["_qori_favorites"] = copy.deepcopy(state.get("favorites") or {})
+    st.session_state["_qori_notes"] = copy.deepcopy(state.get("notes") or [])
+    izin_peta = {
+        str(item.get("id")): dict(item)
+        for item in state.get("permissions") or [] if isinstance(item, dict) and item.get("id")
+    }
+    for item in st.session_state.get("permintaan_izin") or []:
+        if isinstance(item, dict) and item.get("id"):
+            izin_peta[str(item["id"])] = dict(item)
+    if izin_peta:
+        st.session_state["permintaan_izin"] = list(izin_peta.values())
+    communications = state.get("communications") or {}
+    pengumuman_peta = {
+        str(item.get("id")): dict(item)
+        for item in communications.get("pengumuman") or []
+        if isinstance(item, dict) and item.get("id")
+    }
+    for item in st.session_state.get("pengumuman") or []:
+        if isinstance(item, dict) and item.get("id"):
+            pengumuman_peta[str(item["id"])] = dict(item)
+    st.session_state.pengumuman = list(pengumuman_peta.values())
+    if nama:
+        notif_peta = {
+            str(item.get("id")): dict(item)
+            for item in communications.get("notifications") or []
+            if isinstance(item, dict) and item.get("id")
+        }
+        for item in (st.session_state.get("notif") or {}).get(nama, []):
+            if isinstance(item, dict) and item.get("id"):
+                notif_peta[str(item["id"])] = dict(item)
+        st.session_state.setdefault("notif", {})[nama] = list(notif_peta.values())
+        st.session_state.setdefault("notif_dilihat", {})[nama] = (
+            set(st.session_state.get("notif_dilihat", {}).get(nama, set()))
+            | set(communications.get("read") or []))
+        st.session_state.setdefault("notif_dihapus", {})[nama] = (
+            set(st.session_state.get("notif_dihapus", {}).get(nama, set()))
+            | set(communications.get("deleted") or []))
+        for item in st.session_state.notif[nama]:
+            if str(item.get("id")) in st.session_state.notif_dilihat[nama] or str(
+                    item.get("_qori_source") or "") in st.session_state.notif_dilihat[nama]:
+                item["dibaca"] = True
+        st.session_state.notif[nama] = [
+            item for item in st.session_state.notif[nama]
+            if str(item.get("id")) not in st.session_state.notif_dihapus[nama]
+            and str(item.get("_qori_source") or "") not in st.session_state.notif_dihapus[nama]
+        ]
+    ui = state.get("ui") or {}
+    if ui.get("mode_pengelola") in ("Contoh", "Asli"):
+        st.session_state["mode_pengelola"] = ui["mode_pengelola"]
+    if ui.get("nilai_mode") in ("contoh", "asli"):
+        st.session_state["nilai_mode"] = ui["nilai_mode"]
+    menu_valid = {
+        "Dashboard", "Belajar & Game", "Ujian", "Nilai & Hasil", "Leaderboard",
+        "Materi", "Al-Qur'an (Juz 30)", "AI Assistant", "Data Siswa",
+        "Kelola Pengelola", "Pengaturan",
+    }
+    if ui.get("menu") in menu_valid:
+        st.session_state["menu"] = ui["menu"]
+    ai = state.get("ai") or {}
+    if isinstance(ai, dict):
+        lama = st.session_state.get("ai_percakapan") or []
+        if lama and ai.get("conversations"):
+            daftar = _gabung_percakapan(lama, ai.get("conversations"))
+        else:
+            daftar = copy.deepcopy(ai.get("conversations") or lama)
+        dihapus = {str(item) for item in (set(st.session_state.get("ai_dihapus") or set())
+                                         | set(ai.get("deleted") or []))}
+        daftar = [item for item in daftar if isinstance(item, dict)
+                  and str(item.get("id") or "") not in dihapus]
+        st.session_state.ai_dihapus = dihapus
+        if daftar:
+            st.session_state.ai_percakapan = daftar
+            ids = {str(item.get("id")) for item in daftar}
+            aktif = str(ai.get("active") or st.session_state.get("ai_chat_aktif") or "")
+            if aktif not in ids:
+                aktif = str(daftar[-1].get("id") or "")
+            st.session_state.ai_chat_aktif = aktif
+        else:
+            st.session_state.ai_percakapan = []
+            st.session_state.pop("ai_chat_aktif", None)
+        if "ai_kuis" not in st.session_state:
+            if ai.get("kuis") is not None:
+                st.session_state["ai_kuis"] = copy.deepcopy(ai["kuis"])
+            else:
+                st.session_state.pop("ai_kuis", None)
+        if "ai_kuis_hasil" not in st.session_state:
+            if ai.get("kuis_hasil") is not None:
+                st.session_state["ai_kuis_hasil"] = ai["kuis_hasil"]
+            else:
+                st.session_state.pop("ai_kuis_hasil", None)
+        st.session_state.ai_sudah_dimuat = True
+    sessions = state.get("sessions") or {}
+    if "quiz" not in st.session_state and isinstance(sessions.get("quiz"), dict):
+        quiz = copy.deepcopy(sessions["quiz"])
+        batas = _datetime_state(quiz.get("batas"))
+        if batas is not None:
+            quiz["batas"] = batas
+        st.session_state["quiz"] = quiz
+    if "mini" not in st.session_state and isinstance(sessions.get("mini"), dict):
+        mini = copy.deepcopy(sessions["mini"])
+        mini.setdefault("id", secrets.token_hex(8))
+        st.session_state["mini"] = mini
+        if mini.get("mode") and mini.get("game"):
+            st.session_state["mini_mode"] = mini["mode"]
+            st.session_state[f"mini_game_{mini['mode']}"] = mini["game"]
+    if "ujian" not in st.session_state and isinstance(sessions.get("ujian"), dict):
+        ujian = copy.deepcopy(sessions["ujian"])
+        for key in ("mulai", "batas"):
+            parsed = _datetime_state(ujian.get(key))
+            if parsed is not None:
+                ujian[key] = parsed
+        st.session_state["ujian"] = ujian
+    if "ujian_ai" not in st.session_state:
+        st.session_state["ujian_ai"] = {
+            int(key) if str(key).isdigit() else key: copy.deepcopy(value)
+            for key, value in (sessions.get("ujian_ai") or {}).items()
+        }
+    _terapkan_materi_personal()
+
+
+def _catat_aktivitas_harian():
+    state = st.session_state.get("_qori_user_state")
+    if not isinstance(state, dict):
+        state = _state_default()
+        st.session_state["_qori_user_state"] = state
+    streak = state.setdefault("streak", {"current": 0, "longest": 0, "last_active_date": ""})
+    hari_ini = datetime.now().date()
+    try:
+        terakhir = datetime.strptime(str(streak.get("last_active_date") or ""), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        terakhir = None
+    if terakhir == hari_ini:
+        return
+    if terakhir == hari_ini - timedelta(days=1):
+        streak["current"] = int(streak.get("current") or 0) + 1
+    else:
+        streak["current"] = 1
+    streak["longest"] = max(int(streak.get("longest") or 0), int(streak["current"]))
+    streak["last_active_date"] = hari_ini.isoformat()
+    state["badges"] = _lencana_otomatis(state)
+
+
+def _jalankan_autosave_bersama(token: str, actions: list[dict]):
+    errors = []
+    committed_action_ids = []
+    canceled_action_ids = []
+    committed_reset_actions = []
+    remaining = []
+    for index, action in enumerate(actions):
+        if action.pop("_qori_canceled", False):
+            action_id = str(action.get("action_id") or action.get("local_id") or "")
+            if action_id:
+                canceled_action_ids.append(action_id)
+            continue
+        rpc = str(action.get("rpc") or "")
+        payload = {"p_token": token}
+        if rpc == "qori_pengumuman_save":
+            payload.update({"p_local_id": str(action.get("local_id") or ""),
+                            "p_teks": str(action.get("teks") or "")})
+        elif rpc == "qori_notifikasi_state_save":
+            payload.update({"p_source": str(action.get("source") or ""),
+                            "p_action": str(action.get("action") or "")})
+        elif rpc == "qori_notifikasi_send":
+            payload.update({"p_recipient": str(action.get("recipient") or ""),
+                            "p_source": str(action.get("source") or ""),
+                            "p_teks": str(action.get("teks") or "")})
+        elif rpc == "qori_izin_request_save":
+            payload.update({"p_local_id": str(action.get("local_id") or ""),
+                            "p_aksi": str(action.get("aksi") or ""),
+                            "p_alasan": str(action.get("alasan") or "")})
+        elif rpc == "qori_izin_decide_save":
+            payload.update({"p_local_id": str(action.get("local_id") or ""),
+                            "p_setujui": bool(action.get("setujui")),
+                            "p_berlaku_hingga": str(action.get("berlaku_hingga") or ""),
+                            "p_request_username": str(action.get("request_username") or "")})
+        elif rpc == "qori_shared_asset_save":
+            payload.update({"p_asset_key": str(action.get("asset_key") or ""),
+                            "p_nama": str(action.get("nama") or ""),
+                            "p_mime": str(action.get("mime") or ""),
+                            "p_content_base64": str(action.get("content_base64") or ""),
+                            "p_checksum": str(action.get("checksum") or "")})
+        elif rpc == "qori_shared_asset_delete":
+            payload.update({"p_asset_key": str(action.get("asset_key") or "")})
+        elif rpc == "qori_hasil_ujian_save":
+            payload.update({
+                "p_autosave_key": str(action.get("autosave_key") or ""),
+                "p_username": str(action.get("username") or ""),
+                "p_is_tes": bool(action.get("is_tes")),
+                "p_level": str(action.get("level") or ""),
+                "p_nama_siswa": str(action.get("nama_siswa") or ""),
+                "p_kelas": str(action.get("kelas") or ""),
+                "p_materi": str(action.get("materi") or ""),
+                "p_skor": int(action.get("skor") or 0),
+                "p_jawaban": action.get("jawaban") or [],
+                "p_created_at": str(action.get("created_at") or "") or None,
+                "p_reset_action_id": str(action.get("reset_action_id") or ""),
+            })
+        elif rpc == "qori_hasil_reset_save":
+            payload.update({
+                "p_reset_siswa": bool(action.get("reset_siswa")),
+                "p_clear_state": bool(action.get("clear_state")),
+                "p_action_id": str(action.get("action_id") or ""),
+            })
+        elif rpc == "qori_hasil_game_save":
+            payload.update({
+                "p_username": str(action.get("username") or ""),
+                "p_nama": str(action.get("nama") or ""),
+                "p_mode": str(action.get("mode") or ""),
+                "p_level": int(action.get("level") or 0),
+                "p_benar": int(action.get("benar") or 0),
+                "p_salah": int(action.get("salah") or 0),
+                "p_total_soal": int(action.get("total_soal") or 0),
+                "p_poin": int(action.get("poin") or 0),
+                "p_is_tes": bool(action.get("is_tes")),
+            })
+            if rpc == "qori_hasil_game_save":
+                payload["p_autosave_key"] = str(action.get("autosave_key") or "")
+                payload["p_tipe"] = str(action.get("tipe") or "game")
+                payload["p_created_at"] = str(action.get("created_at") or "") or None
+                payload["p_reset_action_id"] = str(action.get("reset_action_id") or "")
+        else:
+            errors.append(f"Aksi autosave bersama tidak dikenal: {rpc or '(kosong)'}")
+            remaining = actions[index:]
+            break
+        result, error = _rpc_konten(rpc, payload, timeout=AUTOSAVE_RPC_TIMEOUT)
+        if error:
+            errors.append(f"{rpc}: {error}")
+            remaining = actions[index:]
+            break
+        if rpc in ("qori_notifikasi_state_save", "qori_shared_asset_delete"):
+            if result is not True:
+                errors.append(f"{rpc}: RPC tidak mengonfirmasi perubahan.")
+                remaining = actions[index:]
+                break
+        elif rpc == "qori_hasil_reset_save":
+            row = result[0] if isinstance(result, list) and result else result
+            if not isinstance(row, dict) or row.get("ok") is not True:
+                errors.append(f"{rpc}: RPC tidak mengonfirmasi reset selesai.")
+                remaining = actions[index:]
+                break
+        elif rpc == "qori_hasil_game_save":
+            status = _nilai_rpc(result)
+            if isinstance(status, dict) and status.get("canceled") is True:
+                action_id = str(action.get("action_id") or action.get("local_id") or "")
+                if action_id:
+                    canceled_action_ids.append(action_id)
+                continue
+            if isinstance(status, dict):
+                berhasil = bool(status.get("ok") or status.get("success"))
+            else:
+                try:
+                    berhasil = int(status) > 0
+                except (TypeError, ValueError):
+                    berhasil = status is True
+            if not berhasil:
+                errors.append(f"{rpc}: RPC tidak mengonfirmasi hasil game tersimpan.")
+                remaining = actions[index:]
+                break
+        elif rpc == "qori_hasil_ujian_save":
+            row = result[0] if isinstance(result, list) and result else result
+            if result in (None, [], [None]):
+                action_id = str(action.get("action_id") or action.get("local_id") or "")
+                if action_id:
+                    canceled_action_ids.append(action_id)
+                continue
+            if not isinstance(row, dict) or not row.get("id"):
+                errors.append(f"{rpc}: RPC tidak mengonfirmasi hasil ujian tersimpan.")
+                remaining = actions[index:]
+                break
+        else:
+            row = result[0] if isinstance(result, list) and result else result
+            if not isinstance(row, dict) or not row.get("id"):
+                errors.append(f"{rpc}: RPC tidak mengonfirmasi data bersama tersimpan.")
+                remaining = actions[index:]
+                break
+            if rpc == "qori_shared_asset_save":
+                try:
+                    data = base64.b64decode(str(action.get("content_base64") or ""))
+                    mime = str(action.get("mime") or "")
+                    st.session_state.setdefault("_asset_supabase", {})[
+                        str(action.get("asset_key") or "")] = (
+                            f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}")
+                except (ValueError, TypeError):
+                    pass
+        if rpc == "qori_shared_asset_delete":
+            st.session_state.setdefault("_asset_supabase", {}).pop(
+                str(action.get("asset_key") or ""), None)
+        if rpc == "qori_hasil_reset_save":
+            clear_state = bool(row.get("clear_state", action.get("clear_state")))
+            reset_targeted = (
+                row.get("username") == st.session_state.get("user_username")
+                or (row.get("reset_siswa") is True
+                    and st.session_state.get("user_role") == "Siswa"))
+            if reset_targeted:
+                if row.get("duplicate") is True:
+                    _pulihkan_reset_duplikat(action, row)
+                else:
+                    _terapkan_reset_lokal(clear_state=clear_state)
+                    _terapkan_revisi_progres_reset(row)
+            reset_action_id = str(row.get("action_id") or "")
+            reset_created_ns = _waktu_rpc_ns(row.get("created_at"))
+            st.session_state["_qori_reset_action_id"] = reset_action_id
+            for pending in actions[index + 1:]:
+                if pending.get("rpc") not in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
+                    continue
+                if pending.get("reset_action_id") == reset_action_id:
+                    continue
+                created_ns = _waktu_rpc_ns(pending.get("created_at"))
+                if (pending.get("created_at_trusted") is not True
+                        or created_ns <= reset_created_ns):
+                    pending["_qori_canceled"] = True
+                else:
+                    pending["reset_action_id"] = reset_action_id
+            committed_reset_actions.append(copy.deepcopy(action))
+        action_id = str(action.get("action_id") or action.get("local_id") or "")
+        if action_id:
+            committed_action_ids.append(action_id)
+    remaining = committed_reset_actions + remaining
+    reset_action_ids = {
+        str(action.get("action_id") or action.get("local_id") or "")
+        for action in committed_reset_actions
+    }
+    pending_nyata = [
+        action for action in remaining
+        if not (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+                and str(action.get("action_id") or action.get("local_id") or "")
+                in reset_action_ids)
+    ]
+    st.session_state["_autosave_shared_actions"] = remaining
+    return errors, not pending_nyata, committed_action_ids, canceled_action_ids
+
+
+def autosave_supabase():
     token = st.session_state.get("supabase_session_token") or ""
     if not token:
-        return False, "Sesi Supabase belum tersedia."
-    _, error = _rpc_konten("qori_settings_save", {
-        "p_token": token,
-        "p_settings": data,
-    })
-    if error:
-        return False, error
-    return True, None
+        error = "Sesi Supabase belum tersedia."
+        st.session_state["_autosave_supabase_ok"] = False
+        st.session_state["_autosave_supabase_error"] = error
+        st.session_state["_settings_supabase_error"] = error
+        return {"ok": False, "error": error}
+
+    state = _kumpulkan_state()
+    settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+    settings.update(_kumpulkan_pengaturan())
+    settings["_qori_state"] = state
+    settings["_qori_reset_action_id"] = str(st.session_state.get("_qori_reset_action_id") or "")
+    settings["_qori_pending_actions"] = copy.deepcopy(
+        st.session_state.get("_autosave_shared_actions") or [])
+    reset_checkpoint = st.session_state.get("_qori_reset_checkpoint")
+    if isinstance(reset_checkpoint, dict):
+        data_terakhir = reset_checkpoint.get("settings") or {}
+    else:
+        data_terakhir = st.session_state.get("data_tersimpan") or {}
+    state_terkonfirmasi = data_terakhir.get("_qori_state")
+    if not isinstance(state_terkonfirmasi, dict):
+        state_terkonfirmasi = _state_default()
+    state_terkonfirmasi = copy.deepcopy(state_terkonfirmasi)
+    settings_base = copy.deepcopy(data_terakhir)
+    last_settings_row = None
+    cap_waktu_lama = (
+        (reset_checkpoint.get("last_success") if isinstance(reset_checkpoint, dict) else "")
+        or settings.get("terakhir_disimpan")
+        or st.session_state.get("_autosave_last_success") or "")
+    settings["terakhir_disimpan"] = cap_waktu_lama
+    profile_payload = _profile_payload_supabase()
+    progress_payload = _progress_payload_supabase(state)
+
+    def simpan_settings(data=None, checkpoint=False):
+        nonlocal settings_base, last_settings_row
+        payload_settings = copy.deepcopy(settings if data is None else data)
+        payload_settings["_qori_reset_action_id"] = str(
+            st.session_state.get("_qori_reset_action_id") or "")
+        payload_settings["_qori_merge_base"] = copy.deepcopy(settings_base)
+        payload_settings["_qori_checkpoint"] = bool(checkpoint)
+        result, error = _rpc_konten("qori_settings_save", {
+            "p_token": token, "p_settings": payload_settings,
+        }, timeout=AUTOSAVE_RPC_TIMEOUT)
+        if error:
+            return False, error
+        row = result[0] if isinstance(result, list) and result else result
+        if not isinstance(row, dict) or not isinstance(row.get("settings"), dict):
+            return False, "RPC qori_settings_save tidak mengonfirmasi data tersimpan."
+        last_settings_row = copy.deepcopy(row)
+        settings_base["_qori_pending_actions"] = copy.deepcopy(
+            row["settings"].get("_qori_pending_actions") or [])
+        st.session_state["_qori_reset_action_id"] = str(
+            row["settings"].get("_qori_reset_action_id") or "")
+        return True, ""
+
+    def simpan_profile():
+        result, error = _rpc_konten(
+            "qori_users_update_profile", profile_payload, timeout=AUTOSAVE_RPC_TIMEOUT)
+        if error:
+            return False, error
+        row = result[0] if isinstance(result, list) and result else result
+        if not isinstance(row, dict) or not row.get("username"):
+            return False, "RPC qori_users_update_profile tidak mengonfirmasi profil tersimpan."
+        return True, ""
+
+    def simpan_progress(reset_action_id):
+        if progress_payload is None:
+            return True, ""
+        _, error = _rpc_konten("qori_progress_save", {
+            "p_token": token, "p_progress": progress_payload,
+            "p_reset_action_id": reset_action_id,
+        }, timeout=AUTOSAVE_RPC_TIMEOUT)
+        return (False, error) if error else (True, "")
+
+    def gagal(error, data, shared_committed=False, committed_action_ids=None,
+              canceled_action_ids=None):
+        st.session_state["_autosave_supabase_ok"] = False
+        st.session_state["_settings_supabase_ok"] = False
+        st.session_state["_autosave_supabase_error"] = error
+        st.session_state["_settings_supabase_error"] = error
+        st.session_state["_autosave_failed_sig"] = json.dumps(
+            {"settings": _kumpulkan_pengaturan(), "state": _kumpulkan_state()},
+            sort_keys=True, default=str)
+        return {"ok": False, "error": error, "data": data,
+                "shared_committed": shared_committed,
+                "committed_action_ids": list(committed_action_ids or []),
+                "canceled_action_ids": list(canceled_action_ids or [])}
+
+    actions = [_normalisasi_aksi_hasil(action) for action in
+               copy.deepcopy(st.session_state.get("_autosave_shared_actions") or [])]
+    for action in actions:
+        if (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+                and not action.get("action_id")):
+            action["action_id"] = secrets.token_hex(8)
+    st.session_state["_autosave_shared_actions"] = copy.deepcopy(actions)
+    shared_committed = True
+    committed_action_ids = []
+    canceled_action_ids = []
+    reset_action_ids = set()
+    checkpoint_extra_actions = []
+    if actions:
+        queue_settings = copy.deepcopy(
+            data_terakhir if isinstance(reset_checkpoint, dict) else settings)
+        queue_settings["_qori_state"] = copy.deepcopy(state_terkonfirmasi)
+        queue_settings["_qori_pending_actions"] = copy.deepcopy(actions)
+        queue_settings["terakhir_disimpan"] = cap_waktu_lama
+        ok, error = simpan_settings(queue_settings, checkpoint=True)
+        if not ok:
+            return gagal("Antrean Supabase: " + (error or "RPC tidak mengonfirmasi antrean."),
+                         queue_settings)
+        queue_tersimpan = True
+        canonical_reset_action_id = str(
+            st.session_state.get("_qori_reset_action_id") or "")
+        checkpoint_queue = (last_settings_row.get("settings", {}).get(
+            "_qori_pending_actions") or []) if last_settings_row else []
+        local_action_ids = {
+            str(action.get("action_id") or action.get("local_id") or
+                json.dumps(action, sort_keys=True, default=str))
+            for action in actions
+        }
+        checkpoint_extra_actions = []
+        current_username = str(st.session_state.get("user_username") or "")
+        for action in checkpoint_queue:
+            action_id = str(action.get("action_id") or action.get("local_id") or
+                            json.dumps(action, sort_keys=True, default=str))
+            if action_id in local_action_ids:
+                continue
+            reset_owner = str(action.get("username") or "")
+            reset_bukan_milik_sesi = (
+                str(action.get("rpc") or "") == "qori_hasil_reset_save"
+                and ((reset_owner and reset_owner != current_username)
+                     or (not reset_owner and action.get("reset_siswa") is True
+                         and st.session_state.get("user_role") != "Siswa"))
+            )
+            if not reset_bukan_milik_sesi:
+                checkpoint_extra_actions.append(copy.deepcopy(action))
+        for action in actions:
+            if (str(action.get("rpc") or "") in ("qori_hasil_game_save", "qori_hasil_ujian_save")
+                    and not action.get("reset_action_id")):
+                action["reset_action_id"] = canonical_reset_action_id
+        st.session_state["_autosave_shared_actions"] = copy.deepcopy(actions)
+        shared_errors, shared_committed, committed_action_ids, canceled_action_ids = (
+            _jalankan_autosave_bersama(token, actions))
+        st.session_state["_autosave_shared_actions"] = (
+            checkpoint_extra_actions
+            + copy.deepcopy(st.session_state.get("_autosave_shared_actions") or []))
+        token = st.session_state.get("supabase_session_token") or token
+        reset_action_ids = {
+            str(action.get("action_id") or action.get("local_id") or "")
+            for action in actions
+            if str(action.get("rpc") or "") == "qori_hasil_reset_save"
+            and str(action.get("action_id") or action.get("local_id") or "")
+            in committed_action_ids
+        }
+        reset_terkonfirmasi = bool(reset_action_ids)
+        if reset_terkonfirmasi:
+            state = _kumpulkan_state()
+            settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+            settings.update(_kumpulkan_pengaturan())
+            settings["_qori_state"] = state
+            settings["_qori_reset_action_id"] = str(
+                st.session_state.get("_qori_reset_action_id") or "")
+            settings["terakhir_disimpan"] = cap_waktu_lama
+            reset_metadata = _progress_metadata({
+                "xp": 0, "level": 1, "halaman": 1, "skor_terakhir": 0,
+                "jumlah_percobaan": 0, "materi_selesai": [],
+            })
+            progress_payload = {
+                mode: item for mode, item in _progress_payload_supabase(state).items()
+                if _progress_metadata(item) != reset_metadata
+            } or None
+        settings["_qori_pending_actions"] = copy.deepcopy(
+            st.session_state.get("_autosave_shared_actions") or [])
+        if shared_errors:
+            if reset_terkonfirmasi:
+                queue_settings = copy.deepcopy(settings)
+            queue_settings["_qori_pending_actions"] = copy.deepcopy(
+                st.session_state.get("_autosave_shared_actions") or [])
+            checkpoint_ok, checkpoint_error = simpan_settings(queue_settings, checkpoint=True)
+            if not checkpoint_ok:
+                shared_errors.append(
+                    "Checkpoint sisa antrean: "
+                    + (checkpoint_error or "RPC tidak mengonfirmasi antrean."))
+            return gagal("; ".join(shared_errors), queue_settings, queue_tersimpan,
+                         committed_action_ids, canceled_action_ids)
+
+    settings["_qori_pending_actions"] = [
+        action for action in st.session_state.get("_autosave_shared_actions") or []
+        if not (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+                and str(action.get("action_id") or action.get("local_id") or "")
+                in reset_action_ids)
+    ]
+    settings["_qori_reset_action_id"] = str(st.session_state.get("_qori_reset_action_id") or "")
+    progress_reset_action_id = settings["_qori_reset_action_id"]
+
+    errors = []
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = {
+            "Profil": executor.submit(simpan_profile),
+            "Progres": executor.submit(simpan_progress, progress_reset_action_id),
+        }
+        for label, future in futures.items():
+            try:
+                ok, error = future.result()
+            except Exception as exc:
+                ok, error = False, str(exc)
+            if not ok:
+                errors.append(f"{label}: {error or 'RPC tidak mengonfirmasi penyimpanan'}")
+
+    if errors:
+        return gagal("; ".join(errors), settings, shared_committed, committed_action_ids,
+                     canceled_action_ids)
+    if progress_payload is not None:
+        st.session_state.pop("_qori_progress_supabase", None)
+
+    local_settings_snapshot = copy.deepcopy(settings)
+    cap_waktu = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    settings["terakhir_disimpan"] = cap_waktu
+    ok, error = simpan_settings(settings)
+    if not ok:
+        return gagal("Konfirmasi akhir: " + (error or "RPC tidak mengonfirmasi waktu simpan."),
+                     settings, shared_committed, committed_action_ids, canceled_action_ids)
+    if last_settings_row is not None:
+        settings = copy.deepcopy(last_settings_row["settings"])
+        settings_base = copy.deepcopy(settings)
+        state = copy.deepcopy(settings.get("_qori_state") or state)
+        internal_keys = {"_qori_state", "_qori_pending_actions",
+                         "_qori_reset_action_id", "terakhir_disimpan"}
+        changed_fields = sorted(
+            key for key in set(settings) | set(local_settings_snapshot)
+            if key not in internal_keys
+            and settings.get(key) != local_settings_snapshot.get(key))
+        if changed_fields:
+            st.session_state["_qori_settings_kanonis"] = {
+                "settings": copy.deepcopy(settings), "fields": changed_fields}
+        else:
+            st.session_state.pop("_qori_settings_kanonis", None)
+        _terapkan_state_supabase(state)
+    st.session_state["_autosave_supabase_ok"] = True
+    st.session_state["_settings_supabase_ok"] = True
+    st.session_state.pop("_autosave_supabase_error", None)
+    st.session_state.pop("_settings_supabase_error", None)
+    st.session_state["_autosave_shared_actions"] = copy.deepcopy(
+        settings.get("_qori_pending_actions") or [])
+    st.session_state["data_tersimpan"] = settings
+    st.session_state["_qori_user_state"] = copy.deepcopy(state)
+    st.session_state["_autosave_last_success"] = cap_waktu
+    st.session_state["terakhir_simpan"] = cap_waktu
+    st.session_state.pop("_autosave_failed_sig", None)
+    st.session_state["_sig_autosave"] = json.dumps(
+        {"settings": _kumpulkan_pengaturan(), "state": state},
+        sort_keys=True, default=str)
+    st.session_state.pop("_qori_reset_checkpoint", None)
+    return {"ok": True, "error": "", "data": settings,
+            "shared_committed": shared_committed,
+            "committed_action_ids": committed_action_ids,
+            "canceled_action_ids": canceled_action_ids}
+
+
+def _simpan_level_belajar(mode: str):
+    if mode not in MODE_LIST:
+        return {"ok": False, "error": "Mode pembelajaran tidak valid."}
+    level = max(1, min(MAX_LEVEL, _int_aman(
+        st.session_state.get(f"belajar_level_{mode}"), 1)))
+    progres = st.session_state.setdefault("data", {}).setdefault("progress", {}).setdefault(mode, {})
+    progres["level"] = level
+    progres["halaman"] = level
+    _catat_aktivitas_harian()
+    return autosave_supabase()
 
 
 def _log_konten_supabase(nama: str, status: str, jumlah: int = 0, error: str = ""):
@@ -2162,26 +3062,60 @@ def _tahap9_asset_data(row: dict):
     return data, mime
 
 
+def _shared_asset_data(row: dict):
+    content = str(row.get("content_base64") or "")
+    mime = str(row.get("mime_type") or "")
+    if not content or mime not in (
+            "image/jpeg", "image/png", "application/pdf",
+            "audio/mpeg", "audio/wav", "audio/x-wav"):
+        return None
+    try:
+        data = base64.b64decode(content, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return data, mime
+
+
 def _muat_aset_global_supabase():
-    if st.session_state.get("_asset_supabase_ok"):
-        return
     token = st.session_state.get("supabase_session_token") or ""
-    rows, error = _rpc_konten("qori_assets_load", {"p_token": token})
-    if error:
-        _log_konten_supabase("qori_assets_load", "error", 0, error)
+    if not token:
         return
-    remote = {}
-    for row in _daftar_rpc_konten(rows):
-        parsed = _tahap9_asset_data(row)
-        if not parsed:
-            continue
-        data, mime = parsed
-        nama = str(row.get("nama") or "")
-        if nama:
-            remote[nama] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+    if st.session_state.get("_asset_supabase_ok") and (
+            not token or st.session_state.get("_asset_shared_token") == token):
+        return
+    remote = dict(st.session_state.get("_asset_supabase") or {})
+    if not st.session_state.get("_asset_supabase_ok"):
+        rows, error = _rpc_konten("qori_assets_load", {"p_token": token})
+        if error:
+            _log_konten_supabase("qori_assets_load", "error", 0, error)
+            return
+        for row in _daftar_rpc_konten(rows):
+            parsed = _tahap9_asset_data(row)
+            if not parsed:
+                continue
+            data, mime = parsed
+            nama = str(row.get("nama") or "")
+            if nama:
+                remote[nama] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        st.session_state["_asset_supabase_ok"] = True
+        _log_konten_supabase("qori_assets_load", "ok", len(remote))
+    if token:
+        shared_rows, shared_error = _rpc_konten(
+            "qori_shared_assets_load", {"p_token": token})
+        if shared_error:
+            _log_konten_supabase("qori_shared_assets_load", "error", 0, shared_error)
+            return
+        remote = {key: value for key, value in remote.items()
+                  if not key.startswith(("student:", "materi:"))}
+        for row in _daftar_rpc_konten(shared_rows):
+            parsed = _shared_asset_data(row)
+            key = str(row.get("asset_key") or "")
+            if parsed and key:
+                data, mime = parsed
+                remote[key] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        st.session_state["_asset_shared_token"] = token
+        _log_konten_supabase("qori_shared_assets_load", "ok", len(shared_rows))
     st.session_state["_asset_supabase"] = remote
-    st.session_state["_asset_supabase_ok"] = True
-    _log_konten_supabase("qori_assets_load", "ok", len(remote))
 
 
 def _simpan_foto_profil_supabase(foto: dict):
@@ -2200,6 +3134,12 @@ def _simpan_foto_profil_supabase(foto: dict):
     })
     if error:
         return False, error
+    rows = result if isinstance(result, list) else [result]
+    if not rows or not isinstance(rows[0], dict) or not rows[0].get("id"):
+        return False, "RPC qori_profile_photo_save tidak mengonfirmasi foto tersimpan."
+    username = str(st.session_state.get("user_username") or "").strip()
+    if username:
+        st.session_state["_foto_profil_aktif"] = f"profile:{username}"
     st.session_state["_profile_photo_supabase_ok"] = True
     return True, ""
 
@@ -2207,7 +3147,7 @@ def _simpan_foto_profil_supabase(foto: dict):
 def _hapus_foto_profil_supabase():
     token = st.session_state.get("supabase_session_token") or ""
     if not token:
-        return True, ""
+        return False, "Sesi Supabase belum tersedia."
     result, error = _rpc_konten("qori_profile_photo_delete", {"p_token": token})
     if error:
         return False, error
@@ -2540,8 +3480,9 @@ def _pengumuman_dari_rpc(value) -> list[dict]:
         judul = str(row.get("judul") or "")
         if judul.startswith("qori-ann:"):
             try:
-                local_id = bytes.fromhex(judul[len("qori-ann:"):]).decode("utf-8")
-            except (ValueError, UnicodeDecodeError):
+                decoded = bytes.fromhex(judul[len("qori-ann:"):]).decode("utf-8")
+                local_id = str(json.loads(decoded))
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 local_id = ""
             if local_id:
                 item["_qori_local_id"] = local_id
@@ -2558,10 +3499,7 @@ def _notifikasi_dari_rpc(value) -> tuple[list[dict], set[str]]:
         pesan = str(row.get("pesan") or row.get("teks") or "")
         payload = _tahap7_marker(pesan, "<!--qori-notif:")
         source = _tahap7_marker(pesan, "<!--qori-source:")
-        if source:
-            dilihat.add(str(source))
-        if isinstance(payload, dict) and payload.get("source"):
-            dilihat.add(str(payload["source"]))
+        source_key = str(source or (payload.get("source") if isinstance(payload, dict) else "") or "")
         terhapus = pesan.startswith("<!--qori-deleted-->")
         if terhapus:
             pesan = pesan[len("<!--qori-deleted-->"):]
@@ -2570,10 +3508,13 @@ def _notifikasi_dari_rpc(value) -> tuple[list[dict], set[str]]:
             if not line.startswith("<!--qori-notif:")
             and not line.startswith("<!--qori-source:")
         ).strip()
+        if source_key and (bool(row.get("dibaca")) or not teks):
+            dilihat.add(source_key)
         if terhapus or not teks:
             continue
         item = {
             "id": str(row.get("id")),
+            "_qori_source": source_key,
             "teks": teks,
             "waktu": (str(payload.get("waktu") or "") if isinstance(payload, dict)
                       else "") or _tahap7_waktu(row.get("tanggal")),
@@ -2617,109 +3558,37 @@ def _izin_dari_rpc(value) -> list[dict]:
 
 
 def _gabung_pengumuman_tahap7(remote: list[dict]) -> list[dict]:
-    dokumen = _baca_json(PENGUMUMAN_FILE, {})
-    lokal = dokumen.get("pengumuman", []) if isinstance(dokumen, dict) else []
-    remote_id = {str(item.get("id")) for item in remote}
-    remote_lokal = {str(item.get("_qori_local_id")) for item in remote
-                    if item.get("_qori_local_id")}
-    remote_teks = {" ".join(str(item.get("teks") or "").strip().casefold().split())
-                   for item in remote if not item.get("_qori_local_id")}
-    tertunda = []
-    for item in lokal if isinstance(lokal, list) else []:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("id") or "")
-        teks = " ".join(str(item.get("teks") or "").strip().casefold().split())
-        if not item_id or item_id in remote_id or item_id in remote_lokal or teks in remote_teks:
-            continue
-        tertunda.append(item)
-    return tertunda + remote
+    return remote
 
 
 def _gabung_notifikasi_tahap7(nama: str, remote: list[dict],
                               remote_dilihat: set[str]) -> tuple[list[dict], set[str]]:
-    dokumen = _baca_json(NOTIF_FILE, {})
-    lokal = (dokumen.get("notif") or {}).get(nama, []) if isinstance(dokumen, dict) else []
-    dilihat = set((dokumen.get("dilihat") or {}).get(nama, [])) if isinstance(dokumen, dict) else set()
-    dihapus = set((dokumen.get("notif_dihapus") or {}).get(nama, [])) if isinstance(dokumen, dict) else set()
+    dilihat = set(remote_dilihat)
     dilihat.update(st.session_state.get("notif_dilihat", {}).get(nama, set()))
-    dihapus.update(st.session_state.get("notif_dihapus", {}).get(nama, set()))
-    dilihat.update(remote_dilihat)
-
-    remote_id = {str(item.get("id")): item for item in remote}
-    remote_lokal = {str(item.get("_qori_local_id")): item for item in remote
-                    if item.get("_qori_local_id")}
-    remote_teks = {" ".join(str(item.get("teks") or "").strip().casefold().split()): item
-                   for item in remote if not item.get("_qori_local_id")}
-    tertunda = []
-    for item in lokal if isinstance(lokal, list) else []:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("id") or "")
-        local_id = str(item.get("_qori_local_id") or item_id)
-        if item_id in dihapus or local_id in dihapus:
-            continue
-        target = remote_id.get(item_id) or remote_lokal.get(local_id)
-        if target is None:
-            teks = " ".join(str(item.get("teks") or "").strip().casefold().split())
-            target = remote_teks.get(teks)
-        if target is not None:
-            if item.get("dibaca"):
-                target["dibaca"] = True
-            continue
-        if item_id:
-            tertunda.append(item)
-
+    dihapus = set(st.session_state.get("notif_dihapus", {}).get(nama, set()))
     gabung = []
-    terpakai = set()
-    for item in tertunda + remote:
+    for item in remote:
         item_id = str(item.get("id") or "")
         local_id = str(item.get("_qori_local_id") or item_id)
-        if not item_id or item_id in terpakai:
+        source_key = str(item.get("_qori_source") or "")
+        if not item_id or item_id in dihapus or local_id in dihapus or source_key in dihapus:
             continue
-        if item_id in dihapus or local_id in dihapus:
-            continue
-        terpakai.add(item_id)
+        if item_id in dilihat or local_id in dilihat or source_key in dilihat:
+            item["dibaca"] = True
         gabung.append(item)
     return gabung, dilihat
 
 
 def _gabung_izin_tahap7(remote: list[dict]) -> list[dict]:
-    dokumen = _baca_json(IZIN_FILE, {})
-    lokal = dokumen.get("permintaan", []) if isinstance(dokumen, dict) else []
-    remote_id = {str(item.get("id")): item for item in remote}
-    remote_lokal = {str(item.get("local_id") or item.get("_qori_local_id")): item
-                    for item in remote
-                    if item.get("local_id") or item.get("_qori_local_id")}
-    remote_alasan = {
-        (" ".join(str(item.get("username") or "").strip().casefold().split()),
-         " ".join(str(item.get("alasan") or "").strip().casefold().split())): item
-        for item in remote
-        if item.get("alasan") and not item.get("local_id") and not item.get("_qori_local_id")
+    peta = {
+        str(item.get("id")): dict(item)
+        for item in st.session_state.get("permintaan_izin") or []
+        if isinstance(item, dict) and item.get("id")
     }
-    tertunda = []
-    for item in lokal if isinstance(lokal, list) else []:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("id") or "")
-        local_id = str(item.get("local_id") or item.get("_qori_local_id") or item_id)
-        target = remote_id.get(item_id) or remote_lokal.get(local_id)
-        if target is None:
-            kunci_alasan = (
-                " ".join(str(item.get("username") or "").strip().casefold().split()),
-                " ".join(str(item.get("alasan") or "").strip().casefold().split()),
-            )
-            target = remote_alasan.get(kunci_alasan)
-        if target is not None:
-            if (target.get("status") == "menunggu"
-                    and item.get("status") in ("disetujui", "ditolak")):
-                hasil = dict(item)
-                hasil["id"] = target["id"]
-                tertunda.append(hasil)
-            continue
-        if item_id:
-            tertunda.append(item)
-    return tertunda + remote
+    for item in remote:
+        if isinstance(item, dict) and item.get("id"):
+            peta[str(item["id"])] = dict(item)
+    return list(peta.values())
 
 
 def _muat_tahap7_supabase():
@@ -2729,9 +3598,10 @@ def _muat_tahap7_supabase():
         str(st.session_state.get("user_name") or ""),
         str(st.session_state.get("user_role") or ""),
     )
-    if st.session_state.get("_tahap7_identitas") == identitas:
-        return
-    st.session_state["_tahap7_identitas"] = identitas
+    if (st.session_state.get("_tahap7_identitas") == identitas
+            and all(st.session_state.get(kunci) is True for kunci in (
+                "_pengumuman_supabase_ok", "_notifikasi_supabase_ok", "_izin_supabase_ok"))):
+        return True
     for kunci in ("_pengumuman_supabase_ok", "_notifikasi_supabase_ok", "_izin_supabase_ok"):
         st.session_state[kunci] = False
 
@@ -2739,7 +3609,7 @@ def _muat_tahap7_supabase():
     if not token:
         for nama in ("qori_pengumuman_load", "qori_notifikasi_load", "qori_izin_load"):
             _log_tahap7_supabase(nama, "error", error="Sesi Supabase belum tersedia.")
-        return
+        return False
 
     nama = str(st.session_state.get("user_name") or "")
     for nama_rpc, kunci_ok in (
@@ -2776,6 +3646,12 @@ def _muat_tahap7_supabase():
         except Exception as exc:
             _log_tahap7_supabase(
                 nama_rpc, "error", error=f"Format {nama_rpc} tidak valid: {exc}")
+
+    siap = all(st.session_state.get(kunci) is True for kunci in (
+        "_pengumuman_supabase_ok", "_notifikasi_supabase_ok", "_izin_supabase_ok"))
+    if siap:
+        st.session_state["_tahap7_identitas"] = identitas
+    return siap
 
 
 def _log_tahap8_supabase(nama: str, status: str, jumlah: int = 0, error: str = ""):
@@ -2837,13 +3713,6 @@ def _tahap8_normalisasi_chat(chat: dict, index: int = 0) -> dict:
     }
 
 
-def _chat_file_aktif() -> Path:
-    nama = _tahap8_normal(st.session_state.get("user_username") or st.session_state.get("user_name"))
-    if not nama or nama == "kendar sultoni":
-        return CHAT_AI_FILE
-    return DATA_DIR / "chat_ai" / f"{_slug_nama(nama)}.json"
-
-
 def _tahap8_ai_dari_rpc(value) -> list[dict]:
     if not isinstance(value, (list, dict)):
         raise ValueError("RPC tidak mengembalikan array riwayat AI.")
@@ -2874,19 +3743,10 @@ def _tahap8_ai_dari_rpc(value) -> list[dict]:
 
 
 def _tahap8_gabung_ai(remote: list[dict]) -> list[dict]:
-    owner = _tahap8_normal(st.session_state.get("user_username") or st.session_state.get("user_name"))
-    path = _chat_file_aktif()
-    dokumen = _baca_json(path, {})
-    if not isinstance(dokumen, dict):
-        dokumen = {}
-    pemilik = _tahap8_normal(dokumen.get("pemilik"))
-    if (pemilik and pemilik != owner) or (not pemilik and owner != "kendar sultoni"):
-        dokumen = {}
-    dihapus = {str(item) for item in (dokumen.get("dihapus") or [])}
-    dihapus.update(str(item) for item in st.session_state.get("ai_dihapus", set()))
+    dihapus = {str(item) for item in st.session_state.get("ai_dihapus", set())}
     lokal = [
         _tahap8_normalisasi_chat(item, index)
-        for index, item in enumerate(dokumen.get("percakapan") or [])
+        for index, item in enumerate(st.session_state.get("ai_percakapan") or [])
         if isinstance(item, dict)
     ]
     peta = {}
@@ -2909,22 +3769,13 @@ def _tahap8_gabung_ai(remote: list[dict]) -> list[dict]:
     daftar = sorted(peta.values(), key=lambda c: str(c.get("id", "")))
     if not daftar:
         daftar = [_tahap8_chat_baru()]
-    aktif = str(dokumen.get("aktif") or "")
+    aktif = str(st.session_state.get("ai_chat_aktif") or "")
     if aktif not in {c["id"] for c in daftar}:
         aktif = daftar[-1]["id"]
     st.session_state.ai_percakapan = daftar
     st.session_state.ai_chat_aktif = aktif
     st.session_state.ai_dihapus = dihapus
     st.session_state.ai_sudah_dimuat = True
-    _tulis_json(path, {
-        "versi": 1,
-        "pemilik": owner,
-        "pemilik_nama": str(st.session_state.get("user_name") or owner),
-        "aktif": aktif,
-        "diperbarui": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-        "percakapan": daftar,
-        "dihapus": sorted(dihapus),
-    })
     return daftar
 
 
@@ -2941,49 +3792,43 @@ def _tahap8_settings_dari_rpc(value) -> list[dict]:
     return hasil
 
 
-def _tahap8_timestamp(value, fmt: str | None = None):
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        if not fmt:
-            return None
-        try:
-            parsed = datetime.strptime(str(value), fmt)
-        except (TypeError, ValueError):
-            return None
-    if parsed.tzinfo:
-        parsed = parsed.astimezone().replace(tzinfo=None)
-    return parsed
+_TAHAP8_PEMETAAN_WIDGET = {
+    "nama": "set_nama", "sekolah": "set_lembaga", "qori": "set_suara",
+    "level": "set_mode", "level_iqro": "set_iqro", "target": "set_target",
+    "notifikasi": "set_reminder", "huruf": "set_huruf",
+    "kecepatan": "set_kecepatan", "autoplay": "set_autoplay",
+    "tajwid": "set_tajwid", "notif_leader": "set_notif_leader",
+    "tema": "tema_aplikasi", "bahasa": "bahasa_aplikasi", "email": "set_email",
+}
+
+
+def _tahap8_terapkan_pengaturan_widget(remote: dict, fields=None):
+    for field, kunci in _TAHAP8_PEMETAAN_WIDGET.items():
+        if fields is not None and field not in fields:
+            continue
+        if field not in remote:
+            continue
+        if field in ("sekolah", "email") or remote[field] not in (None, ""):
+            st.session_state[kunci] = remote[field] if remote[field] is not None else ""
 
 
 def _tahap8_terapkan_settings(rows: list[dict]) -> bool:
     if not rows:
         return False
     remote = dict(rows[0]["settings"])
-    lokal = st.session_state.get("data_tersimpan") or _baca_autosave()
-    waktu_remote = _tahap8_timestamp(rows[0].get("updated_at"))
-    waktu_lokal = _tahap8_timestamp(lokal.get("terakhir_disimpan"), "%d/%m/%Y %H:%M:%S")
-    if waktu_lokal and waktu_remote and waktu_lokal > waktu_remote:
-        return False
-    if not remote.get("terakhir_disimpan"):
-        remote["terakhir_disimpan"] = (
-            waktu_remote.strftime("%d/%m/%Y %H:%M:%S") if waktu_remote
-            else datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
-    pemetaan = {
-        "nama": "set_nama", "sekolah": "set_lembaga", "qori": "set_suara",
-        "level": "set_mode", "level_iqro": "set_iqro", "target": "set_target",
-        "notifikasi": "set_reminder", "huruf": "set_huruf",
-        "kecepatan": "set_kecepatan", "autoplay": "set_autoplay",
-        "tajwid": "set_tajwid", "notif_leader": "set_notif_leader",
-        "tema": "tema_aplikasi", "bahasa": "bahasa_aplikasi", "email": "set_email",
-    }
-    for field, kunci in pemetaan.items():
-        if field in remote and remote[field] not in (None, ""):
-            st.session_state[kunci] = remote[field]
+    remote["terakhir_disimpan"] = str(remote.get("terakhir_disimpan") or "")
+    _tahap8_terapkan_pengaturan_widget(remote)
     if st.session_state.get("set_suara") not in QORI_LIST:
         st.session_state["set_suara"] = QORI_LIST[0]
+    try:
+        target = int(st.session_state.get("set_target") or 30)
+    except (TypeError, ValueError):
+        target = 30
+    target = max(5, min(60, target))
+    target_diubah = st.session_state.get("set_target") != target
+    st.session_state["set_target"] = target
+    if target_diubah:
+        remote["target"] = target
     jam = remote.get("jam_pengingat")
     if jam:
         try:
@@ -2991,21 +3836,28 @@ def _tahap8_terapkan_settings(rows: list[dict]) -> bool:
         except (TypeError, ValueError):
             pass
     st.session_state["data_tersimpan"] = remote
+    st.session_state["_qori_reset_action_id"] = str(remote.get("_qori_reset_action_id") or "")
     st.session_state["pengaturan_tersimpan"] = {
         **remote,
-        **{kunci: st.session_state[kunci] for kunci in pemetaan.values() if kunci in st.session_state},
+        **{kunci: st.session_state[kunci] for kunci in _TAHAP8_PEMETAAN_WIDGET.values()
+           if kunci in st.session_state},
     }
     st.session_state["_tampilan_aktif"] = {
         "tema": st.session_state.get("tema_aplikasi", "Terang"),
         "bahasa": st.session_state.get("bahasa_aplikasi", "Bahasa Indonesia"),
     }
-    _DISK_CFG.clear()
-    _DISK_CFG.update(remote)
-    try:
-        AUTOSAVE_FILE.write_text(json.dumps(remote, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
-    st.session_state["_sig_autosave"] = json.dumps(_kumpulkan_pengaturan(), sort_keys=True, default=str)
+    st.session_state["_autosave_shared_actions"] = copy.deepcopy(
+        remote.get("_qori_pending_actions") or [])
+    _terapkan_state_supabase(remote.get("_qori_state"))
+    st.session_state["_autosave_last_success"] = remote["terakhir_disimpan"]
+    st.session_state["terakhir_simpan"] = remote["terakhir_disimpan"]
+    st.session_state["_autosave_supabase_ok"] = bool(remote["terakhir_disimpan"])
+    st.session_state["_sig_autosave"] = json.dumps(
+        {"settings": _kumpulkan_pengaturan(),
+         "state": st.session_state.get("_qori_user_state") or {}},
+        sort_keys=True, default=str)
+    if target_diubah:
+        st.session_state.pop("_sig_autosave", None)
     return True
 
 
@@ -3016,8 +3868,7 @@ def _muat_tahap8_supabase():
         str(st.session_state.get("user_role") or ""),
     )
     if st.session_state.get("_tahap8_identitas") == identitas:
-        return
-    st.session_state["_tahap8_identitas"] = identitas
+        return True
     st.session_state["_ai_supabase_ok"] = False
     st.session_state["_settings_supabase_ok"] = False
     st.session_state["ai_sudah_dimuat"] = False
@@ -3027,7 +3878,7 @@ def _muat_tahap8_supabase():
     if not token:
         for nama in ("qori_ai_history_load", "qori_settings_load"):
             _log_tahap8_supabase(nama, "error", error="Sesi Supabase belum tersedia.")
-        return
+        return False
 
     rows, error = _rpc_konten("qori_ai_history_load", {"p_token": token})
     if error:
@@ -3056,18 +3907,33 @@ def _muat_tahap8_supabase():
             _log_tahap8_supabase("qori_settings_load", "error",
                                  error=f"Format qori_settings_load tidak valid: {exc}")
 
+    if st.session_state.get("_settings_supabase_ok") is True:
+        st.session_state["_tahap8_identitas"] = identitas
+    return st.session_state.get("_settings_supabase_ok") is True
+
 
 def _pastikan_cadangan_konten():
     if "_materi_json_cadangan" not in st.session_state:
         st.session_state["_materi_json_cadangan"] = {
             mode: dict(levels) for mode, levels in MATERI.items()
         }
+    if "_materi_dasar" not in st.session_state:
+        st.session_state["_materi_dasar"] = {
+            mode: dict(levels) for mode, levels in MATERI.items()
+        }
 
 
 def _terapkan_materi_supabase(data: dict):
     _pastikan_cadangan_konten()
+    dasar = st.session_state.get("_materi_dasar") or {}
+    for mode in MODE_LIST:
+        MATERI[mode] = copy.deepcopy(dasar.get(mode) or {})
     for catatan in data.get("level") or []:
         MATERI[catatan["mode"]][catatan["level"]] = catatan["konten"]
+    st.session_state["_materi_dasar"] = {
+        mode: dict(levels) for mode, levels in MATERI.items()
+    }
+    _terapkan_materi_personal()
     remote = {}
     for materi in data.get("kurikulum") or []:
         remote[str(materi["id"])] = materi
@@ -3259,45 +4125,34 @@ def load_users_supabase():
     return dict(rows[0]), None
 
 
-def save_users_supabase():
-    token = st.session_state.get("supabase_session_token")
-    if not token:
-        return False, "Sesi Supabase belum tersedia."
-    profil = st.session_state.get("data", {}).get("profil", {})
-    payload = {
-        "p_token": token,
-        "p_nama": profil.get("nama") or st.session_state.get("user_name") or "",
-        "p_email": profil.get("email") or "",
-        "p_foto": st.session_state.get("_foto_profil_aktif") or profil.get("foto") or "",
-        "p_target": int(profil.get("target") or 15),
-    }
-    rows, error = _rpc_users("qori_users_update_profile", payload)
-    if error:
-        return False, error
-    if not rows:
-        return False, "Sesi Supabase berakhir; profil tidak dapat disimpan."
-    return True, None
-
-
 def level_dari_xp(xp: int):
     level = min(MAX_LEVEL, xp // XP_PER_LEVEL + 1)
     frac = 0.0 if level >= MAX_LEVEL else (xp % XP_PER_LEVEL) / XP_PER_LEVEL
     return level, frac
 
 
-def _progress_dari_rows(rows: list) -> dict:
-    progress = {mode: {"xp": 0} for mode in MODE_LIST}
+def _progress_dari_rows(rows: list, metadata_rows: list | None = None) -> dict:
+    progress = {
+        mode: {"xp": 0, "level": 1, "halaman": 1, "skor_terakhir": None,
+               "jumlah_percobaan": 0, "materi_selesai": [], "revision": 0}
+        for mode in MODE_LIST
+    }
     mode_xp = {mode: 0 for mode in MODE_LIST}
     legacy_xp = {mode: 0 for mode in MODE_LIST}
     mode_meta = {}
+    mode_revision = {mode: -1 for mode in MODE_LIST}
+    canonical_ids = {f"mode:{mode.lower()}": mode for mode in MODE_LIST}
     for row in rows:
         if row.get("is_tes") is True or str(row.get("is_tes") or "").lower() in ("true", "1", "yes"):
             continue
         materi_id = str(row.get("materi_id") or "")
-        materi_nama = str(row.get("materi_nama") or row.get("mode") or "")
-        mode = next((m for m in MODE_LIST if m.lower() == materi_nama.lower()), None)
-        if mode is None and materi_id.startswith("mode:"):
-            mode = next((m for m in MODE_LIST if m.lower() == materi_id[5:].lower()), None)
+        if materi_id.startswith("mode:"):
+            mode = canonical_ids.get(materi_id)
+        else:
+            materi_nama = str(row.get("materi_nama") or row.get("mode") or "").casefold()
+            if materi_nama == "iqro":
+                materi_nama = "iqro'"
+            mode = next((m for m in MODE_LIST if m.lower() == materi_nama), None)
         if mode is None:
             continue
         try:
@@ -3311,9 +4166,24 @@ def _progress_dari_rows(rows: list) -> dict:
         xp = max(xp_baru, xp_lama)
         if materi_id.startswith("legacy:"):
             legacy_xp[mode] += xp
-        elif materi_id.startswith("mode:") or row.get("mode"):
+        elif materi_id.startswith("mode:"):
             mode_xp[mode] = max(mode_xp[mode], xp)
-            mode_meta[mode] = row
+            revision = _int_aman(row.get("revision"))
+            if revision >= mode_revision[mode]:
+                mode_revision[mode] = revision
+                mode_meta[mode] = row
+    for row in metadata_rows or []:
+        mode_name = str(row.get("mode") or row.get("materi_nama") or "").casefold()
+        if mode_name == "iqro":
+            mode_name = "iqro'"
+        mode = next((m for m in MODE_LIST if m.lower() == mode_name), None)
+        if mode is None:
+            continue
+        mode_meta[mode] = {**mode_meta.get(mode, {}), **row}
+        try:
+            mode_xp[mode] = max(mode_xp[mode], max(0, int(float(row.get("xp") or 0))))
+        except (TypeError, ValueError):
+            pass
     for mode in MODE_LIST:
         xp = max(mode_xp[mode], legacy_xp[mode])
         meta = mode_meta.get(mode, {})
@@ -3322,7 +4192,13 @@ def _progress_dari_rows(rows: list) -> dict:
             level = int(float(meta.get("level") or meta.get("level_terakhir") or 0))
         except (TypeError, ValueError):
             level = 0
-        progress[mode]["level"] = max(1, min(MAX_LEVEL, level or level_dari_xp(xp)[0]))
+        level_awal = level or level_dari_xp(xp)[0]
+        progress[mode]["level"] = max(1, min(MAX_LEVEL, level_awal))
+        try:
+            halaman = int(float(meta.get("halaman") or level_awal))
+        except (TypeError, ValueError):
+            halaman = level_awal
+        progress[mode]["halaman"] = max(1, halaman)
         try:
             progress[mode]["skor_terakhir"] = (
                 int(float(meta["skor_terakhir"])) if meta.get("skor_terakhir") is not None else None
@@ -3333,6 +4209,17 @@ def _progress_dari_rows(rows: list) -> dict:
             progress[mode]["jumlah_percobaan"] = max(0, int(meta.get("jumlah_percobaan") or 0))
         except (TypeError, ValueError):
             progress[mode]["jumlah_percobaan"] = 0
+        materi_selesai = meta.get("materi_selesai") or []
+        if isinstance(materi_selesai, str):
+            try:
+                materi_selesai = json.loads(materi_selesai)
+            except (json.JSONDecodeError, TypeError):
+                materi_selesai = []
+        progress[mode]["materi_selesai"] = (
+            [str(item) for item in materi_selesai]
+            if isinstance(materi_selesai, list) else []
+        )
+        progress[mode]["revision"] = max(0, _int_aman(meta.get("revision")))
     return progress
 
 
@@ -3343,29 +4230,19 @@ def load_progress_supabase():
     rows, error = _rpc_users("qori_progress_load", {"p_token": token})
     if error:
         return None, error
-    return _progress_dari_rows(rows or []), None
-
-
-def save_progress_supabase():
-    token = st.session_state.get("supabase_session_token")
-    if not token:
-        return False, "Sesi Supabase belum tersedia."
-    progress = st.session_state.get("data", {}).get("progress", {})
-    payload = {mode: int((progress.get(mode) or {}).get("xp") or 0) for mode in MODE_LIST}
-    _, error = _rpc_users("qori_progress_save", {
-        "p_token": token,
-        "p_progress": payload,
-    })
+    metadata_rows, error = _rpc_users("qori_progress_metadata_load", {"p_token": token})
     if error:
-        return False, error
-    return True, None
+        return None, error
+    return _progress_dari_rows(rows or [], metadata_rows or []), None
 
 
 def _terapkan_profil_supabase(profile: dict):
     nama = str(profile.get("nama") or st.session_state.get("user_name") or "")
     role = str(profile.get("role") or st.session_state.get("user_role") or "")
+    username = str(profile.get("username") or st.session_state.get("user_username") or "").strip()
     st.session_state.data["profil"] = {
         "nama": nama,
+        "username": username,
         "peran": role,
         "target": int(profile.get("target") or 15),
         "email": profile.get("email") or "",
@@ -3373,6 +4250,9 @@ def _terapkan_profil_supabase(profile: dict):
     }
     st.session_state.user_name = nama
     st.session_state.user_role = role
+    if username:
+        st.session_state.user_username = username
+        st.session_state.pengelola_level = level_pengelola(username)
     rel = str(profile.get("foto") or "")
     if rel:
         path = (ASSETS / rel).resolve()
@@ -3398,6 +4278,14 @@ def _muat_data_pengguna_supabase():
         st.session_state["supabase_users_error"] = error
         return False
     st.session_state.data["progress"] = progress
+    st.session_state["_qori_progress_supabase"] = copy.deepcopy(progress)
+    st.session_state["_qori_progress_observed"] = {
+        mode: {
+            "metadata": _progress_metadata(current),
+            "revision": max(0, _int_aman(current.get("revision"))),
+        }
+        for mode, current in progress.items()
+    }
     siswa, error = load_students_supabase()
     if error:
         st.session_state["supabase_users_error"] = error
@@ -3459,26 +4347,33 @@ def _simpan_profil_dari_pengaturan():
     if not nama_baru:
         st.session_state["_profil_error"] = "Nama tampilan tidak boleh kosong."
         return
-    nama_lama = st.session_state.data.get("profil", {}).get("nama") or st.session_state.user_name
-    if nama_baru != nama_lama and nama_lama in st.session_state.get("foto_profil", {}):
-        foto = st.session_state.foto_profil.pop(nama_lama)
-        st.session_state.foto_profil[nama_baru] = foto
-        ekstensi = "png" if "png" in str(foto.get("mime") or "png") else "jpg"
-        slug_baru = _slug_nama(nama_baru)
-        FOTO_DIR.mkdir(parents=True, exist_ok=True)
-        (FOTO_DIR / f"{slug_baru}.{ekstensi}").write_bytes(foto["data"])
-        if slug_baru != _slug_nama(nama_lama):
-            _hapus_berkas_foto(nama_lama)
-        st.session_state.data["profil"]["foto"] = f"profile_pics/{slug_baru}.{ekstensi}"
-        st.session_state["_foto_profil_aktif"] = st.session_state.data["profil"]["foto"]
+    profil_lama = copy.deepcopy(st.session_state.data.get("profil", {}))
+    nama_lama = profil_lama.get("nama") or st.session_state.user_name
+    kurikulum = st.session_state.get("_kurikulum") or {}
+    if nama_baru != nama_lama:
+        for kunci in ("selesai", "dipelajari"):
+            if nama_lama in kurikulum.get(kunci, {}):
+                kurikulum[kunci][nama_baru] = kurikulum[kunci].pop(nama_lama)
     st.session_state.data["profil"]["nama"] = nama_baru
     st.session_state.data["profil"]["email"] = st.session_state.get("set_email") or ""
     st.session_state.user_name = nama_baru
-    profil_ok, error = save_users_supabase()
+    hasil = autosave_supabase()
+    profil_ok = bool(hasil.get("ok"))
     if not profil_ok:
+        st.session_state.data["profil"] = profil_lama
+        st.session_state.user_name = nama_lama
+        st.session_state["set_nama"] = nama_lama
+        st.session_state["set_email"] = profil_lama.get("email") or ""
+        if nama_baru != nama_lama:
+            for kunci in ("selesai", "dipelajari"):
+                if nama_baru in kurikulum.get(kunci, {}):
+                    kurikulum[kunci][nama_lama] = kurikulum[kunci].pop(nama_baru)
+        error = str(hasil.get("error") or "Supabase tidak tersedia.")
         st.session_state["supabase_users_error"] = error
-        st.session_state["_profil_error"] = "Profil belum dapat disimpan: " + error
+        st.session_state["_profil_error"] = "Gagal Tersimpan: " + error
     else:
+        if nama_baru != nama_lama and nama_lama in st.session_state.get("foto_profil", {}):
+            st.session_state.foto_profil[nama_baru] = st.session_state.foto_profil.pop(nama_lama)
         st.session_state.pop("supabase_users_error", None)
         st.session_state["_profil_pesan"] = "Profil berhasil disimpan ke Supabase."
 
@@ -3495,7 +4390,6 @@ def _simpan_profil_dari_pengaturan():
         else:
             st.session_state["_profil_error"] = (
                 "Password belum dapat diubah: " + (error or "Supabase tidak tersedia."))
-    autosave_pengaturan()
 
 
 _muat_pengelola()
@@ -3594,70 +4488,108 @@ def update_student_score_supabase(nama, mode, nilai):
     return True, None
 
 
-# Hasil ujian dikirim langsung ke Supabase; JSON hanya cadangan setelah sukses.
-def _kirim_hasil_supabase(tabel, isi) -> bool:
-    client, error = get_supabase_client()
-    if error:
-        st.error(f"Gagal menyimpan hasil ujian ke Supabase: {error}")
-        return False
+def _timestamp_rpc(value=""):
+    if isinstance(value, datetime):
+        parsed = value
+    elif value:
+        try:
+            parsed = datetime.fromisoformat(str(value).strip())
+        except ValueError:
+            return str(value).strip()
+    else:
+        parsed = datetime.now(timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.astimezone(timezone.utc).isoformat(sep=" ", timespec="microseconds")
+
+
+def _waktu_rpc_ns(value) -> int:
     try:
-        client.table(tabel).insert(isi).execute()
-        return True
-    except Exception as exc:
-        st.error(f"Gagal menyimpan hasil ujian ke Supabase: {exc}")
-        return False
+        parsed = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        delta = parsed.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return ((delta.days * 86400 + delta.seconds) * 1_000_000_000
+                + delta.microseconds * 1000)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
+def _kirim_hasil_supabase(isi) -> dict:
+    action = _antre_autosave_bersama({"rpc": "qori_hasil_ujian_save", **isi})
+    hasil = autosave_supabase()
+    canceled = action["action_id"] in (hasil.get("canceled_action_ids") or [])
+    if canceled:
+        st.warning("Hasil ujian tidak disimpan karena sudah termasuk data yang direset.")
+    elif not hasil.get("ok"):
+        st.error("Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
+    return {
+        "ok": bool(hasil.get("ok")) and not canceled,
+        "shared_committed": not canceled and (bool(hasil.get("ok")) or action["action_id"] in (
+            hasil.get("committed_action_ids") or [])),
+        "canceled": canceled,
+        "error": str(hasil.get("error") or ""),
+    }
 
 
 def simpan_hasil_game(nama_siswa, mode, level, benar, total_soal, nilai,
-                      poin=None, is_tes=False):
+                      poin=None, is_tes=False, sesi_id="", tipe="game",
+                      created_at="") -> dict:
     role = st.session_state.get("user_role")
     if role == "Pengelola":
         if not _mode_tes_aktif():
             st.error("Pengelola harus mengaktifkan Mode Tes sebelum menyimpan hasil game.")
-            return False
+            return {"ok": False, "shared_committed": False}
         is_tes = True
     elif role == "Siswa":
         is_tes = False
     else:
         st.error("Peran ini tidak diizinkan menyimpan hasil game.")
-        return False
+        return {"ok": False, "shared_committed": False}
 
     username = st.session_state.get("user_username")
     if role == "Pengelola" and not username:
         st.error("Username Pengelola tidak tersedia untuk menyimpan Mode Tes.")
-        return False
+        return {"ok": False, "shared_committed": False}
     username = username or _username_siswa(nama_siswa)
     payload = {
-        "p_username": str(username or "").strip(),
-        "p_nama": str(nama_siswa or "").strip(),
-        "p_mode": mode,
-        "p_level": int(level),
-        "p_benar": int(benar),
-        "p_salah": max(0, int(total_soal) - int(benar)),
-        "p_total_soal": int(total_soal),
-        "p_poin": int(nilai if poin is None else poin),
-        "p_is_tes": bool(is_tes),
+        "username": str(username or "").strip(),
+        "nama": str(nama_siswa or "").strip(),
+        "mode": mode,
+        "level": int(level),
+        "benar": int(benar),
+        "salah": max(0, int(total_soal) - int(benar)),
+        "total_soal": int(total_soal),
+        "poin": int(nilai if poin is None else poin),
+        "is_tes": bool(is_tes),
+        "tipe": "materi" if str(tipe) == "materi" else "game",
     }
-    result, error = _rpc_users("qori_hasil_save", payload)
-    if error:
-        st.error(f"Gagal menyimpan hasil ke Supabase: {error}")
-        return False
-    status = _nilai_rpc(result)
-    if isinstance(status, dict):
-        berhasil = bool(status.get("ok") or status.get("success"))
-    else:
-        try:
-            berhasil = int(status) > 0
-        except (TypeError, ValueError):
-            berhasil = status is True
-    if not berhasil:
-        st.error(f"Gagal menyimpan hasil ke Supabase: status RPC {status!r}.")
-        return False
-    return True
+    payload["created_at"] = _timestamp_rpc(created_at)
+    identitas_sesi = {
+        "username": str(username or "").strip(),
+        "sesi_id": str(sesi_id or secrets.token_hex(8)),
+    }
+    payload["autosave_key"] = hashlib.sha256(
+        json.dumps(identitas_sesi, sort_keys=True).encode("utf-8")).hexdigest()
+    action = _antre_autosave_bersama({"rpc": "qori_hasil_game_save", **payload})
+    hasil = autosave_supabase()
+    canceled = action["action_id"] in (hasil.get("canceled_action_ids") or [])
+    if canceled:
+        st.warning("Hasil game tidak disimpan karena sudah termasuk data yang direset.")
+    elif not hasil.get("ok"):
+        st.error("Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
+    return {
+        "ok": bool(hasil.get("ok")) and not canceled,
+        "shared_committed": not canceled and (bool(hasil.get("ok")) or action["action_id"] in (
+            hasil.get("committed_action_ids") or [])),
+        "canceled": canceled,
+        "error": str(hasil.get("error") or ""),
+    }
 
 
 def simpan_hasil_ujian(nama_siswa, kategori, materi, jawaban, nilai, status,
-                       kelas="", username="", is_tes=False, level="", created_at=""):
+                       kelas="", username="", is_tes=False, level="", created_at="",
+                       autosave_key="") -> dict:
     role = st.session_state.get("user_role")
     if role == "Pengelola":
         is_tes = bool(is_tes) and _mode_tes_aktif()
@@ -3668,12 +4600,12 @@ def simpan_hasil_ujian(nama_siswa, kategori, materi, jawaban, nilai, status,
         username = username or st.session_state.get("user_username")
     else:
         st.error("Peran ini tidak diizinkan menyimpan hasil ujian.")
-        return False
+        return {"ok": False, "shared_committed": False}
 
     username = str(username or "").strip()
     if not username:
         st.error("Nilai ujian tidak dikirim karena username pengirim kosong.")
-        return False
+        return {"ok": False, "shared_committed": False}
     payload = {
         "username": username,
         "is_tes": bool(is_tes),
@@ -3684,35 +4616,252 @@ def simpan_hasil_ujian(nama_siswa, kategori, materi, jawaban, nilai, status,
         "skor": int(nilai),
         "jawaban": jawaban or [],
     }
-    if created_at:
-        payload["created_at"] = (created_at.strftime("%Y-%m-%d %H:%M:%S")
-                                 if isinstance(created_at, datetime) else str(created_at))
-    return _kirim_hasil_supabase("hasil_ujian", payload)
+    payload["created_at"] = _timestamp_rpc(created_at)
+    if not autosave_key:
+        dasar_key = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        autosave_key = hashlib.sha256(dasar_key).hexdigest()
+    payload = {
+        "autosave_key": autosave_key,
+        "username": payload["username"],
+        "is_tes": payload["is_tes"],
+        "level": payload["level"],
+        "nama_siswa": payload["nama_siswa"],
+        "kelas": payload["kelas"],
+        "materi": payload["materi"],
+        "skor": payload["skor"],
+        "jawaban": payload["jawaban"],
+        "created_at": payload.get("created_at"),
+    }
+    return _kirim_hasil_supabase(payload)
 
 
-def _reset_hasil_supabase():
-    client, error = get_supabase_client()
-    if error:
-        st.error(f"Gagal reset nilai di Supabase: {error}")
-        return False
-    for tabel in ("hasil_ujian", "hasil_game"):
+def _kunci_delta_reset(item):
+    if isinstance(item, dict) and item.get("id") not in (None, ""):
+        return "id:" + str(item["id"])
+    return "json:" + json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _gabung_delta_reset(baseline, current, target, path=""):
+    if current == baseline:
+        return copy.deepcopy(target)
+    if path.startswith("sessions."):
+        return copy.deepcopy(current)
+    numeric_delta = path in {"streak.current", "streak.longest", "tahfidz.hafalan"} or (
+        path.startswith("progress.") and path.endswith((".xp", ".jumlah_percobaan")))
+    if numeric_delta:
         try:
-            client.table(tabel).delete().gte("id", 0).execute()
-        except Exception as exc:
-            st.error(f"Gagal reset tabel {tabel} di Supabase: {exc}")
-            return False
-    try:
-        client.table("progress_belajar").update({
-            "xp": 0,
-            "nilai": 0,
-            "skor_terakhir": 0,
-            "jumlah_percobaan": 0,
-            "level": 1,
-        }).gte("id", 0).execute()
-    except Exception as exc:
-        st.error(f"Gagal reset progress di Supabase: {exc}")
-        return False
-    return True
+            lama = int(baseline or 0)
+            baru = int(current or 0)
+            hasil = int(target or 0)
+        except (TypeError, ValueError):
+            return copy.deepcopy(current)
+        return max(0, baru if baru < lama else hasil + baru - lama)
+    if isinstance(baseline, dict) and isinstance(current, dict):
+        result = copy.deepcopy(target if isinstance(target, dict) else {})
+        for key in list(baseline) + [key for key in current if key not in baseline]:
+            child_path = f"{path}.{key}" if path else str(key)
+            if key not in current:
+                result.pop(key, None)
+            elif key not in baseline:
+                result[key] = copy.deepcopy(current[key])
+            elif current[key] != baseline[key]:
+                result[key] = _gabung_delta_reset(
+                    baseline[key], current[key], result.get(key), child_path)
+        return result
+    if isinstance(baseline, list) and isinstance(current, list):
+        target_list = target if isinstance(target, list) else []
+        lama = {_kunci_delta_reset(item): item for item in baseline}
+        baru = {_kunci_delta_reset(item): item for item in current}
+        result = {_kunci_delta_reset(item): copy.deepcopy(item) for item in target_list}
+        for key in lama:
+            if key not in baru:
+                result.pop(key, None)
+        for key, item in baru.items():
+            if key not in lama or item != lama[key]:
+                result[key] = copy.deepcopy(item)
+        if path == "ai.conversations":
+            kosong = [key for key, item in result.items()
+                      if isinstance(item, dict) and not item.get("pesan")]
+            for key in kosong[1:]:
+                result.pop(key, None)
+        return list(result.values())
+    return copy.deepcopy(current)
+
+
+def _pulihkan_reset_duplikat(action, result):
+    checkpoint = st.session_state.get("_qori_reset_checkpoint")
+    baseline_settings = copy.deepcopy(
+        checkpoint.get("settings") if isinstance(checkpoint, dict)
+        else st.session_state.get("data_tersimpan") or {})
+    if not isinstance(baseline_settings, dict):
+        baseline_settings = {}
+    baseline_state = baseline_settings.get("_qori_state")
+    if not isinstance(baseline_state, dict):
+        baseline_state = _state_default()
+    current_state = _kumpulkan_state()
+    cap_waktu_lama = (
+        checkpoint.get("last_success") if isinstance(checkpoint, dict) else ""
+    ) or baseline_settings.get("terakhir_disimpan") or st.session_state.get(
+        "_autosave_last_success") or ""
+    current_settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+    current_settings.update(_kumpulkan_pengaturan())
+    current_settings["_qori_state"] = current_state
+    current_settings["_qori_pending_actions"] = copy.deepcopy(
+        st.session_state.get("_autosave_shared_actions") or [])
+    cache = st.session_state.get("_nilai_riwayat_cache")
+    current_history = copy.deepcopy(
+        cache if isinstance(cache, list)
+        else st.session_state.get("data", {}).get("hasil") or [])
+
+    _terapkan_reset_lokal(clear_state=bool(result.get("clear_state")))
+    _terapkan_revisi_progres_reset(result)
+    st.session_state.pop("_qori_progress_supabase", None)
+    target_state = _kumpulkan_state()
+    merged_state = _gabung_delta_reset(
+        baseline_state, current_state, target_state)
+    merged_state["badges"] = _lencana_otomatis(merged_state)
+    observed = st.session_state.setdefault("_qori_progress_observed", {})
+    for mode in MODE_LIST:
+        progress = (merged_state.get("progress") or {}).get(mode) or {}
+        observed[mode] = {
+            "metadata": _progress_metadata(progress),
+            "revision": max(0, _int_aman(progress.get("revision"))),
+        }
+    _terapkan_state_supabase(merged_state)
+
+    target_settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+    target_settings.update(_kumpulkan_pengaturan())
+    for key in ("_qori_state", "_qori_pending_actions", "terakhir_disimpan"):
+        baseline_settings.pop(key, None)
+        current_settings.pop(key, None)
+        target_settings.pop(key, None)
+    merged_settings = _gabung_delta_reset(
+        baseline_settings, current_settings, target_settings)
+    merged_settings["_qori_state"] = copy.deepcopy(merged_state)
+    merged_settings["_qori_pending_actions"] = copy.deepcopy(
+        st.session_state.get("_autosave_shared_actions") or [])
+    merged_settings["terakhir_disimpan"] = cap_waktu_lama
+    st.session_state["data_tersimpan"] = merged_settings
+
+    baseline_history_ids = {str(item) for item in action.get("baseline_history_ids") or []}
+    merged_history = [row for row in current_history
+                      if not baseline_history_ids
+                      or _identitas_hasil(row) not in baseline_history_ids]
+    data = st.session_state.setdefault("data", {})
+    data["hasil"] = copy.deepcopy(merged_history)
+    data["papan"] = {}
+    for row in merged_history:
+        nama = str(row.get("siswa") or "").strip()
+        if nama:
+            data["papan"][nama] = max(
+                data["papan"].get(nama, 0), _lb_int(row.get("skor"), 0))
+    st.session_state["_nilai_riwayat_cache"] = copy.deepcopy(merged_history)
+
+
+def _terapkan_revisi_progres_reset(result):
+    if not isinstance(result, dict):
+        return
+    revisions = result.get("progress_revision")
+    username = str(st.session_state.get("user_username") or "")
+    if (result.get("reset_siswa") is True
+            and result.get("username") != username
+            and st.session_state.get("user_role") == "Siswa"):
+        revisions = (result.get("student_progress_revision") or {}).get(username)
+    if not isinstance(revisions, dict):
+        return
+    progress = st.session_state.setdefault("data", {}).setdefault("progress", {})
+    observed = st.session_state.setdefault("_qori_progress_observed", {})
+    user_state = st.session_state.get("_qori_user_state")
+    state_progress = user_state.get("progress") if isinstance(user_state, dict) else None
+    if not isinstance(state_progress, dict):
+        state_progress = {}
+    reset_metadata = _progress_metadata({
+        "xp": 0, "level": 1, "halaman": 1, "skor_terakhir": 0,
+        "jumlah_percobaan": 0, "materi_selesai": [],
+    })
+    reset_created_ns = _waktu_rpc_ns(result.get("created_at"))
+    for mode in MODE_LIST:
+        reset_revision = max(0, _int_aman(revisions.get(mode)), reset_created_ns)
+        current = progress.setdefault(mode, {})
+        current_revision = max(0, _int_aman(current.get("revision")))
+        revision = max(current_revision, reset_revision)
+        current["revision"] = revision
+        state_progress.setdefault(mode, {})["revision"] = revision
+        metadata = (_progress_metadata(current)
+                    if current_revision > reset_revision else reset_metadata)
+        observed[mode] = {"metadata": copy.deepcopy(metadata),
+                          "revision": revision}
+    st.session_state.pop("_qori_progress_supabase", None)
+
+
+def _terapkan_reset_lokal(clear_state=False):
+    data = st.session_state.setdefault("data", {})
+    data["hasil"] = []
+    data["papan"] = {}
+    data["progress"] = {
+        mode: {"xp": 0, "level": 1, "halaman": 1, "skor_terakhir": 0,
+               "jumlah_percobaan": 0, "materi_selesai": []}
+        for mode in MODE_LIST
+    }
+    st.session_state.pop("_nilai_riwayat_cache", None)
+    st.session_state.pop("lb_meta", None)
+    nama = st.session_state.get("user_name") or ""
+    kurikulum = st.session_state.get("_kurikulum")
+    if nama and isinstance(kurikulum, dict):
+        kurikulum.setdefault("selesai", {})[nama] = []
+        kurikulum.setdefault("dipelajari", {})[nama] = []
+    for mode in MODE_LIST:
+        st.session_state.pop(f"belajar_level_{mode}", None)
+    for kunci in ("quiz", "mini", "ujian", "ujian_ai"):
+        _tutup_sesi(kunci)
+    if clear_state:
+        st.session_state["_qori_user_state"] = _state_default()
+        st.session_state["_kurikulum"] = {
+            "selesai": {}, "dipelajari": {}, "kustom": [],
+        }
+        st.session_state["ai_percakapan"] = [_tahap8_chat_baru()]
+        st.session_state["ai_chat_aktif"] = st.session_state.ai_percakapan[0]["id"]
+        st.session_state["ai_dihapus"] = set()
+        for kunci in list(st.session_state.keys()):
+            if kunci.startswith("set_"):
+                del st.session_state[kunci]
+        for kunci in ("data_tersimpan", "_sig_autosave", "_tampilan_aktif",
+                      "tema_aplikasi", "bahasa_aplikasi", "_autosave_failed_sig"):
+            st.session_state.pop(kunci, None)
+
+
+def _reset_hasil_supabase(reset_siswa=False, clear_state=False, checkpoint=None):
+    if not isinstance(st.session_state.get("_qori_reset_checkpoint"), dict):
+        st.session_state["_qori_reset_checkpoint"] = copy.deepcopy(
+            checkpoint or {
+                "settings": copy.deepcopy(st.session_state.get("data_tersimpan") or {}),
+                "last_success": st.session_state.get("_autosave_last_success") or "",
+                "sig": st.session_state.get("_sig_autosave") or "",
+            })
+    cache_riwayat = st.session_state.get("_nilai_riwayat_cache")
+    riwayat_baseline = (cache_riwayat if isinstance(cache_riwayat, list)
+                        else st.session_state.get("data", {}).get("hasil") or [])
+    action = _antre_autosave_bersama({
+        "rpc": "qori_hasil_reset_save", "reset_siswa": bool(reset_siswa),
+        "clear_state": bool(clear_state),
+        "baseline_history_ids": list(dict.fromkeys(
+            _identitas_hasil(row) for row in riwayat_baseline)),
+    })
+    hasil = autosave_supabase()
+    reset_terkonfirmasi = action["action_id"] in hasil.get("committed_action_ids", [])
+    checkpoint = st.session_state.get("_qori_reset_checkpoint")
+    if hasil.get("ok"):
+        st.session_state.pop("_qori_reset_checkpoint", None)
+    elif not reset_terkonfirmasi and isinstance(checkpoint, dict):
+        st.session_state["data_tersimpan"] = copy.deepcopy(checkpoint.get("settings") or {})
+        st.session_state["_autosave_last_success"] = checkpoint.get("last_success") or ""
+        st.session_state["_sig_autosave"] = checkpoint.get("sig") or ""
+        st.session_state["_autosave_failed_sig"] = st.session_state["_sig_autosave"]
+        st.session_state.pop("_qori_reset_checkpoint", None)
+    if not hasil.get("ok"):
+        st.error("Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
+    return {**hasil, "reset_committed": reset_terkonfirmasi,
+            "clear_state": bool(clear_state)}
 
 
 # ---------------------------------------------------------------------------
@@ -3938,6 +5087,10 @@ def render_login():
                     st.session_state.pop("pengelola_level", None)
                     st.error("Login Supabase berhasil, tetapi profil/progress gagal dimuat. Coba lagi.")
                     st.stop()
+                st.session_state.pop("_nilai_riwayat_cache", None)
+                st.session_state.pop("_nilai_riwayat_error", None)
+                st.session_state.data["hasil"] = []
+                st.session_state.data["papan"] = {}
                 nama = profile.get("nama") or rapikan_nama(username)
                 peran = profile.get("role")
                 if nama and peran in ("Pengelola", "Siswa"):
@@ -3956,10 +5109,25 @@ def render_login():
                         if nama not in sudah_login:
                             sudah_login.add(nama)
                             st.session_state.setdefault("login_baru", []).append(nama)
-                    _muat_tahap7_supabase()
-                    _muat_tahap8_supabase()
+                    if not _muat_tahap7_supabase() or not _muat_tahap8_supabase():
+                        st.session_state.pop("supabase_session_token", None)
+                        st.session_state.user_name = ""
+                        st.session_state.user_role = ""
+                        st.session_state.pop("user_username", None)
+                        st.session_state.pop("pengelola_level", None)
+                        st.session_state.pop("_qori_user_state", None)
+                        st.session_state.pop("data_tersimpan", None)
+                        st.session_state.data = data_awal()
+                        st.error("Login Supabase berhasil, tetapi data bersama atau pengaturan/state "
+                                 "gagal dimuat. Autosave dihentikan agar data lama tidak tertimpa. "
+                                 "Coba lagi.")
+                        st.stop()
                     _muat_tahap9_supabase()
-                    save_all_data()
+                    _catat_aktivitas_harian()
+                    hasil_simpan = save_all_data()
+                    if not hasil_simpan.get("ok"):
+                        st.error("Gagal Tersimpan: "
+                                 + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
                     st.rerun()
                 else:
                     st.session_state.pop("supabase_session_token", None)
@@ -3977,8 +5145,26 @@ if not st.session_state.user_name:
     render_login()
     st.stop()
 
-_muat_tahap7_supabase()
-_muat_tahap8_supabase()
+if not _muat_tahap7_supabase():
+    _log_bersama = st.session_state.get("_log_supabase_tahap7") or {}
+    _detail_bersama = next((item.get("error") for item in _log_bersama.values()
+                            if item.get("status") == "error" and item.get("error")), "")
+    st.error("Data pengumuman/notifikasi/izin Supabase gagal dimuat: "
+             + opsi_aman(str(_detail_bersama or "RPC tidak mengonfirmasi data."))
+             + ". Autosave dihentikan agar data remote tidak tertimpa.")
+    st.stop()
+if not _muat_tahap8_supabase():
+    _log_settings = (st.session_state.get("_log_supabase_tahap8") or {}).get(
+        "qori_settings_load") or {}
+    st.error("Pengaturan/state Supabase gagal dimuat: "
+             + opsi_aman(str(_log_settings.get("error") or "RPC tidak mengonfirmasi data."))
+             + ". Autosave dihentikan agar data remote tidak tertimpa.")
+    st.stop()
+_settings_kanonis = st.session_state.pop("_qori_settings_kanonis", None)
+if isinstance(_settings_kanonis, dict) and isinstance(
+        _settings_kanonis.get("settings"), dict):
+    _tahap8_terapkan_pengaturan_widget(
+        _settings_kanonis["settings"], _settings_kanonis.get("fields"))
 _muat_tahap9_supabase()
 if st.session_state.pop("_tahap8_perlu_rerun", False):
     st.rerun()
@@ -4013,11 +5199,11 @@ def waktu_aktivitas(teks: str) -> str:
 
 def papan_skor():
     rows = {}
-    for h in st.session_state.data.get("hasil", []):
+    for h in _riwayat_nilai():
         nama_h = str(h.get("siswa") or "").strip()
         if not nama_h:
             continue
-        rows[nama_h] = max(rows.get(nama_h, 0), int(h.get("skor", 0) or 0))
+        rows[nama_h] = max(rows.get(nama_h, 0), _lb_int(h.get("skor"), 0))
     return sorted(rows.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
@@ -4046,16 +5232,205 @@ def _username_siswa(nama):
     return " ".join(str(nama or "").strip().lower().split())
 
 
-def _rng_sesi(username, mode, level):
+def _lb_parse_tanggal(teks):
+    teks = str(teks or "").strip()
+    if not teks:
+        return None
+    try:
+        dt = datetime.fromisoformat(teks.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=None) if dt.tzinfo else dt
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(teks, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _lb_int(nilai, default=0):
+    try:
+        return int(float(nilai))
+    except (TypeError, ValueError):
+        return default
+
+
+def _rpc_tipe_hasil(row):
+    tipe = str(row.get("tipe") or row.get("jenis") or "").strip().casefold()
+    if tipe in ("exam", "ujian"):
+        tipe = "ujian"
+    elif tipe in ("mini", "game", "latihan"):
+        tipe = "game"
+    if not tipe:
+        if "poin" in row or ("benar" in row and ("salah" in row or "total_soal" in row)):
+            tipe = "game"
+        elif "nama_siswa" in row or "jawaban" in row:
+            tipe = "ujian"
+    if str(row.get("level") or "").strip().casefold() == "input manual":
+        tipe = "manual"
+    return tipe
+
+
+def _rpc_mode_hasil(row):
+    mode = _rpc_mode(row)
+    if mode:
+        return mode
+    materi = str(row.get("materi") or "").strip()
+    if materi in MODE_LIST:
+        return materi
+    for kategori, daftar in UJIAN_MATERI.items():
+        if materi in daftar:
+            return kategori
+    return ""
+
+
+def _rpc_ke_hasil(row):
+    if not isinstance(row, dict) or _rpc_is_tes(row):
+        return None
+    tipe = _rpc_tipe_hasil(row)
+    benar = _lb_int(row.get("benar"), 0)
+    total = _lb_int(row.get("total_soal") or row.get("total"), 0)
+    if not total and tipe in ("game", "materi"):
+        total = benar + _lb_int(row.get("salah"), 0)
+    if tipe in ("game", "materi") and total > 0:
+        skor = round(benar / total * 100)
+    else:
+        skor = _rpc_skor(row)
+        if skor is None and total > 0:
+            skor = round(benar / total * 100)
+    if skor is None:
+        return None
+    tanggal_mentah = row.get("created_at") or row.get("tanggal") or ""
+    tanggal_obj = _lb_parse_tanggal(tanggal_mentah)
+    tanggal = (tanggal_obj.strftime("%Y-%m-%d %H:%M") if tanggal_obj
+               else str(tanggal_mentah or ""))
+    return {
+        "id": str(row.get("id") or row.get("source_key") or ""),
+        "siswa": _rpc_nama(row),
+        "tipe": tipe,
+        "mode": _rpc_mode_hasil(row),
+        "level": row.get("level") or row.get("materi") or "",
+        "benar": benar,
+        "total": total,
+        "skor": skor,
+        "tanggal": tanggal,
+        "seed": str(row.get("seed") or ""),
+        "mulai": str(row.get("mulai") or tanggal),
+        "selesai": str(row.get("selesai") or tanggal),
+        "username": str(row.get("username") or ""),
+        "autosave_key": str(row.get("autosave_key") or ""),
+        "is_tes": False,
+    }
+
+
+def _identitas_hasil(h):
+    kunci = str(h.get("id") or h.get("source_key") or h.get("autosave_key") or "")
+    if not kunci:
+        dasar = json.dumps({
+            "username": h.get("username"), "siswa": h.get("siswa"),
+            "tipe": h.get("tipe"), "mode": h.get("mode"), "level": h.get("level"),
+            "tanggal": h.get("tanggal"), "skor": h.get("skor"),
+            "seed": h.get("seed"), "mulai": h.get("mulai"),
+        }, sort_keys=True, ensure_ascii=False, default=str)
+        kunci = hashlib.sha256(dasar.encode("utf-8")).hexdigest()
+    return f"{h.get('tipe') or 'hasil'}:{kunci}"
+
+
+def _sinkron_cache_hasil(rows):
+    data = st.session_state.data
+    data["hasil"] = copy.deepcopy(rows)
+    papan = {}
+    for h in rows:
+        nama = str(h.get("siswa") or "").strip()
+        if nama:
+            papan[nama] = max(papan.get(nama, 0), _lb_int(h.get("skor"), 0))
+    data["papan"] = papan
+
+
+def _muat_riwayat_nilai():
+    role = st.session_state.get("user_role")
+    if role == "Siswa":
+        nama = (st.session_state.get("user_name")
+                or st.session_state.data.get("profil", {}).get("nama"))
+        usernames = [st.session_state.get("user_username") or _username_siswa(nama)]
+    else:
+        usernames = [_username_siswa(nama) for nama, _ in SISWA_AWAL]
+        usernames.extend(
+            _username_siswa(d.get("nama"))
+            for d in st.session_state.data.get("siswa", []) or []
+            if str(d.get("nama") or "").strip()
+        )
+        pengirim = str(st.session_state.get("user_username") or "").strip()
+        if pengirim:
+            usernames.append(pengirim)
+    usernames = list(dict.fromkeys(u for u in usernames if u))
+
+    def muat(username):
+        return username, _rpc_users("qori_riwayat_load", {"p_username": username})
+
+    rows = []
+    errors = []
+    if usernames:
+        with ThreadPoolExecutor(max_workers=min(8, len(usernames))) as executor:
+            for username, (result, error) in executor.map(muat, usernames):
+                if error:
+                    errors.append(f"{username}: {error}")
+                    continue
+                if isinstance(result, dict):
+                    result = [result]
+                for row in result or []:
+                    record = _rpc_ke_hasil(row)
+                    if record:
+                        if not record.get("username"):
+                            record["username"] = username
+                        rows.append(record)
+    unik = []
+    terlihat = set()
+    for record in rows:
+        identitas = _identitas_hasil(record)
+        if identitas in terlihat:
+            continue
+        terlihat.add(identitas)
+        unik.append(record)
+    unik.sort(key=lambda h: _lb_parse_tanggal(h.get("tanggal")) or datetime.min)
+    if errors:
+        st.session_state["_nilai_riwayat_error"] = str(errors[0])
+        st.session_state["_nilai_riwayat_incomplete"] = True
+        st.error("Gagal memuat Nilai & Hasil dari Supabase: " + str(errors[0]))
+        cache = st.session_state.get("_nilai_riwayat_cache")
+        if isinstance(cache, list):
+            return cache
+    else:
+        st.session_state.pop("_nilai_riwayat_error", None)
+        st.session_state.pop("_nilai_riwayat_incomplete", None)
+        _sinkron_cache_hasil(unik)
+    st.session_state["_nilai_riwayat_cache"] = unik
+    return unik
+
+
+def _riwayat_nilai():
+    cache = st.session_state.get("_nilai_riwayat_cache")
+    if not isinstance(cache, list) or st.session_state.get("_nilai_riwayat_incomplete"):
+        cache = _muat_riwayat_nilai()
+    return cache
+
+
+if st.session_state.get("user_name") and not isinstance(
+        st.session_state.get("_nilai_riwayat_cache"), list):
+    _riwayat_nilai()
+
+
+def _rng_sesi(username, mode, level, tanggal=None):
     """Acak deterministik per siswa per hari: refresh tetap sama, siswa/besok beda."""
-    tgl = datetime.now().strftime("%Y%m%d")
+    tgl = _tanggal_seed(tanggal).replace("-", "")
     return random.Random(f"{str(username).strip().lower()}_{tgl}_{mode}_{level}")
 
 
-def _kode_sesi(username, mode, level):
+def _kode_sesi(username, mode, level, tanggal=None):
     nama = str(username).strip().upper().split()
     awal = nama[0] if nama else "SISWA"
-    tgl = datetime.now().strftime("%d%m")
+    tgl = datetime.strptime(_tanggal_seed(tanggal), "%Y-%m-%d").strftime("%d%m")
     level_teks = str(level).strip().upper().replace(" ", "-")
     if level_teks.isdigit():
         level_teks = "L" + level_teks
@@ -4120,7 +5495,9 @@ def badge_tier(tier: int):
 def mulai_sesi(tipe: str, mode: str, level: int):
     data = st.session_state.data
     peserta = _nama_peserta()
-    rng = _rng_sesi(peserta, mode, level)
+    level_awal = int(level)
+    seed_date = datetime.now().strftime("%Y-%m-%d")
+    rng = _rng_sesi(peserta, mode, level_awal, seed_date)
     mulai = datetime.now()
     xp_awal = data["progress"].get(mode, {"xp": 0})["xp"]
     if tipe == "ujian":
@@ -4128,21 +5505,24 @@ def mulai_sesi(tipe: str, mode: str, level: int):
         if soal:
             level = round(sum(q["level"] for q in soal) / len(soal))
     else:
-        soal = [acak_pilihan(q, rng) for q in susun_soal(mode, level, tipe, rng)]
+        soal = [acak_pilihan(q, rng) for q in susun_soal(mode, level_awal, tipe, rng)]
     st.session_state.quiz = {
         "id": mulai.strftime("%H%M%S%f"),
         "acak_id": rng.randint(1, 99999),
         "tipe": tipe,
         "mode": mode,
         "level": level,
+        "level_awal": level_awal,
+        "seed_date": seed_date,
         "peserta": peserta,
-        "seed": _kode_sesi(peserta, mode, level),
+        "seed": _kode_sesi(peserta, mode, level, seed_date),
         "mulai": mulai.strftime("%Y-%m-%d %H:%M"),
         "selesai": None,
         "soal": soal,
         "idx": 0,
         "benar": 0,
         "picked": None,
+        "pilihan_sementara": None,
         "finished": False,
         "xp_awal": xp_awal,
         "naik": False,
@@ -4166,7 +5546,7 @@ def simpan_hasil(tipe: str, mode: str, level: int, benar: int, total: int, xp_aw
         st.error("Peran ini tidak diizinkan menyimpan hasil.")
         return skor, False, False
     q = st.session_state.get("quiz") or {}
-    selesai = datetime.now().strftime("%Y-%m-%d %H:%M")
+    selesai = str(q.get("_tanggal_remote") or datetime.now().strftime("%Y-%m-%d %H:%M"))
     nama = data["profil"]["nama"]
     if tipe == "ujian":
         is_tes = _mode_tes_aktif()
@@ -4174,15 +5554,82 @@ def simpan_hasil(tipe: str, mode: str, level: int, benar: int, total: int, xp_aw
             st.error("Pengelola harus mengaktifkan Mode Tes sebelum menyimpan hasil ujian.")
             return skor, False, False
         username = (st.session_state.get("user_username") or _username_siswa(nama))
-        if not simpan_hasil_ujian(
-            nama, mode, mode, [], skor,
-            "Lulus" if skor >= BATAS_TUNTAS else "Belum lulus",
-            kelas=_kelas_dari_nama(nama), username=username,
-            is_tes=is_tes, level=str(level), created_at=selesai,
-        ):
-            return skor, False, False
+        if not q.get("_hasil_remote_tersimpan"):
+            kirim = simpan_hasil_ujian(
+                nama, mode, mode, [], skor,
+                "Lulus" if skor >= BATAS_TUNTAS else "Belum lulus",
+                kelas=_kelas_dari_nama(nama), username=username,
+                is_tes=is_tes, level=str(level), created_at=selesai,
+                autosave_key=hashlib.sha256(
+                    f"{username}|{q.get('id')}|{q.get('mulai')}".encode("utf-8")
+                ).hexdigest(),
+            )
+            if not kirim.get("ok") and not kirim.get("shared_committed"):
+                if kirim.get("canceled"):
+                    q["_hasil_dibatalkan"] = True
+                return skor, False, False
+            q["_hasil_remote_tersimpan"] = True
+            q["_tanggal_remote"] = selesai
+            st.session_state.pop("_nilai_riwayat_cache", None)
         if is_tes:
+            hasil_simpan = autosave_supabase()
+            if not hasil_simpan.get("ok"):
+                st.error("Gagal Tersimpan: "
+                         + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+                return skor, False, False
             return skor, False, True
+        progres = data["progress"].setdefault(mode, {"xp": 0})
+        if not q.get("_state_lokal_dibuat"):
+            data["hasil"].append({
+                "siswa": nama,
+                "tipe": tipe,
+                "mode": mode,
+                "level": level,
+                "benar": benar,
+                "total": total,
+                "skor": skor,
+                "tanggal": selesai,
+                "seed": q.get("seed") or "",
+                "mulai": q.get("mulai") or selesai,
+                "selesai": selesai,
+                "username": username,
+                "is_tes": False,
+            })
+            progres["xp"] = int(progres.get("xp") or 0) + skor
+            data.setdefault("papan", {})
+            data["papan"][nama] = max(data["papan"].get(nama, 0), skor)
+            q["_state_lokal_dibuat"] = True
+        hasil_simpan = save_all_data()
+        if not hasil_simpan.get("ok"):
+            st.error("Hasil ujian sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                     + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+            return skor, False, False
+        st.session_state.pop("_nilai_riwayat_cache", None)
+        naik = level_dari_xp(progres["xp"])[0] > level_dari_xp(xp_awal)[0]
+        return skor, naik, True
+
+    is_tes = _mode_tes_aktif()
+    if not q.get("_hasil_remote_tersimpan"):
+        kirim = simpan_hasil_game(nama, mode, level, benar, total, skor,
+                                  poin=skor, is_tes=is_tes, sesi_id=q.get("id"),
+                                  tipe=tipe, created_at=selesai)
+        if not kirim.get("ok") and not kirim.get("shared_committed"):
+            if kirim.get("canceled"):
+                q["_hasil_dibatalkan"] = True
+            return skor, False, False
+        q["_hasil_remote_tersimpan"] = True
+        q["_tanggal_remote"] = selesai
+        st.session_state.pop("_nilai_riwayat_cache", None)
+    if is_tes:
+        hasil_simpan = autosave_supabase()
+        if not hasil_simpan.get("ok"):
+            st.error("Gagal Tersimpan: "
+                     + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+            return skor, False, False
+        return skor, False, True
+
+    progres = data["progress"].setdefault(mode, {"xp": 0})
+    if not q.get("_state_lokal_dibuat"):
         data["hasil"].append({
             "siswa": nama,
             "tipe": tipe,
@@ -4195,50 +5642,24 @@ def simpan_hasil(tipe: str, mode: str, level: int, benar: int, total: int, xp_aw
             "seed": q.get("seed") or "",
             "mulai": q.get("mulai") or selesai,
             "selesai": selesai,
-            "username": username,
-            "is_tes": False,
         })
-        progres = data["progress"].setdefault(mode, {"xp": 0})
         progres["xp"] = int(progres.get("xp") or 0) + skor
+        level_baru = level_dari_xp(progres["xp"])[0]
+        progres["level"] = level_baru
+        progres["skor_terakhir"] = skor
+        progres["jumlah_percobaan"] = int(progres.get("jumlah_percobaan") or 0) + 1
         data.setdefault("papan", {})
         data["papan"][nama] = max(data["papan"].get(nama, 0), skor)
-        save_all_data()
-        st.session_state.pop("_nilai_riwayat_cache", None)
-        naik = level_dari_xp(progres["xp"])[0] > level_dari_xp(xp_awal)[0]
-        return skor, naik, True
-
-    is_tes = _mode_tes_aktif()
-    if not simpan_hasil_game(nama, mode, level, benar, total, skor,
-                             poin=skor, is_tes=is_tes):
-        return skor, False, False
-    if is_tes:
-        return skor, False, True
-
-    data["hasil"].append({
-        "siswa": nama,
-        "tipe": tipe,
-        "mode": mode,
-        "level": level,
-        "benar": benar,
-        "total": total,
-        "skor": skor,
-        "tanggal": selesai,
-        "seed": q.get("seed") or "",
-        "mulai": q.get("mulai") or selesai,
-        "selesai": selesai,
-    })
-    progres = data["progress"].setdefault(mode, {"xp": 0})
-    progres["xp"] = int(progres.get("xp") or 0) + skor
+        q["_state_lokal_dibuat"] = True
     level_baru = level_dari_xp(progres["xp"])[0]
-    progres["level"] = level_baru
-    progres["skor_terakhir"] = skor
-    progres["jumlah_percobaan"] = int(progres.get("jumlah_percobaan") or 0) + 1
-    data.setdefault("papan", {})
-    data["papan"][nama] = max(data["papan"].get(nama, 0), skor)
     naik = level_baru > level_dari_xp(xp_awal)[0]
     if naik:
         st.session_state[f"belajar_level_{mode}"] = level_baru
-    save_all_data()
+    hasil_simpan = save_all_data()
+    if not hasil_simpan.get("ok"):
+        st.error("Hasil game sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                 + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+        return skor, False, False
     st.session_state.pop("_nilai_riwayat_cache", None)
     return skor, naik, True
 
@@ -4253,6 +5674,9 @@ def selesaikan_sesi():
     q["naik"] = naik if tersimpan else False
     if not tersimpan:
         q["gagal_simpan"] = (
+            "Hasil sesi sudah tersimpan di Supabase, tetapi autosave QORI gagal. "
+            "Silakan coba sinkronkan kembali."
+            if q.get("_hasil_remote_tersimpan") else
             "Hasil sesi gagal disimpan ke Supabase. Silakan coba kirim kembali.")
         st.rerun()
         return
@@ -4278,6 +5702,9 @@ def _selesaikan_waktu():
              finished=True, expired=True)
     if not tersimpan:
         q["gagal_simpan"] = (
+            "Waktu habis. Hasil sesi sudah tersimpan di Supabase, tetapi autosave "
+            "QORI gagal. Silakan coba sinkronkan kembali."
+            if q.get("_hasil_remote_tersimpan") else
             "Waktu habis, tetapi hasil sesi gagal disimpan ke Supabase. "
             "Silakan coba kirim kembali.")
     else:
@@ -4300,6 +5727,16 @@ def tampilkan_timer_ujian():
         _selesaikan_waktu()
 
 
+def _quiz_catat_pilihan(quiz_id, idx, kunci):
+    q = st.session_state.get("quiz") or {}
+    if q.get("id") != quiz_id:
+        return
+    pilihan = st.session_state.get(kunci)
+    if q.get("pilihan_sementara") != pilihan:
+        q["pilihan_sementara"] = pilihan
+        autosave_supabase()
+
+
 def render_quiz():
     q = st.session_state.quiz
     mode, level, tipe = q["mode"], q["level"], q["tipe"]
@@ -4315,7 +5752,7 @@ def render_quiz():
             else:
                 selesaikan_sesi()
         if st.button("✖ Batalkan sesi", use_container_width=True):
-            st.session_state.pop("quiz", None)
+            _tutup_sesi("quiz")
             st.rerun()
         return
 
@@ -4342,13 +5779,27 @@ def render_quiz():
         st.write("")
         k1, k2, k3 = st.columns(3)
         if k1.button("🔁 Ulangi sesi", use_container_width=True, type="primary"):
-            mulai_sesi(tipe, mode, level)
+            if q.get("judul"):
+                q.update(
+                    id=secrets.token_hex(8), idx=0, benar=0, picked=None,
+                    pilihan_sementara=None, finished=False, gagal_simpan=None,
+                    selesai=None, skor=0, naik=False, expired=False,
+                    mulai=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    batas=datetime.now() + timedelta(seconds=BATAS_UJIAN),
+                    xp_awal=st.session_state.data["progress"].get(
+                        mode, {"xp": 0}).get("xp", 0),
+                )
+                q.pop("_hasil_remote_tersimpan", None)
+                q.pop("_state_lokal_dibuat", None)
+                st.rerun()
+            else:
+                mulai_sesi(tipe, mode, level)
         if k2.button("📊 Lihat Nilai & Hasil", use_container_width=True):
-            st.session_state.pop("quiz", None)
+            _tutup_sesi("quiz")
             st.session_state.menu = "Nilai & Hasil"
             st.rerun()
         if k3.button("🏠 Kembali ke Dashboard", use_container_width=True):
-            st.session_state.pop("quiz", None)
+            _tutup_sesi("quiz")
             st.session_state.menu = "Dashboard"
             st.rerun()
         return
@@ -4373,13 +5824,17 @@ def render_quiz():
     radio_key = f"radio_{q['id']}_{q['idx']}"
     picked = q["picked"]
     if picked is None:
+        sementara = q.get("pilihan_sementara")
+        index_awal = soal["options"].index(sementara) if sementara in soal["options"] else None
         pilihan = st.radio(
-            "Pilih satu jawaban", soal["options"], index=None,
-            key=radio_key, label_visibility="collapsed",
+            "Pilih satu jawaban", soal["options"], index=index_awal,
+            key=radio_key, on_change=_quiz_catat_pilihan,
+            args=(q["id"], q["idx"], radio_key), label_visibility="collapsed",
         )
         if st.button("Kirim jawaban", type="primary", use_container_width=True,
                      disabled=pilihan is None):
             q["picked"] = pilihan
+            q.pop("pilihan_sementara", None)
             if pilihan == soal["answer"]:
                 q["benar"] += 1
             st.rerun()
@@ -4398,10 +5853,11 @@ def render_quiz():
             else:
                 q["idx"] += 1
                 q["picked"] = None
+                q["pilihan_sementara"] = None
                 st.rerun()
 
     if st.button("✖ Batalkan sesi", use_container_width=True):
-        st.session_state.pop("quiz", None)
+        _tutup_sesi("quiz")
         st.rerun()
 
 
@@ -4469,7 +5925,7 @@ def nav_button(label: str, key: str, target: str, sub_mode: str | None = None,
             if sub_mode:
                 st.session_state.mode = sub_mode
                 st.session_state.mini_mode = sub_mode
-        st.session_state.pop("quiz", None)
+        _tutup_sesi("quiz")
         st.rerun()
 
 
@@ -4573,6 +6029,16 @@ with st.sidebar:
                    + opsi_aman(st.session_state["supabase_users_error"]))
     if st.button(T("Keluar", "Log out", "تسجيل الخروج"), key="logout",
                  use_container_width=True):
+        if st.session_state.get("supabase_session_token") and (
+                st.session_state.get("_autosave_shared_actions")
+                or st.session_state.get("_autosave_failed_sig")):
+            hasil_logout = autosave_supabase()
+            if not hasil_logout.get("ok"):
+                st.error(T("Logout ditunda karena data belum tersimpan: ",
+                           "Log out delayed because data is not saved: ",
+                           "تم تأجيل الخروج لأن البيانات لم تُحفظ: ")
+                         + str(hasil_logout.get("error") or "Supabase gagal."))
+                st.stop()
         st.session_state.user_name = ""
         st.session_state.user_role = ""
         st.session_state.pop("user_username", None)
@@ -4580,17 +6046,25 @@ with st.sidebar:
         st.session_state.pop("supabase_users_error", None)
         st.session_state.pop("pengelola_level", None)
         st.session_state.pop("permintaan_izin", None)
-        st.session_state.pop("quiz", None)
-        st.session_state.pop("mini", None)
-        st.session_state.pop("chat_ai", None)
+        for _kunci_sesi in ("quiz", "mini", "ujian", "ujian_ai", "chat_ai"):
+            st.session_state.pop(_kunci_sesi, None)
+        for _kunci in list(st.session_state.keys()):
+            if _kunci.startswith(("radio_", "mini_", "ujian_", "ai_kuis_")):
+                del st.session_state[_kunci]
         for _kunci_ai in ("ai_percakapan", "ai_chat_aktif", "ai_sudah_dimuat",
                           "ai_dihapus", "ai_kuis", "ai_kuis_hasil", "ai_audio_otomatis",
                           "ai_autoplay_id", "ai_mic_hash", "ai_flash",
                           "ai_flash_error", "ai_prompt_awal"):
             st.session_state.pop(_kunci_ai, None)
-        for _kunci_mat in ("_kurikulum", "mat_flash", "mat_balloons",
+        for _kunci_mat in ("_kurikulum", "mat_flash", "mat_flash_error", "mat_balloons",
                            "mat_filter_kategori", "mat_cari", "mat_filter_status"):
             st.session_state.pop(_kunci_mat, None)
+        _materi_dasar = st.session_state.get("_materi_dasar")
+        if isinstance(_materi_dasar, dict):
+            MATERI.clear()
+            MATERI.update(copy.deepcopy(_materi_dasar))
+        st.session_state.pop("_materi_dasar", None)
+        st.session_state.pop("_materi_json_cadangan", None)
         for _kunci_konten in ("_konten_supabase_dicoba", "_materi_supabase",
                               "_materi_level_supabase_ok", "_materi_supabase_ok",
                               "_bank_soal_supabase", "_bank_soal_supabase_ok",
@@ -4607,22 +6081,53 @@ with st.sidebar:
         for _kunci_tahap9 in ("_tahap9_identitas", "_tahap9_load_ok",
                               "_profile_photo_supabase_ok"):
             st.session_state.pop(_kunci_tahap9, None)
-        _pulihkan_tahap7_json()
-        _pulihkan_konten_json()
+        for _kunci_user in ("_qori_user_state", "data_tersimpan", "pengaturan_tersimpan",
+                            "_qori_settings_kanonis", "_qori_reset_action_id",
+                            "_qori_streak", "_qori_badges", "_qori_favorites", "_qori_notes",
+                            "_autosave_supabase_ok", "_autosave_supabase_error",
+                            "_settings_supabase_error", "_autosave_last_success",
+                            "_sig_autosave", "_autosave_failed_sig", "_autosave_shared_actions",
+                            "_nilai_riwayat_cache", "_nilai_riwayat_incomplete",
+                            "lb_meta", "peringkat_terakhir",
+                           "_tampilan_aktif", "foto_profil",
+                            "_foto_profil_aktif", "_asset_supabase",
+                            "_asset_supabase_ok", "_asset_shared_token",
+                            "pengumuman", "notif",
+                            "notif_dilihat", "notif_dihapus"):
+            st.session_state.pop(_kunci_user, None)
+        for _kunci in list(st.session_state.keys()):
+            if _kunci.startswith("set_") or _kunci.startswith("belajar_level_"):
+                del st.session_state[_kunci]
+        st.session_state.pop("tema_aplikasi", None)
+        st.session_state.pop("bahasa_aplikasi", None)
+        st.session_state.data = data_awal()
         st.session_state.pop("menu", None)
         st.session_state.pop("locked_mode", None)
         st.rerun()
-    _terakhir_auto = ((st.session_state.get("data_tersimpan") or _DISK_CFG or {})
-                      .get("terakhir_disimpan")
-                      or st.session_state.get("terakhir_simpan") or "-")
-    st.markdown(
-        '<div class="sb-save">'
-        + T("💾 Autosave Otomatis - Terakhir disimpan: ",
-            "💾 Autosave Enabled - Last saved: ",
-            "💾 حفظ تلقائي - آخر حفظ: ")
-        + f'{opsi_aman(_terakhir_auto)}</div>',
-        unsafe_allow_html=True,
-    )
+    _error_auto = (st.session_state.get("_autosave_supabase_error")
+                   or st.session_state.get("_settings_supabase_error") or "")
+    _terakhir_auto = st.session_state.get("_autosave_last_success") or ""
+    if _error_auto:
+        _status_auto = (
+            '<div class="sb-save" style="color:#dc2626;font-weight:700">'
+            + T("Gagal Tersimpan: ", "Save failed: ", "فشل الحفظ: ")
+            + opsi_aman(str(_error_auto)) + '</div>')
+    elif st.session_state.get("_autosave_supabase_ok") is True and _terakhir_auto:
+        _status_auto = (
+            '<div class="sb-save">'
+            + T("✅ Tersimpan Otomatis - ", "✅ Autosaved - ", "✅ محفوظ تلقائيًا - ")
+            + opsi_aman(str(_terakhir_auto)) + '</div>')
+    else:
+        _status_auto = (
+            '<div class="sb-save">'
+            + T("Autosave Otomatis - Menunggu perubahan",
+                "Autosave enabled - Waiting for changes",
+                "الحفظ التلقائي - في انتظار التغييرات") + '</div>')
+    st.markdown(_status_auto, unsafe_allow_html=True)
+    if _error_auto and st.button(T("🔄 Coba simpan kembali", "🔄 Retry save", "🔄 إعادة الحفظ"),
+                                key="autosave_retry"):
+        autosave_supabase()
+        st.rerun()
     st.markdown('<div class="sb-mosque">' + MOSQUE_SVG + '</div>', unsafe_allow_html=True)
 
 HERO_IMG = asset_b64("hero.jpg")
@@ -4725,35 +6230,48 @@ def daftar_notif(nama: str):
 
 
 def tambah_notif(nama: str, kunci: str, teks: str):
-    dilihat = st.session_state.setdefault("notif_dilihat", {}).setdefault(nama, set())
-    if kunci in dilihat:
+    daftar = daftar_notif(nama)
+    if kunci in st.session_state.setdefault("notif_dihapus", {}).setdefault(nama, set()):
         return False
-    dilihat.add(kunci)
+    if any(str(item.get("_qori_source") or item.get("id") or "") == kunci for item in daftar):
+        return False
     seq = st.session_state.get("notif_seq", 0) + 1
     st.session_state["notif_seq"] = seq
-    daftar_notif(nama).insert(0, {
+    daftar.insert(0, {
         "id": f"n{seq}",
+        "_qori_source": kunci,
         "teks": teks,
         "waktu": datetime.now().strftime("%d/%m %H:%M"),
         "dibaca": False,
+    })
+    username = st.session_state.get("user_username") or ""
+    nama_username = " ".join(str(nama or "").strip().lower().split())
+    recipient = username if username and nama_username in {
+        " ".join(str(username).strip().lower().split()),
+        " ".join(str(st.session_state.get("user_name") or "").strip().lower().split()),
+    } else nama
+    _antre_autosave_bersama({
+        "rpc": "qori_notifikasi_send",
+        "recipient": recipient,
+        "source": kunci,
+        "teks": teks,
     })
     return True
 
 
 def perbarui_notifikasi(nama: str, peran: str):
     berubah = False
-    data = st.session_state.data
-    hasil = data.get("hasil", [])
+    hasil = _riwayat_nilai()
     if peran == "Pengelola":
         nama_pengelola = {rapikan_nama(n) for n in PENGELOLA}
-        for i, h in enumerate(hasil):
+        for h in hasil:
             siswa = str(h.get("siswa") or "")
             if siswa in nama_pengelola:
                 continue
             jenis = {"game": "Game", "materi": "Materi"}.get(h.get("tipe"), "Ujian")
             berubah |= tambah_notif(
                 nama,
-                f"aktivitas:{i}:{siswa}:{h.get('tanggal')}:{h.get('skor')}",
+                f"aktivitas:{_identitas_hasil(h)}",
                 f"🧑‍🎓 <b>{opsi_aman(siswa)}</b> selesai {jenis} "
                 f"{opsi_aman(str(h.get('mode')))} · Nilai <b>{h.get('skor')}</b>",
             )
@@ -4761,30 +6279,76 @@ def perbarui_notifikasi(nama: str, peran: str):
             berubah |= tambah_notif(nama, f"login:{siswa}",
                                     f"🆕 Siswa baru login pertama kali: <b>{opsi_aman(siswa)}</b>")
     else:
-        for i, h in enumerate(hasil):
+        for h in hasil:
             if h.get("siswa") != nama:
                 continue
             jenis = {"game": "Game", "materi": "Materi"}.get(h.get("tipe"), "Ujian")
             berubah |= tambah_notif(
                 nama,
-                f"nilai:{i}:{h.get('tanggal')}:{h.get('skor')}",
+                f"nilai:{_identitas_hasil(h)}",
                 f"📊 Nilai kamu sudah keluar: {jenis} "
                 f"{opsi_aman(str(h.get('mode')))} · Nilai <b>{h.get('skor')}</b>",
             )
         for p in st.session_state.get("pengumuman", []):
             berubah |= tambah_notif(nama, f"pengumuman:{p['id']}",
                                     f"📢 Pengumuman baru dari Pengelola: {opsi_aman(p['teks'])}")
-        posisi = next((i + 1 for i, (n, _) in enumerate(papan_skor()) if n == nama), None)
+        papan = papan_skor()
+        posisi = next((i + 1 for i, (n, _) in enumerate(papan) if n == nama), None)
         if posisi:
             terakhir = st.session_state.setdefault("peringkat_terakhir", {})
             lama = terakhir.get(nama)
             terakhir[nama] = posisi
             if lama and lama != posisi:
-                berubah |= tambah_notif(nama, f"peringkat:{lama}:{posisi}:{len(hasil)}",
+                snapshot = hashlib.sha256(
+                    json.dumps(papan, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+                berubah |= tambah_notif(nama, f"peringkat:{lama}:{posisi}:{snapshot}",
                                         f"🏆 Peringkat Leaderboard kamu berubah: "
                                         f"#{lama} → #{posisi}")
     if berubah:
-        save_all_data()
+        hasil = autosave_supabase()
+        if not hasil.get("ok"):
+            st.error("Gagal Tersimpan: "
+                     + str(hasil.get("error") or "Supabase tidak tersedia."))
+        return hasil
+    return None
+
+
+def _simpan_state_notifikasi(nama: str, items: list[dict], action: str):
+    before = copy.deepcopy(daftar_notif(nama))
+    before_dilihat = copy.deepcopy(st.session_state.setdefault("notif_dilihat", {}).get(nama, set()))
+    before_dihapus = copy.deepcopy(st.session_state.setdefault("notif_dihapus", {}).get(nama, set()))
+    sources = []
+    for item in items:
+        source = str(item.get("_qori_source") or item.get("id") or "")
+        if source and source not in sources:
+            sources.append(source)
+    if action == "read":
+        dilihat = st.session_state.setdefault("notif_dilihat", {}).setdefault(nama, set())
+        for source in sources:
+            dilihat.add(source)
+        for item in items:
+            item["dibaca"] = True
+    elif action == "delete":
+        dihapus = st.session_state.setdefault("notif_dihapus", {}).setdefault(nama, set())
+        for source in sources:
+            dihapus.add(source)
+        st.session_state.notif[nama] = [
+            item for item in st.session_state.notif[nama]
+            if str(item.get("_qori_source") or item.get("id") or "") not in sources
+        ]
+    else:
+        return {"ok": False, "error": "Aksi notifikasi tidak valid."}
+    for source in sources:
+        _antre_autosave_bersama({
+            "rpc": "qori_notifikasi_state_save", "source": source, "action": action,
+        })
+    hasil = autosave_supabase()
+    if not hasil.get("ok") and not hasil.get("shared_committed"):
+        st.session_state.notif[nama] = before
+        st.session_state.notif_dilihat[nama] = before_dilihat
+        st.session_state.notif_dihapus[nama] = before_dihapus
+        _batalkan_autosave_bersama_gagal()
+    return hasil
 
 
 def render_panel_notif(nama: str, peran: str):
@@ -4805,27 +6369,37 @@ def render_panel_notif(nama: str, peran: str):
             )
         with kanan:
             if st.button("🗑️", key=f"hapus_notif_{nama}_{n['id']}", help="Hapus notifikasi"):
-                st.session_state.setdefault("notif_dihapus", {}).setdefault(nama, set()).add(
-                    str(n["id"]))
-                notifs.remove(n)
-                save_all_data()
+                hasil = _simpan_state_notifikasi(nama, [n], "delete")
+                if not hasil.get("ok"):
+                    st.error("Gagal Tersimpan: "
+                             + str(hasil.get("error") or "RPC Supabase gagal."))
                 st.rerun()
     if st.button("✅ Tandai Semua Sudah Dibaca", use_container_width=True,
                  disabled=belum == 0, key=f"baca_semua_{nama}"):
-        for n in notifs:
-            n["dibaca"] = True
-        save_all_data()
+        hasil = _simpan_state_notifikasi(nama, list(notifs), "read")
+        if not hasil.get("ok"):
+            st.error("Gagal Tersimpan: "
+                     + str(hasil.get("error") or "RPC Supabase gagal."))
         st.rerun()
     if peran == "Pengelola" and aku_super_admin():
         with st.expander("📢 Buat Pengumuman"):
             isi = st.text_input("Isi pengumuman", key=f"pengumuman_isi_{nama}")
             if st.button("Kirim Pengumuman", type="primary", key=f"kirim_pengumuman_{nama}"):
                 if isi.strip():
-                    st.session_state.setdefault("pengumuman", []).insert(0, {
-                        "id": f"p{int(datetime.now().timestamp() * 1000)}",
-                        "teks": isi.strip(),
+                    item = {"id": f"p{int(datetime.now().timestamp() * 1000)}",
+                            "teks": isi.strip()}
+                    st.session_state.setdefault("pengumuman", []).insert(0, item)
+                    _antre_autosave_bersama({
+                        "rpc": "qori_pengumuman_save",
+                        "local_id": item["id"], "teks": item["teks"],
                     })
-                    save_all_data()
+                    hasil = autosave_supabase()
+                    if not hasil.get("ok"):
+                        if not hasil.get("shared_committed"):
+                            st.session_state.pengumuman.remove(item)
+                            _batalkan_autosave_bersama_gagal()
+                        st.error("Gagal Tersimpan: "
+                                 + str(hasil.get("error") or "RPC Supabase gagal."))
                     st.rerun()
                 else:
                     st.warning("Isi pengumuman tidak boleh kosong.")
@@ -5006,22 +6580,35 @@ if menu == "Dashboard":
                     }
                     supabase_ok, supabase_error = _simpan_foto_profil_supabase(foto_baru)
                     if not supabase_ok:
-                        st.warning(f"Foto disimpan lokal; Supabase: {supabase_error}")
-                    foto_per_user[nama_tampil] = foto_baru
-                    ext = "png" if "png" in str(unggah.type or "png") else "jpg"
-                    _hapus_berkas_foto(nama_tampil, kecuali=ext)
-                    save_all_data()
-                    st.rerun()
+                        st.error("Gagal Tersimpan: " + str(supabase_error or "Supabase gagal."))
+                    else:
+                        foto_per_user[nama_tampil] = foto_baru
+                        ext = "png" if "png" in str(unggah.type or "png") else "jpg"
+                        _hapus_berkas_foto(nama_tampil, kecuali=ext)
+                        hasil_simpan = save_all_data()
+                        if not hasil_simpan.get("ok"):
+                            st.error("Gagal Tersimpan: "
+                                     + str(hasil_simpan.get("error") or "Supabase gagal."))
+                        else:
+                            st.rerun()
                 if b2.button("🗑️ Hapus Foto", use_container_width=True,
                              disabled=foto_aktif is None, key=f"foto_hapus_{nama_tampil}"):
                     supabase_ok, supabase_error = _hapus_foto_profil_supabase()
                     if not supabase_ok:
-                        st.warning(f"Foto belum dihapus dari Supabase: {supabase_error}")
+                        st.error("Gagal Tersimpan: "
+                                 + str(supabase_error or "Supabase tidak tersedia."))
                     else:
                         foto_per_user.pop(nama_tampil, None)
                         _hapus_berkas_foto(nama_tampil)
-                        save_all_data()
-                        st.rerun()
+                        st.session_state.data["profil"]["foto"] = ""
+                        st.session_state["_foto_profil_aktif"] = ""
+                        st.session_state["foto_profil_path"] = None
+                        hasil_simpan = save_all_data()
+                        if not hasil_simpan.get("ok"):
+                            st.error("Gagal Tersimpan: "
+                                     + str(hasil_simpan.get("error") or "Supabase gagal."))
+                        else:
+                            st.rerun()
         st.markdown(
             f'<div class="chip-role">{opsi_aman(peran_chip)}<span class="chev">▾</span></div>',
             unsafe_allow_html=True,
@@ -5036,7 +6623,7 @@ def _dash_nama_kelas():
 
 def _dash_hasil_kelas():
     nama = _dash_nama_kelas()
-    return [h for h in st.session_state.data.get("hasil", []) or []
+    return [h for h in _riwayat_nilai()
             if rapikan_nama(str(h.get("siswa") or "")).casefold() in nama]
 
 
@@ -5044,7 +6631,7 @@ def _dash_progress_kelas():
     nama = _dash_nama_kelas()
     level = {m: 0 for m in MODE_LIST}
     ref = {str(m["id"]): m for m in _semua_materi()}
-    kur = _baca_json(KURIKULUM_FILE, {})
+    kur = st.session_state.get("_kurikulum") or {}
     for pemilik, ids in (kur.get("selesai") or {}).items():
         if rapikan_nama(str(pemilik)).casefold() not in nama:
             continue
@@ -5303,18 +6890,14 @@ def page_dashboard():
                              key="dash_mode_contoh", use_container_width=True,
                              type="primary" if contoh_mode else "secondary",
                              disabled=contoh_mode or not _boleh_ubah()):
-                    st.session_state["mode_pengelola"] = "Contoh"
-                    st.session_state["nilai_mode"] = "contoh"
-                    save_all_data()
-                    st.rerun()
+                    if _simpan_mode_pengelola("contoh"):
+                        st.rerun()
                 if t2.button(T("Mode Asli", "Real Mode", "الوضع الحقيقي"),
                              key="dash_mode_asli", use_container_width=True,
                              type="primary" if not contoh_mode else "secondary",
                              disabled=not contoh_mode or not _boleh_ubah()):
-                    st.session_state["mode_pengelola"] = "Asli"
-                    st.session_state["nilai_mode"] = "asli"
-                    save_all_data()
-                    st.rerun()
+                    if _simpan_mode_pengelola("asli"):
+                        st.rerun()
             st.markdown(rows_html, unsafe_allow_html=True)
             if contoh_mode:
                 st.caption(T("DATA CONTOH - Klik Mode Asli untuk melihat data asli (kosong).",
@@ -5356,7 +6939,7 @@ def page_dashboard():
                         st.session_state.menu = "Al-Qur'an (Juz 30)"
                     else:
                         st.session_state.menu = "AI Assistant"
-                    st.session_state.pop("quiz", None)
+                    _tutup_sesi("quiz")
                     st.rerun()
     with f2:
         terbaru = sorted(hasil_kelas,
@@ -5455,42 +7038,87 @@ MINI_CSS = """<style>
 
 
 def simpan_game_cepat(mode: str, skor: int, benar: int = 0,
-                      total: int = MINI_RONDE, level: int = 1):
+                      total: int = MINI_RONDE, level: int = 1,
+                      hasil_remote: bool = False):
     is_tes = _mode_tes_aktif()
     data = st.session_state.data
     total = max(1, int(total))
     benar = max(0, min(total, int(benar)))
     persen = round(benar / total * 100)
     nama = data["profil"]["nama"]
-    if not simpan_hasil_game(nama, mode, int(level), benar, total, persen,
-                             poin=int(skor), is_tes=is_tes):
-        return
+    mini = st.session_state.get("mini")
+    if not hasil_remote:
+        if isinstance(mini, dict):
+            mini.setdefault("id", secrets.token_hex(8))
+        kirim = simpan_hasil_game(
+            nama, mode, int(level), benar, total, persen,
+            poin=int(skor), is_tes=is_tes,
+            sesi_id=mini.get("id") if isinstance(mini, dict) else "",
+            created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        if not kirim.get("ok") and not kirim.get("shared_committed"):
+            if isinstance(mini, dict):
+                if kirim.get("canceled"):
+                    mini["_hasil_dibatalkan"] = True
+                    mini.pop("gagal_simpan", None)
+                else:
+                    mini["gagal_simpan"] = (
+                        "Hasil game gagal disimpan ke Supabase. Silakan coba kirim kembali.")
+            return not bool(kirim.get("canceled"))
+        if isinstance(mini, dict):
+            mini["_hasil_remote_tersimpan"] = True
+        st.session_state.pop("_nilai_riwayat_cache", None)
     if is_tes:
-        return
-    data["hasil"].append({
-        "siswa": nama,
-        "tipe": "game",
-        "mode": mode,
-        "level": int(level),
-        "benar": benar,
-        "total": total,
-        "skor": persen,
-        "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    })
-    progres = data["progress"].setdefault(mode, {"xp": 0})
-    progres["xp"] = int(progres.get("xp") or 0) + int(skor)
-    progres["level"] = level_dari_xp(progres["xp"])[0]
-    progres["skor_terakhir"] = persen
-    progres["jumlah_percobaan"] = int(progres.get("jumlah_percobaan") or 0) + 1
-    data.setdefault("papan", {})
-    data["papan"][nama] = max(data["papan"].get(nama, 0), persen)
-    save_all_data()
+        hasil_simpan = autosave_supabase()
+        if not hasil_simpan.get("ok"):
+            st.error("Gagal Tersimpan: "
+                     + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+            if isinstance(mini, dict):
+                mini["gagal_simpan"] = (
+                    "Hasil game sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                    + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+            return False
+        if isinstance(mini, dict):
+            mini.pop("gagal_simpan", None)
+        return True
+    if not (isinstance(mini, dict) and mini.get("_state_lokal_dibuat")):
+        data["hasil"].append({
+            "siswa": nama,
+            "tipe": "game",
+            "mode": mode,
+            "level": int(level),
+            "benar": benar,
+            "total": total,
+            "skor": persen,
+            "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        })
+        progres = data["progress"].setdefault(mode, {"xp": 0})
+        progres["xp"] = int(progres.get("xp") or 0) + int(skor)
+        progres["level"] = level_dari_xp(progres["xp"])[0]
+        progres["skor_terakhir"] = persen
+        progres["jumlah_percobaan"] = int(progres.get("jumlah_percobaan") or 0) + 1
+        data.setdefault("papan", {})
+        data["papan"][nama] = max(data["papan"].get(nama, 0), persen)
+        if isinstance(mini, dict):
+            mini["_state_lokal_dibuat"] = True
+    hasil_simpan = save_all_data()
+    if not hasil_simpan.get("ok"):
+        if isinstance(mini, dict):
+            mini["gagal_simpan"] = (
+                "Hasil game sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+        st.error("Gagal Tersimpan: "
+                 + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+        return False
+    if isinstance(mini, dict):
+        mini.pop("gagal_simpan", None)
     st.session_state.pop("_nilai_riwayat_cache", None)
+    return True
 
 
 def mini_reset(mode: str, game: str):
     st.session_state.mini = {
-        "mode": mode, "game": game, "idx": 0, "skor": 0, "nyawa": MINI_NYAWA,
+        "id": secrets.token_hex(8), "mode": mode, "game": game,
+        "idx": 0, "skor": 0, "nyawa": MINI_NYAWA,
         "lvl": 1, "benar": 0, "streak_benar": 0, "streak_salah": 0,
         "done": False, "flash": None, "sel": None, "order": [],
         "opsi": None, "opsi_round": -1,
@@ -5547,7 +7175,7 @@ def mini_jawab(gs, benar: bool, pesan: str = ""):
     if gs["idx"] >= MINI_RONDE or gs["nyawa"] <= 0:
         gs["done"] = True
         simpan_game_cepat(gs["mode"], gs["skor"], gs["benar"], MINI_RONDE,
-                          gs.get("lvl", 1))
+                          gs.get("lvl", 1), bool(gs.get("_hasil_remote_tersimpan")))
     st.rerun()
 
 
@@ -5556,10 +7184,11 @@ def _mini_selesai(gs):
     if gs.get("game") == "Memory Ayat":
         simpan_game_cepat(gs["mode"], gs["skor"],
                           len(gs.get("mem_found", [])) // 2,
-                          len(MEMORY_AYAT), gs.get("lvl", 1))
+                          len(MEMORY_AYAT), gs.get("lvl", 1),
+                          bool(gs.get("_hasil_remote_tersimpan")))
     else:
         simpan_game_cepat(gs["mode"], gs["skor"], gs["benar"], MINI_RONDE,
-                          gs.get("lvl", 1))
+                          gs.get("lvl", 1), bool(gs.get("_hasil_remote_tersimpan")))
 
 
 def render_puzzle_ayat(gs, i: int):
@@ -5753,9 +7382,16 @@ def render_mini_game():
         gs.setdefault(k, v)
 
     if gs["done"]:
-        if gs.get("menang"):
-            st.success("🎉 Selamat! Kamu Menang!")
-        st.success(f"Permainan selesai! Skor akhir {gs['skor']}")
+        if gs.get("gagal_simpan"):
+            st.error(str(gs["gagal_simpan"]))
+            if st.button("🔄 Coba simpan kembali", key="mini_retry_save",
+                         use_container_width=True):
+                _mini_selesai(gs)
+                st.rerun()
+        else:
+            if gs.get("menang"):
+                st.success("🎉 Selamat! Kamu Menang!")
+            st.success(f"Permainan selesai! Skor akhir {gs['skor']}")
         st.markdown("⭐" * max(1, min(5, round(gs["skor"] / 40))))
         if gs["nyawa"] <= 0:
             st.caption("Nyawa habis — jangan menyerah, ayo coba lagi!")
@@ -5977,16 +7613,13 @@ def _belajar_skor():
     mode = st.session_state.get("mode", MODE_LIST[0])
     skor_saya = []
     for row in get_riwayat_hasil(username):
-        jenis = str(row.get("tipe") or row.get("jenis") or "").casefold()
-        if (jenis and not any(k in jenis for k in ("game", "latihan", "mini"))) or _rpc_is_tes(row):
+        record = _rpc_ke_hasil(row)
+        if not record or record.get("tipe") not in ("game", "materi"):
             continue
-        if _rpc_mode(row) and _rpc_mode(row) != mode:
+        if record.get("mode") and record.get("mode") != mode:
             continue
-        skor = _rpc_skor(row)
-        if skor is None:
-            continue
-        skor_saya.append((_lb_parse_tanggal(row.get("tanggal") or row.get("created_at"))
-                          or datetime.min, skor))
+        skor_saya.append((_lb_parse_tanggal(record.get("tanggal")) or datetime.min,
+                          _lb_int(record.get("skor"), 0)))
     terakhir = max(skor_saya)[1] if skor_saya else None
 
     skor_kelas = []
@@ -6069,7 +7702,8 @@ def page_belajar():
             level = st.select_slider(T("Tingkat", "Level", "المستوى"),
                                      options=list(range(1, MAX_LEVEL + 1)),
                                      value=st.session_state.get(level_key, level_tersimpan),
-                                     key=level_key)
+                                     key=level_key, on_change=_simpan_level_belajar,
+                                     args=(mode,))
             label_level = BELAJAR_LEVEL[mode][level - 1]
             st.markdown(
                 '<div class="bl-level"><b>Level ' + str(level) + ' - '
@@ -6129,11 +7763,6 @@ def page_belajar():
 # ---------------------------------------------------------------------------
 # Ujian
 # ---------------------------------------------------------------------------
-UJIAN_MATERI = {
-    "Iqro'": [f"Iqro' {i}" for i in range(1, 7)],
-    "Tahsin": ["Makhraj", "Nun Sukun", "Mad", "Qalqalah", "Mim Sukun", "Waqaf"],
-    "Tahfidz": ["Al-Fatihah", "An-Nas", "Al-Falaq", "Al-Ikhlas", "Al-Mulk"],
-}
 UJIAN_TAHSIN_LEVEL = {"Makhraj": (1,), "Nun Sukun": (3,), "Mad": (5,),
                       "Qalqalah": (6,), "Mim Sukun": (4,), "Waqaf": (6,)}
 UJIAN_KATA_KUNCI = {"Qalqalah": "qalqalah", "Waqaf": "waqaf"}
@@ -6255,21 +7884,62 @@ def _ujian_susun(kategori, materi, jumlah, rng=None):
     return soal
 
 
+def _pulihkan_sesi_aktif():
+    quiz = st.session_state.get("quiz")
+    if isinstance(quiz, dict) and not quiz.get("soal"):
+        if quiz.get("judul"):
+            _tutup_sesi("quiz")
+        else:
+            level_awal = _int_aman(quiz.get("level_awal", quiz.get("level")), 1)
+            seed_date = _tanggal_seed(quiz.get("seed_date") or quiz.get("mulai"))
+            rng = _rng_sesi(quiz.get("peserta"), quiz.get("mode"), level_awal, seed_date)
+            if quiz.get("tipe") == "ujian":
+                quiz["soal"] = susun_soal_ujian(quiz.get("mode"), rng)
+            else:
+                quiz["soal"] = [acak_pilihan(item, rng) for item in susun_soal(
+                    quiz.get("mode"), level_awal, quiz.get("tipe"), rng)]
+            quiz["acak_id"] = rng.randint(1, 99999)
+            quiz.setdefault("pilihan_sementara", None)
+            batas = _datetime_state(quiz.get("batas"))
+            if batas is not None:
+                quiz["batas"] = batas
+
+    ujian = st.session_state.get("ujian")
+    if isinstance(ujian, dict) and not ujian.get("soal"):
+        seed_date = _tanggal_seed(ujian.get("seed_date") or ujian.get("mulai"))
+        rng = _rng_sesi(ujian.get("siswa"), ujian.get("kategori"),
+                        ujian.get("materi"), seed_date)
+        ujian["soal"] = _ujian_susun(ujian.get("kategori"), ujian.get("materi"),
+                                     int(ujian.get("jumlah") or 0), rng)
+        total = len(ujian["soal"])
+        ragu = list(ujian.get("ragu") or [])
+        jawaban = list(ujian.get("jawaban") or [])
+        ragu.extend([False] * max(0, total - len(ragu)))
+        jawaban.extend([None] * max(0, total - len(jawaban)))
+        ujian["ragu"] = ragu[:total]
+        ujian["jawaban"] = jawaban[:total]
+        for key in ("mulai", "batas"):
+            parsed = _datetime_state(ujian.get(key))
+            if parsed is not None:
+                ujian[key] = parsed
+
 def _ujian_mulai(siswa, kategori, materi, jumlah, menit, mode):
     sekarang = datetime.now()
-    rng = _rng_sesi(siswa, kategori, materi)
+    seed_date = sekarang.strftime("%Y-%m-%d")
+    rng = _rng_sesi(siswa, kategori, materi, seed_date)
     st.session_state["ujian"] = {
         "id": sekarang.strftime("%Y%m%d%H%M%S%f"),
         "siswa": siswa, "kategori": kategori, "materi": materi,
         "mode": mode, "jumlah": int(jumlah), "menit": int(menit),
-        "seed": _kode_sesi(siswa, kategori, materi),
+        "seed_date": seed_date,
+        "seed": _kode_sesi(siswa, kategori, materi, seed_date),
         "soal": _ujian_susun(kategori, materi, int(jumlah), rng),
         "idx": 0, "ragu": [False] * int(jumlah), "mulai": sekarang,
         "batas": sekarang + timedelta(minutes=int(menit)),
         "selesai": False, "tersimpan": False,
         "skor": 0, "benar": 0, "waktu": 0, "jawaban": [None] * int(jumlah),
     }
-    st.session_state.pop("ujian_ai", None)
+    _tutup_sesi("ujian_ai")
     st.rerun()
 
 
@@ -6287,7 +7957,7 @@ def _ujian_catat_jawaban(u_id, idx, kunci):
 
 def _ujian_selesaikan(auto=False):
     u = st.session_state.get("ujian")
-    if not u or u.get("selesai"):
+    if not u or (u.get("selesai") and not u.get("gagal_simpan")):
         return
     role = st.session_state.get("user_role")
     if role not in ("Siswa", "Pengelola"):
@@ -6314,36 +7984,50 @@ def _ujian_selesaikan(auto=False):
     u.pop("gagal_simpan", None)
     if u["mode"] == "asli" and not u.get("tersimpan"):
         data = st.session_state.data
-        tanggal = datetime.now().strftime("%Y-%m-%d %H:%M")
+        tanggal = str(u.get("_tanggal_remote") or datetime.now().strftime("%Y-%m-%d %H:%M"))
         username = (st.session_state.get("user_username")
                     or _username_siswa(u["siswa"]))
-        if not simpan_hasil_ujian(
-            u["siswa"], u["kategori"], u["materi"],
-            [{"soal": q.get("prompt", ""), "jawaban": p}
-             for q, p in zip(u["soal"], jawaban)],
-            skor, "Lulus" if skor >= BATAS_TUNTAS else "Belum lulus",
-            kelas=_kelas_dari_nama(u["siswa"]), username=username,
-            is_tes=is_tes, level=str(u["materi"]), created_at=tanggal,
-        ):
-            u["gagal_simpan"] = (
-                "Hasil ujian gagal disimpan ke Supabase. Silakan coba kirim kembali.")
-            if auto:
-                u.update(selesai=True, auto=True)
-                st.rerun(scope="app")
-            return
+        if not u.get("_hasil_remote_tersimpan"):
+            kirim = simpan_hasil_ujian(
+                u["siswa"], u["kategori"], u["materi"],
+                [{"soal": q.get("prompt", ""), "jawaban": p}
+                 for q, p in zip(u["soal"], jawaban)],
+                skor, "Lulus" if skor >= BATAS_TUNTAS else "Belum lulus",
+                kelas=_kelas_dari_nama(u["siswa"]), username=username,
+                is_tes=is_tes, level=str(u["materi"]), created_at=tanggal,
+                autosave_key=hashlib.sha256(
+                    f"{username}|{u.get('id')}|{u.get('mulai')}".encode("utf-8")
+                ).hexdigest(),
+            )
+            if not kirim.get("ok") and not kirim.get("shared_committed"):
+                if kirim.get("canceled"):
+                    u["_hasil_dibatalkan"] = True
+                    u.pop("gagal_simpan", None)
+                    u.update(selesai=True, auto=auto)
+                    st.rerun(scope="app")
+                    return
+                u["gagal_simpan"] = (
+                    "Hasil ujian gagal disimpan ke Supabase. Silakan coba kirim kembali.")
+                if auto:
+                    u.update(selesai=True, auto=True)
+                    st.rerun(scope="app")
+                return
+            u["_hasil_remote_tersimpan"] = True
+            u["_tanggal_remote"] = tanggal
         u["tanggal"] = tanggal
-        u["tersimpan"] = True
         if not is_tes:
-            mulai_teks = (u["mulai"].strftime("%Y-%m-%d %H:%M")
-                          if isinstance(u.get("mulai"), datetime)
-                          else str(u.get("mulai") or tanggal))
-            data.setdefault("hasil", []).append({
-                "siswa": u["siswa"], "tipe": "ujian", "mode": u["kategori"],
-                "level": u["materi"], "benar": benar, "total": total,
-                "skor": skor, "tanggal": tanggal,
-                "seed": u.get("seed") or "", "mulai": mulai_teks,
-                "selesai": tanggal, "username": username, "is_tes": False,
-            })
+            if not u.get("_state_lokal_dibuat"):
+                mulai_teks = (u["mulai"].strftime("%Y-%m-%d %H:%M")
+                              if isinstance(u.get("mulai"), datetime)
+                              else str(u.get("mulai") or tanggal))
+                data.setdefault("hasil", []).append({
+                    "siswa": u["siswa"], "tipe": "ujian", "mode": u["kategori"],
+                    "level": u["materi"], "benar": benar, "total": total,
+                    "skor": skor, "tanggal": tanggal,
+                    "seed": u.get("seed") or "", "mulai": mulai_teks,
+                    "selesai": tanggal, "username": username, "is_tes": False,
+                })
+                u["_state_lokal_dibuat"] = True
             for s in data.get("siswa", []) or []:
                 if rapikan_nama(str(s.get("nama") or "")).casefold() == u["siswa"].casefold():
                     ok, err = update_student_score_supabase(
@@ -6354,8 +8038,17 @@ def _ujian_selesaikan(auto=False):
                     break
             papan = data.setdefault("papan", {})
             papan[u["siswa"]] = max(int(papan.get(u["siswa"]) or 0), skor)
-            save_all_data()
-            st.session_state.pop("_nilai_riwayat_cache", None)
+        hasil_simpan = autosave_supabase()
+        if not hasil_simpan.get("ok"):
+            u["gagal_simpan"] = (
+                "Hasil ujian sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                + str(hasil_simpan.get("error") or "Supabase tidak tersedia.")
+                + " Silakan coba sinkronkan kembali.")
+            u.update(selesai=True, auto=auto)
+            st.rerun(scope="app")
+            return
+        u["tersimpan"] = True
+        st.session_state.pop("_nilai_riwayat_cache", None)
     u.update(selesai=True, auto=auto)
     st.rerun(scope="app")
 
@@ -6546,6 +8239,9 @@ def _ujian_render_hasil(u):
 
     if u.get("gagal_simpan"):
         st.error(str(u["gagal_simpan"]))
+        if st.button(T("🔄 Coba simpan kembali", "🔄 Retry save", "🔄 إعادة الحفظ"),
+                     use_container_width=True):
+            _ujian_selesaikan(auto=bool(u.get("auto")))
     elif u["mode"] == "asli" and u.get("tersimpan") and u.get("is_tes"):
         st.success(T(f"Nilai {u['skor']} tersimpan sebagai Mode Tes dan tidak masuk "
                      "Nilai & Hasil atau Leaderboard.",
@@ -6570,11 +8266,11 @@ def _ujian_render_hasil(u):
                      u["menit"], u["mode"])
     if a2.button("📊 " + T("Lihat Nilai & Hasil", "View Scores & Results",
                            "عرض الدرجات والنتائج"), use_container_width=True):
-        st.session_state.pop("ujian", None)
+        _tutup_sesi("ujian")
         st.session_state.menu = "Nilai & Hasil"
         st.rerun()
     if a3.button("↩ " + T("Kembali", "Back", "رجوع"), use_container_width=True):
-        st.session_state.pop("ujian", None)
+        _tutup_sesi("ujian")
         st.rerun()
 
     if lulus:
@@ -6652,6 +8348,11 @@ def page_ujian():
            "صواب/خطأ، وصوتي. درجة النجاح 75.")}</p>
     </div>
     """, unsafe_allow_html=True)
+
+    quiz_materi = st.session_state.get("quiz")
+    if isinstance(quiz_materi, dict) and quiz_materi.get("judul"):
+        render_quiz()
+        return
 
     ujian = st.session_state.get("ujian")
     if ujian:
@@ -6755,106 +8456,6 @@ def page_ujian():
 # ---------------------------------------------------------------------------
 # Nilai & Hasil
 # ---------------------------------------------------------------------------
-def _rpc_tipe_hasil(row):
-    tipe = str(row.get("tipe") or row.get("jenis") or "").strip().casefold()
-    if tipe == "exam":
-        tipe = "ujian"
-    if tipe == "mini":
-        tipe = "game"
-    if not tipe:
-        if "nama_siswa" in row or "jawaban" in row:
-            tipe = "ujian"
-        elif "poin" in row:
-            tipe = "game"
-    if str(row.get("level") or "").strip().casefold() == "input manual":
-        tipe = "manual"
-    return tipe
-
-
-def _rpc_mode_hasil(row):
-    mode = _rpc_mode(row)
-    if mode:
-        return mode
-    materi = str(row.get("materi") or "").strip()
-    if materi in MODE_LIST:
-        return materi
-    for kategori, daftar in UJIAN_MATERI.items():
-        if materi in daftar:
-            return kategori
-    return ""
-
-
-def _rpc_ke_hasil(row):
-    if not isinstance(row, dict) or _rpc_is_tes(row):
-        return None
-    tipe = _rpc_tipe_hasil(row)
-    if tipe == "materi":
-        return None
-    skor = _rpc_skor(row)
-    total = _lb_int(row.get("total_soal") or row.get("total"), 0)
-    if not total and tipe == "game":
-        total = _lb_int(row.get("benar"), 0) + _lb_int(row.get("salah"), 0)
-    if skor is None and total > 0:
-        skor = round(_lb_int(row.get("benar"), 0) / total * 100)
-    if skor is None:
-        return None
-    tanggal_mentah = row.get("tanggal") or row.get("created_at") or ""
-    tanggal_obj = _lb_parse_tanggal(tanggal_mentah)
-    tanggal = (tanggal_obj.strftime("%Y-%m-%d %H:%M") if tanggal_obj
-               else str(tanggal_mentah or ""))
-    return {
-        "siswa": _rpc_nama(row),
-        "tipe": tipe,
-        "mode": _rpc_mode_hasil(row),
-        "level": row.get("level") or row.get("materi") or "",
-        "benar": _lb_int(row.get("benar"), 0),
-        "total": total,
-        "skor": skor,
-        "tanggal": tanggal,
-        "seed": str(row.get("seed") or ""),
-        "mulai": str(row.get("mulai") or tanggal),
-        "selesai": str(row.get("selesai") or tanggal),
-        "username": str(row.get("username") or ""),
-        "is_tes": False,
-    }
-
-
-def _muat_riwayat_nilai():
-    role = st.session_state.get("user_role")
-    if role == "Siswa":
-        nama = st.session_state.get("user_name") or st.session_state.data.get("profil", {}).get("nama")
-        usernames = [st.session_state.get("user_username") or _username_siswa(nama)]
-    else:
-        usernames = [_username_siswa(d["nama"]) for d in LB_SISWA]
-        pengirim = str(st.session_state.get("user_username") or "").strip()
-        if pengirim:
-            usernames.append(pengirim)
-    rows = []
-    errors = []
-    for username in dict.fromkeys(u for u in usernames if u):
-        result, error = _rpc_users("qori_riwayat_load", {"p_username": username})
-        if error:
-            errors.append(error)
-            continue
-        if isinstance(result, dict):
-            result = [result]
-        for row in result or []:
-            record = _rpc_ke_hasil(row)
-            if record:
-                rows.append(record)
-    if errors:
-        st.error("Gagal memuat Nilai & Hasil dari Supabase: " + str(errors[0]))
-    st.session_state["_nilai_riwayat_cache"] = rows
-    return rows
-
-
-def _riwayat_nilai():
-    cache = st.session_state.get("_nilai_riwayat_cache")
-    if not isinstance(cache, list):
-        cache = _muat_riwayat_nilai()
-    return cache
-
-
 def _nilai_dari_h(h):
     try:
         if h.get("skor") is not None:
@@ -6877,6 +8478,17 @@ def _contoh_aktif():
     if st.session_state.get("user_role") != "Pengelola":
         return False
     return str(st.session_state.get("mode_pengelola") or "Contoh").lower() != "asli"
+
+
+def _simpan_mode_pengelola(mode: str) -> bool:
+    st.session_state["mode_pengelola"] = "Asli" if mode == "asli" else "Contoh"
+    st.session_state["nilai_mode"] = mode
+    hasil = autosave_supabase()
+    if not hasil.get("ok"):
+        st.error("Gagal Tersimpan: "
+                 + str(hasil.get("error") or "Supabase tidak tersedia."))
+        return False
+    return True
 
 
 def _hapus_data_contoh():
@@ -6906,7 +8518,12 @@ def _hapus_data_contoh():
             "Sebagian nilai contoh gagal direset di Data Siswa: " + str(gagal))
     st.session_state["nilai_mode"] = "asli"
     st.session_state["mode_pengelola"] = "Asli"
-    save_all_data()
+    hasil = autosave_supabase()
+    if not hasil.get("ok"):
+        st.error("Gagal Tersimpan: "
+                 + str(hasil.get("error") or "Supabase tidak tersedia."))
+        return False
+    return not gagal
 
 
 def _nilai_urut_waktu(h):
@@ -7215,23 +8832,21 @@ def page_nilai():
                                      "حذف البيانات التجريبية والبدء من الصفر"),
                           key="btn_hapus_contoh", use_container_width=True,
                           disabled=not boleh_ubah):
-            _hapus_data_contoh()
-            st.session_state["nilai_info"] = T(
-                "Data contoh sudah dihapus. Tabel sekarang hanya menampilkan nilai asli; "
-                "nilai akan terisi otomatis setelah siswa mengerjakan ujian.",
-                "Sample data deleted. The table now only shows real scores; scores fill in "
-                "automatically after students take an exam.",
-                "تم حذف البيانات التجريبية. يعرض الجدول الآن الدرجات الحقيقية فقط.")
-            st.rerun()
+            if _hapus_data_contoh():
+                st.session_state["nilai_info"] = T(
+                    "Data contoh sudah dihapus. Tabel sekarang hanya menampilkan nilai asli; "
+                    "nilai akan terisi otomatis setelah siswa mengerjakan ujian.",
+                    "Sample data deleted. The table now only shows real scores; scores fill in "
+                    "automatically after students take an exam.",
+                    "تم حذف البيانات التجريبية. يعرض الجدول الآن الدرجات الحقيقية فقط.")
+                st.rerun()
         if b_mode.button("🔄 " + T("Mode: Contoh / Asli", "Mode: Sample / Real",
                                    "الوضع: تجريبي / حقيقي"),
                          key="btn_mode_nilai", use_container_width=True,
                          disabled=not boleh_ubah):
             barumu = "asli" if contoh_mode else "contoh"
-            st.session_state["nilai_mode"] = barumu
-            st.session_state["mode_pengelola"] = "Asli" if barumu == "asli" else "Contoh"
-            save_all_data()
-            st.rerun()
+            if _simpan_mode_pengelola(barumu):
+                st.rerun()
         st.caption(T("Mode aktif: ", "Active mode: ", "الوضع النشط: ")
                    + (T("Contoh (simulasi)", "Sample (simulated)", "تجريبي (محاكاة)")
                       if contoh_mode else T("Asli", "Real", "حقيقي")))
@@ -7315,44 +8930,43 @@ def page_nilai():
                      "هل أنت متأكد من حذف كل الدرجات؟ لا يمكن التراجع."))
         k_ya, k_batal, _ = st.columns([1, 1, 3])
         if k_ya.button(T("Ya", "Yes", "نعم"), key="btn_reset_ya", use_container_width=True):
+            sebelum_reset = copy.deepcopy(data)
+            sesi_sebelum_reset = {
+                kunci: copy.deepcopy(st.session_state[kunci])
+                for kunci in ("quiz", "mini", "ujian", "ujian_ai")
+                if kunci in st.session_state
+            }
             st.session_state.pop("_nilai_riwayat_cache", None)
             st.session_state.pop("lb_meta", None)
-            if not _reset_hasil_supabase():
-                st.session_state["nilai_error"] = (
-                    "Reset nilai di Supabase gagal. Data lokal dan Data Siswa "
-                    "tidak diubah.")
-                st.rerun()
-            gagal = []
-            nama_siswa = list(dict.fromkeys(
-                str(s.get("nama") or "").strip()
-                for s in data.get("siswa", []) or []
-                if str(s.get("nama") or "").strip()
-            ))
-            if not nama_siswa:
-                nama_siswa = [d["nama"] for d in LB_SISWA]
-            for nama in nama_siswa:
-                for mode in ("Tahsin", "Tahfidz"):
-                    ok, err = update_student_score_supabase(nama, mode, 0)
-                    if not ok:
-                        gagal.append(f"{nama} ({mode}): {err}")
-            for kunci in ("aksi_reset", "aksi_edit_idx", "aksi_hapus_idx"):
-                st.session_state.pop(kunci, None)
-            if gagal:
-                st.session_state["nilai_error"] = (
-                    "Reset Supabase selesai sebagian, tetapi Data Siswa gagal direset: "
-                    + "; ".join(gagal[:3]))
-                st.rerun()
-
             data["hasil"] = []
             data["papan"] = {}
             data["progress"] = {
-                mode: {"xp": 0, "level": 1, "skor_terakhir": 0,
-                       "jumlah_percobaan": 0}
+                mode: {"xp": 0, "level": 1, "halaman": 1, "skor_terakhir": 0,
+                       "jumlah_percobaan": 0, "materi_selesai": []}
                 for mode in MODE_LIST
             }
             for mode in MODE_LIST:
                 st.session_state.pop(f"belajar_level_{mode}", None)
-            save_all_data()
+            for kunci in ("quiz", "mini", "ujian", "ujian_ai"):
+                _tutup_sesi(kunci)
+            hasil_reset = _reset_hasil_supabase(reset_siswa=True)
+            for kunci in ("aksi_reset", "aksi_edit_idx", "aksi_hapus_idx"):
+                st.session_state.pop(kunci, None)
+            if not hasil_reset.get("ok"):
+                if not hasil_reset.get("reset_committed"):
+                    data.clear()
+                    data.update(sebelum_reset)
+                    for kunci in ("quiz", "mini", "ujian", "ujian_ai"):
+                        st.session_state.pop(kunci, None)
+                    st.session_state.update(sesi_sebelum_reset)
+                    _batalkan_autosave_bersama_gagal()
+                pesan_reset = (
+                    "Reset nilai sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                    if hasil_reset.get("reset_committed")
+                    else "Reset nilai di Supabase gagal: ")
+                st.session_state["nilai_error"] = (
+                    pesan_reset + str(hasil_reset.get("error") or "RPC Supabase gagal."))
+                st.rerun()
             st.session_state["nilai_info"] = T("Semua nilai berhasil direset.",
                                                "All scores were reset.", "تمت إعادة تعيين كل الدرجات.")
             st.rerun()
@@ -7385,13 +8999,17 @@ def page_nilai():
                             else _username_siswa(m_nama))
                 tanggal = (m_tgl.strftime("%Y-%m-%d") + " "
                            + datetime.now().strftime("%H:%M:%S"))
-                if not simpan_hasil_ujian(
+                kirim = simpan_hasil_ujian(
                     m_nama, mode_manual, mode_manual, [], int(m_nilai),
                     "Lulus" if int(m_nilai) >= BATAS_TUNTAS else "Belum lulus",
                     kelas=_kelas_dari_nama(m_nama), username=username,
                     is_tes=is_tes, level="Input Manual", created_at=tanggal,
-                ):
+                )
+                if not kirim.get("ok") and not kirim.get("shared_committed"):
                     st.session_state["nilai_error"] = (
+                        "Nilai manual tidak disimpan karena sudah termasuk data yang direset. "
+                        "Data dan nilai siswa tidak diubah."
+                        if kirim.get("canceled") else
                         "Nilai manual gagal disimpan ke Supabase. "
                         "Data dan nilai siswa tidak diubah.")
                     st.rerun()
@@ -7416,9 +9034,13 @@ def page_nilai():
                 if ok:
                     papan = data.setdefault("papan", {})
                     papan[m_nama] = max(int(papan.get(m_nama) or 0), int(m_nilai))
-                save_all_data()
+                hasil_simpan = save_all_data()
                 st.session_state.pop("_nilai_riwayat_cache", None)
-                if ok:
+                if not hasil_simpan.get("ok"):
+                    st.session_state["nilai_error"] = (
+                        "Riwayat nilai sudah tersimpan di Supabase, tetapi autosave QORI "
+                        "gagal: " + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
+                elif ok:
                     st.session_state["nilai_info"] = T(
                         f"Nilai {m_nama} ({m_kat}) berhasil disimpan dan masuk Leaderboard.",
                         f"Score for {m_nama} ({m_kat}) saved and synced to the Leaderboard.",
@@ -7604,23 +9226,6 @@ _CSS_LEADERBOARD = """
 """
 
 
-def _lb_parse_tanggal(teks):
-    teks = str(teks or "").strip()
-    if not teks:
-        return None
-    try:
-        dt = datetime.fromisoformat(teks.replace("Z", "+00:00"))
-        return dt.replace(tzinfo=None) if dt.tzinfo else dt
-    except ValueError:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(teks, fmt)
-        except ValueError:
-            continue
-    return None
-
-
 def _lb_state(mode: str = ""):
     cached = st.session_state.get("lb_meta")
     if not isinstance(cached, dict):
@@ -7656,13 +9261,6 @@ def _lb_simpan(state):
     meta["rows"] = state.get("rows") or []
     st.session_state["lb_meta"] = meta
     return True
-
-
-def _lb_int(nilai, default=0):
-    try:
-        return int(float(nilai))
-    except (TypeError, ValueError):
-        return default
 
 
 def _lb_adalah_pengelola(row):
@@ -8100,11 +9698,13 @@ def page_leaderboard():
 def _muat_kurikulum():
     if "_kurikulum" in st.session_state:
         return
-    isi = _baca_json(KURIKULUM_FILE, {})
-    selesai = {str(k): [str(i) for i in v]
-               for k, v in (isi.get("selesai") or {}).items() if isinstance(v, list)}
-    dipelajari = {str(k): [str(i) for i in v]
-                  for k, v in (isi.get("dipelajari") or {}).items() if isinstance(v, list)}
+    state = st.session_state.get("_qori_user_state") or {}
+    isi = state.get("curriculum") if isinstance(state, dict) else {}
+    if not isinstance(isi, dict):
+        isi = {}
+    nama = st.session_state.get("user_name") or ""
+    selesai = {nama: [str(i) for i in isi.get("selesai") or []]} if nama else {}
+    dipelajari = {nama: [str(i) for i in isi.get("dipelajari") or []]} if nama else {}
     kustom = []
     for m in isi.get("kustom") or []:
         if isinstance(m, dict) and m.get("id"):
@@ -8119,25 +9719,7 @@ def _muat_kurikulum():
 
 
 def _simpan_kurikulum():
-    mem = st.session_state["_kurikulum"]
-    disk = _baca_json(KURIKULUM_FILE, {})
-    selesai = {str(k): list(v) for k, v in (disk.get("selesai") or {}).items()
-               if isinstance(v, list)}
-    dipelajari = {str(k): list(v) for k, v in (disk.get("dipelajari") or {}).items()
-                  if isinstance(v, list)}
-    nama = st.session_state.get("user_name") or ""
-    if nama:
-        selesai[nama] = list(mem["selesai"].get(nama, []))
-        dipelajari[nama] = list(mem["dipelajari"].get(nama, []))
-    ids = {m.get("id") for m in mem["kustom"]}
-    kustom = list(mem["kustom"]) + [
-        m for m in (disk.get("kustom") or [])
-        if isinstance(m, dict) and m.get("id") and m.get("id") not in ids]
-    isi = {"versi": 1, "selesai": selesai, "dipelajari": dipelajari, "kustom": kustom}
-    _tulis_json(KURIKULUM_FILE, isi)
-    mem["selesai"] = {k: list(v) for k, v in selesai.items() if v}
-    mem["dipelajari"] = {k: list(v) for k, v in dipelajari.items() if v}
-    mem["kustom"] = kustom
+    return autosave_supabase()
 
 
 def _semua_materi():
@@ -8196,21 +9778,34 @@ def _tandai_dipelajari(materi_id: str):
     nama = st.session_state.get("user_name") or ""
     k = st.session_state["_kurikulum"]
     daftar = k["dipelajari"].setdefault(nama, [])
-    if materi_id not in daftar:
-        daftar.append(materi_id)
-        _simpan_kurikulum()
+    if materi_id in daftar:
+        return {"ok": True}
+    sebelum = copy.deepcopy(k)
+    daftar.append(materi_id)
+    hasil = _simpan_kurikulum()
+    if not hasil.get("ok"):
+        st.session_state["_kurikulum"] = sebelum
+        st.session_state["mat_flash_error"] = (
+            "Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
+    return hasil
 
 
 def _selesaikan_materi(mat):
     nama = st.session_state.get("user_name") or ""
     k = st.session_state["_kurikulum"]
+    sebelum = copy.deepcopy(k)
     selesai = k["selesai"].setdefault(nama, [])
     if mat["id"] not in selesai:
         selesai.append(mat["id"])
     dipelajari = k["dipelajari"].setdefault(nama, [])
     if mat["id"] in dipelajari:
         dipelajari.remove(mat["id"])
-    _simpan_kurikulum()
+    hasil = _simpan_kurikulum()
+    if not hasil.get("ok"):
+        st.session_state["_kurikulum"] = sebelum
+        st.session_state["mat_flash_error"] = (
+            "Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
+        return
     st.session_state["mat_flash"] = T(
         f"Selamat! Materi “{mat['judul']}” selesai. Level berikutnya terbuka.",
         f"Well done! “{mat['judul']}” completed. The next level is unlocked.",
@@ -8221,11 +9816,19 @@ def _selesaikan_materi(mat):
 def _ulangi_materi(mat):
     nama = st.session_state.get("user_name") or ""
     k = st.session_state["_kurikulum"]
+    sebelum = copy.deepcopy(k)
     selesai = k["selesai"].setdefault(nama, [])
     if mat["id"] in selesai:
         selesai.remove(mat["id"])
-    _tandai_dipelajari(mat["id"])
-    _simpan_kurikulum()
+    dipelajari = k["dipelajari"].setdefault(nama, [])
+    if mat["id"] not in dipelajari:
+        dipelajari.append(mat["id"])
+    hasil = _simpan_kurikulum()
+    if not hasil.get("ok"):
+        st.session_state["_kurikulum"] = sebelum
+        st.session_state["mat_flash_error"] = (
+            "Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
+        return
     st.session_state["mat_flash"] = T(
         f"“{mat['judul']}” dibuka lagi sebagai Sedang Dipelajari.",
         f"“{mat['judul']}” reopened as In Progress.",
@@ -8236,9 +9839,7 @@ def _berkas_materi(mat, jenis: str):
     for b in mat.get("berkas") or []:
         nama = str(b.get("rel") or "").lower()
         if nama.endswith(jenis):
-            path = ASSETS / b["rel"]
-            if path.exists():
-                return path
+            return _aset_data(b.get("rel"))
     return None
 
 
@@ -8267,30 +9868,35 @@ def _mulai_kuis_materi(mat):
     mode_q = _mode_dari_kategori(mat.get("kategori")) or "Iqro'"
     level_q = int(mat.get("lv") or 1)
     peserta = _nama_peserta()
-    rng = _rng_sesi(peserta, mode_q, level_q)
+    sekarang = datetime.now()
+    seed_date = sekarang.strftime("%Y-%m-%d")
+    rng = _rng_sesi(peserta, mode_q, level_q, seed_date)
     soal = [acak_pilihan(s, rng) for s in soal]
     rng.shuffle(soal)
     xp_awal = st.session_state.data["progress"].get(mode_q, {"xp": 0}).get("xp", 0)
     st.session_state.quiz = {
-        "id": datetime.now().strftime("%H%M%S%f"),
+        "id": sekarang.strftime("%H%M%S%f"),
         "acak_id": rng.randint(1, 99999),
         "tipe": "ujian",
         "mode": mode_q,
         "level": level_q,
+        "level_awal": level_q,
+        "seed_date": seed_date,
         "judul": mat["judul"],
         "peserta": peserta,
-        "seed": _kode_sesi(peserta, mode_q, level_q),
-        "mulai": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "seed": _kode_sesi(peserta, mode_q, level_q, seed_date),
+        "mulai": sekarang.strftime("%Y-%m-%d %H:%M"),
         "selesai": None,
         "soal": soal,
         "idx": 0,
         "benar": 0,
         "picked": None,
+        "pilihan_sementara": None,
         "finished": False,
         "xp_awal": xp_awal,
         "naik": False,
         "skor": 0,
-        "batas": datetime.now() + timedelta(seconds=BATAS_UJIAN),
+        "batas": sekarang + timedelta(seconds=BATAS_UJIAN),
         "expired": False,
     }
     st.session_state.menu = "Ujian"
@@ -8314,15 +9920,24 @@ def _tanya_ai_materi(mat):
 
 def _simpan_upload_materi(daftar):
     hasil = []
-    if not daftar:
-        return hasil
-    MATERI_ASSET_DIR.mkdir(parents=True, exist_ok=True)
-    for berkas in daftar:
+    mime_ekstensi = {".pdf": "application/pdf", ".png": "image/png",
+                     ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                     ".mp3": "audio/mpeg", ".wav": "audio/wav"}
+    for index, berkas in enumerate(daftar or []):
         ext = Path(berkas.name).suffix.lower()
+        mime = mime_ekstensi.get(ext)
+        data = bytes(berkas.getbuffer())
+        if not mime or not data or len(data) > 5 * 1024 * 1024:
+            raise ValueError("Lampiran harus PDF/JPG/PNG/MP3/WAV dan maksimal 5 MB.")
         slug = _slug_nama(Path(berkas.name).stem)[:40]
-        nama_file = f"{datetime.now():%Y%m%d%H%M%S}_{slug}{ext}"
-        (MATERI_ASSET_DIR / nama_file).write_bytes(berkas.getbuffer())
-        hasil.append({"nama": berkas.name, "rel": f"materi/{nama_file}"})
+        key = f"materi:{datetime.now():%Y%m%d%H%M%S%f}_{index}_{slug}{ext}"
+        nama = Path(str(berkas.name)).name[:255]
+        _antre_autosave_bersama({
+            "rpc": "qori_shared_asset_save", "asset_key": key, "nama": nama,
+            "mime": mime, "content_base64": base64.b64encode(data).decode("ascii"),
+            "checksum": hashlib.sha256(data).hexdigest(),
+        })
+        hasil.append({"nama": nama, "rel": key})
     return hasil
 
 
@@ -8365,7 +9980,11 @@ def _tambah_materi_guru():
                 st.error(T("Judul materi wajib diisi.", "Material title is required.",
                            "عنوان المادة مطلوب."))
                 return
-            berkas = _simpan_upload_materi(unggah)
+            try:
+                berkas = _simpan_upload_materi(unggah)
+            except ValueError as exc:
+                st.error("Gagal Tersimpan: " + str(exc))
+                return
             mat = {
                 "id": "kustom_" + datetime.now().strftime("%Y%m%d%H%M%S%f"),
                 "kategori": kategori, "judul": judul.strip(),
@@ -8377,7 +9996,14 @@ def _tambah_materi_guru():
                 "kustom": True, "berkas": berkas,
             }
             st.session_state["_kurikulum"]["kustom"].insert(0, mat)
-            _simpan_kurikulum()
+            hasil = _simpan_kurikulum()
+            if not hasil.get("ok"):
+                if not hasil.get("shared_committed"):
+                    st.session_state["_kurikulum"]["kustom"].remove(mat)
+                    _batalkan_autosave_bersama_gagal()
+                st.error("Gagal Tersimpan: "
+                         + str(hasil.get("error") or "RPC Supabase gagal."))
+                return
             st.session_state["mat_flash"] = T(
                 f"Materi baru “{mat['judul']}” berhasil disimpan.",
                 f"New material “{mat['judul']}” saved successfully.",
@@ -8427,9 +10053,9 @@ def _kartu_materi(mat, status, selesai):
                     unsafe_allow_html=True)
     gambar = _berkas_materi(mat, (".png", ".jpg", ".jpeg"))
     if gambar is not None:
-        st.image(str(gambar), caption=T("Gambar Makhraj / Materi",
-                                        "Makhraj / material image",
-                                        "صورة المخرج / المادة"))
+        st.image(gambar[0], caption=T("Gambar Makhraj / Materi",
+                                      "Makhraj / material image",
+                                      "صورة المخرج / المادة"))
     if mat.get("tips"):
         st.markdown(f'<div class="mk-box mk-hijau">🧑‍🏫 <b>{T("Tips Guru", "Teacher Tips",
                                                                   "نصائح المعلم")}:</b> '
@@ -8439,19 +10065,21 @@ def _kartu_materi(mat, status, selesai):
                               'فيديو النطق')}**")
         st.video(mat["video"])
     for i, b in enumerate(mat.get("berkas") or []):
-        path = ASSETS / str(b.get("rel") or "")
-        if not path.exists():
+        rel = str(b.get("rel") or "")
+        aset = _aset_data(rel)
+        if aset is None:
             continue
-        nama = str(b.get("nama") or path.name)
-        if path.suffix.lower() == ".pdf":
+        data, mime, _ = aset
+        nama = str(b.get("nama") or Path(rel).name)
+        if rel.lower().endswith(".pdf"):
             try:
-                st.download_button("📄 " + nama, path.read_bytes(), file_name=nama,
+                st.download_button("📄 " + nama, data, file_name=nama,
                                    mime="application/pdf",
                                    key=f"mk_file_{mid}_{i}")
             except Exception:
                 st.caption("📄 " + nama)
-        elif path.suffix.lower() in (".mp3", ".wav"):
-            st.audio(str(path))
+        elif rel.lower().endswith((".mp3", ".wav")):
+            st.audio(data, format=mime)
             st.caption("🎧 " + nama)
 
     st.write("")
@@ -8459,7 +10087,8 @@ def _kartu_materi(mat, status, selesai):
     with b1:
         if st.button("🔊 " + T("Dengarkan", "Listen", "استمع"),
                      key=f"mk_dengar_{mid}", use_container_width=True):
-            _tandai_dipelajari(mid)
+            if not _tandai_dipelajari(mid).get("ok"):
+                st.rerun()
             surah = mat.get("surah")
             if surah:
                 nama_qori, url = audio_qori(qori_terpilih(), int(surah))
@@ -8471,7 +10100,7 @@ def _kartu_materi(mat, status, selesai):
             else:
                 audio_berkas = _berkas_materi(mat, (".mp3", ".wav"))
                 if audio_berkas is not None:
-                    st.audio(str(audio_berkas), autoplay=True)
+                    st.audio(audio_berkas[0], format=audio_berkas[1], autoplay=True)
                 else:
                     teks = " . ".join(filter(None, [
                         str(mat.get("huruf") or ""), str(mat.get("latin") or ""),
@@ -8493,13 +10122,15 @@ def _kartu_materi(mat, status, selesai):
         if st.button("✍️ " + T("Latih Level Ini", "Practice This Level",
                               "تدرب على هذا المستوى"),
                      key=f"mk_latih_{mid}", use_container_width=True):
-            _tandai_dipelajari(mid)
+            if not _tandai_dipelajari(mid).get("ok"):
+                st.rerun()
             _latih_materi(mat)
     with b3:
         if st.button("📝 " + T("Kuis Level Ini", "Quiz This Level",
                               "اختبار هذا المستوى"),
                      key=f"mk_kuis_{mid}", use_container_width=True):
-            _tandai_dipelajari(mid)
+            if not _tandai_dipelajari(mid).get("ok"):
+                st.rerun()
             if _mulai_kuis_materi(mat):
                 st.rerun()
             else:
@@ -8512,7 +10143,8 @@ def _kartu_materi(mat, status, selesai):
                               "Ask AI about this material",
                               "اسأل الذكاء الاصطناعي عن هذه المادة"),
                      key=f"mk_ai_{mid}", use_container_width=True):
-            _tandai_dipelajari(mid)
+            if not _tandai_dipelajari(mid).get("ok"):
+                st.rerun()
             _tanya_ai_materi(mat)
             st.rerun()
     with b5:
@@ -8545,6 +10177,8 @@ def page_materi():
     st.markdown(_CSS_MATERI, unsafe_allow_html=True)
     if st.session_state.get("mat_flash"):
         st.success(st.session_state.pop("mat_flash"))
+    if st.session_state.get("mat_flash_error"):
+        st.error(st.session_state.pop("mat_flash_error"))
     if st.session_state.pop("mat_balloons", False):
         st.balloons()
 
@@ -8799,51 +10433,69 @@ def _foto_siswa_uri(rel) -> str:
     rel = str(rel or "").strip()
     if not rel:
         return ""
-    path = ASSETS / rel
-    try:
-        if path.exists():
-            mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-            return "data:" + mime + ";base64," + base64.b64encode(path.read_bytes()).decode()
-    except Exception:
-        pass
+    aset = _aset_data(rel)
+    if aset:
+        data, mime, _ = aset
+        return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
     return ""
 
 
-def _simpan_foto_siswa(nama: str, berkas) -> str:
+def _simpan_foto_siswa(nama: str, berkas):
     if berkas is None:
-        return ""
-    ekstensi = "png" if "png" in str(getattr(berkas, "type", "") or "").lower() else "jpg"
-    FOTO_DIR.mkdir(parents=True, exist_ok=True)
-    slug = _slug_nama(nama)
-    for lain in ("png", "jpg", "jpeg"):
-        if lain != ekstensi:
-            try:
-                (FOTO_DIR / f"siswa_{slug}.{lain}").unlink(missing_ok=True)
-            except Exception:
-                pass
-    tujuan = FOTO_DIR / f"siswa_{slug}.{ekstensi}"
+        return "", ""
+    mime = str(getattr(berkas, "type", "") or "").lower()
+    if mime not in ("image/jpeg", "image/png"):
+        return "", "Foto siswa harus JPG atau PNG."
+    raw = bytes(berkas.getbuffer())
+    if not raw or len(raw) > 8 * 1024 * 1024:
+        return "", "Foto siswa harus valid dan maksimal 8 MB sebelum diproses."
     try:
         from PIL import Image
         import io as _io
-        gambar = Image.open(_io.BytesIO(berkas.getvalue()))
+        gambar = Image.open(_io.BytesIO(raw))
         gambar.thumbnail((400, 400))
-        if ekstensi == "jpg":
-            gambar.convert("RGB").save(tujuan, format="JPEG", quality=88)
+        keluaran = _io.BytesIO()
+        if mime == "image/png":
+            gambar.save(keluaran, format="PNG")
         else:
-            gambar.save(tujuan, format="PNG")
+            gambar.convert("RGB").save(keluaran, format="JPEG", quality=88)
+        data = keluaran.getvalue()
     except Exception:
-        tujuan.write_bytes(berkas.getvalue())
-    return f"profile_pics/{tujuan.name}"
+        return "", "File foto siswa tidak dapat diproses."
+    if not data or len(data) > 2 * 1024 * 1024:
+        return "", "Ukuran foto siswa setelah diproses melebihi 2 MB."
+    key = "student:" + secrets.token_hex(16)
+    _antre_autosave_bersama({
+        "rpc": "qori_shared_asset_save", "asset_key": key,
+        "nama": Path(str(berkas.name)).name[:255], "mime": mime,
+        "content_base64": base64.b64encode(data).decode("ascii"),
+        "checksum": hashlib.sha256(data).hexdigest(),
+    })
+    hasil = autosave_supabase()
+    if not hasil.get("ok"):
+        if not hasil.get("shared_committed"):
+            _batalkan_autosave_bersama_gagal()
+        return "", str(hasil.get("error") or "RPC Supabase gagal.")
+    st.session_state.setdefault("_asset_supabase", {})[key] = (
+        f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}")
+    return key, ""
 
 
 def _hapus_foto_siswa(rel):
     rel = str(rel or "").strip()
     if not rel:
-        return
+        return None
+    if rel.startswith("student:"):
+        _antre_autosave_bersama({"rpc": "qori_shared_asset_delete", "asset_key": rel})
+        hasil = autosave_supabase()
+        if hasil.get("ok"):
+            st.session_state.setdefault("_asset_supabase", {}).pop(rel, None)
+        return hasil
     try:
         (ASSETS / rel).unlink(missing_ok=True)
     except Exception:
         pass
+    return None
 
 
 def _nis_bentrok(nis, kecuali_nama=None, siswa_remote=None) -> bool:
@@ -9194,10 +10846,10 @@ def page_siswa():
                                            type="primary", key="seed_siswa",
                                            disabled=not boleh_ubah):
                 records = [
-                    {"nama": s.get("nama", ""),
-                     "program": s.get("program", "Iqro'"),
-                     "kelas": s.get("kelas", "")}
-                    for s in _baca_json(USERS_FILE, {}).get("siswa", [])
+                    {"nama": rapikan_nama(nama),
+                     "program": program,
+                     "kelas": KELAS_OPSI[i % len(KELAS_OPSI)]}
+                    for i, (nama, program) in enumerate(SISWA_AWAL)
                 ]
                 gagal_seed = False
                 for record in records:
@@ -9493,11 +11145,13 @@ def page_siswa():
                     st.error(pesan)
                 else:
                     berkas = baru.pop("_foto_baru", None)
-                    foto_rel = _simpan_foto_siswa(baru.get("nama"), berkas)
+                    foto_rel, foto_error = _simpan_foto_siswa(baru.get("nama"), berkas)
+                    if foto_error:
+                        st.error("Gagal Tersimpan: " + foto_error)
+                        return
                     rekam = _rekam_dari_isian(baru, foto=foto_rel)
                     ok, err = save_student_supabase(rekam)
                     if not ok:
-                        _hapus_foto_siswa(foto_rel)
                         st.error(T("Data gagal disimpan ke Supabase: ",
                                    "Failed to save student data to Supabase: ",
                                    "تعذر حفظ بيانات الطالب في Supabase: ") + str(err))
@@ -9577,15 +11231,12 @@ def page_siswa():
                             berkas = isian_edit.pop("_foto_baru", None)
                             foto_lama = str(rec_edit.get("foto") or "")
                             foto_rel = foto_lama
-                            cadangan_foto = None
                             if berkas is not None:
-                                if foto_lama:
-                                    try:
-                                        cadangan_foto = (ASSETS / foto_lama).read_bytes()
-                                    except Exception:
-                                        cadangan_foto = None
-                                foto_rel = _simpan_foto_siswa(
+                                foto_rel, foto_error = _simpan_foto_siswa(
                                     isian_edit.get("nama"), berkas)
+                                if foto_error:
+                                    st.error("Gagal Tersimpan: " + foto_error)
+                                    st.rerun()
                             rekam = _rekam_dari_isian(isian_edit, foto=foto_rel)
                             if not boleh_ubah_nis:
                                 rekam["nis"] = str(rec_edit.get("nis") or "").strip()
@@ -9600,20 +11251,21 @@ def page_siswa():
                             else:
                                 ok, err = save_student_supabase(rekam, student_id=sid)
                                 if not ok:
-                                    if cadangan_foto is not None:
-                                        try:
-                                            (ASSETS / foto_lama).write_bytes(cadangan_foto)
-                                        except Exception:
-                                            pass
-                                    elif berkas is not None:
-                                        _hapus_foto_siswa(foto_rel)
                                     st.error(T("Perubahan gagal disimpan ke Supabase: ",
                                                "Failed to save changes to Supabase: ",
                                                "تعذر حفظ التغييرات في Supabase: ") + str(err))
                                 else:
+                                    foto_error = ""
                                     if foto_lama and foto_lama != foto_rel:
-                                        _hapus_foto_siswa(foto_lama)
+                                        hasil_hapus = _hapus_foto_siswa(foto_lama)
+                                        if hasil_hapus and not hasil_hapus.get("ok"):
+                                            foto_error = str(hasil_hapus.get("error") or
+                                                             "Foto lama gagal dihapus.")
                                     st.session_state.pop("siswa_edit", None)
+                                    if foto_error:
+                                        st.error("Data siswa tersimpan, tetapi Gagal Tersimpan: "
+                                                 + foto_error)
+                                        st.rerun()
                                     st.session_state["_siswa_pesan"] = (
                                         T("✅ Data siswa berhasil diperbarui.",
                                           "✅ Student data updated successfully.",
@@ -9649,7 +11301,11 @@ def page_siswa():
                                        "Failed to delete student data from Supabase: ",
                                        "تعذر حذف بيانات الطالب من Supabase: ") + str(err))
                         else:
-                            _hapus_foto_siswa(rec_hapus.get("foto"))
+                            hasil_hapus = _hapus_foto_siswa(rec_hapus.get("foto"))
+                            if hasil_hapus and not hasil_hapus.get("ok"):
+                                st.error("Data siswa dihapus, tetapi foto gagal dihapus: "
+                                         + str(hasil_hapus.get("error") or "RPC Supabase gagal."))
+                                st.rerun()
                             nama_hapus = str(rec_hapus.get("nama") or "")
                             st.session_state.pop("siswa_hapus", None)
                             st.session_state["_siswa_pesan"] = (
@@ -9772,11 +11428,25 @@ def page_kelola_pengelola():
                 if s1.button("✅ " + T("Setujui", "Approve", "موافقة"),
                              key=f"setujui_izin_{pid}", type="primary",
                              use_container_width=True):
+                    sebelum = copy.deepcopy(daftar)
                     p["status"] = "disetujui"
                     p["berlaku_hingga"] = (
                         datetime.now() + timedelta(days=1)).isoformat(timespec="seconds")
                     p["disetujui_pada"] = datetime.now().strftime("%d/%m/%Y %H:%M")
-                    _simpan_permintaan_izin(daftar)
+                    _antre_autosave_bersama({
+                        "rpc": "qori_izin_decide_save",
+                        "local_id": str(p.get("local_id") or p.get("id") or ""),
+                        "request_username": str(p.get("username") or ""),
+                        "setujui": True, "berlaku_hingga": p["berlaku_hingga"],
+                    })
+                    hasil = _simpan_permintaan_izin(daftar)
+                    if not hasil.get("ok"):
+                        if not hasil.get("shared_committed"):
+                            _pulihkan_permintaan_izin(sebelum)
+                            _batalkan_autosave_bersama_gagal()
+                        st.session_state["_kelola_error"] = (
+                            "Gagal Tersimpan: " + (hasil.get("error") or "RPC Supabase gagal."))
+                        st.rerun()
                     st.session_state["_kelola_pesan"] = (
                         "✅ Izin disetujui untuk "
                         + str(p.get("nama") or p.get("username") or "")
@@ -9784,9 +11454,23 @@ def page_kelola_pengelola():
                     st.rerun()
                 if s2.button("❌ " + T("Tolak", "Reject", "رفض"),
                              key=f"tolak_izin_{pid}", use_container_width=True):
+                    sebelum = copy.deepcopy(daftar)
                     p["status"] = "ditolak"
                     p["berlaku_hingga"] = ""
-                    _simpan_permintaan_izin(daftar)
+                    _antre_autosave_bersama({
+                        "rpc": "qori_izin_decide_save",
+                        "local_id": str(p.get("local_id") or p.get("id") or ""),
+                        "request_username": str(p.get("username") or ""),
+                        "setujui": False, "berlaku_hingga": "",
+                    })
+                    hasil = _simpan_permintaan_izin(daftar)
+                    if not hasil.get("ok"):
+                        if not hasil.get("shared_committed"):
+                            _pulihkan_permintaan_izin(sebelum)
+                            _batalkan_autosave_bersama_gagal()
+                        st.session_state["_kelola_error"] = (
+                            "Gagal Tersimpan: " + (hasil.get("error") or "RPC Supabase gagal."))
+                        st.rerun()
                     st.session_state["_kelola_pesan"] = (
                         "Permintaan izin dari "
                         + str(p.get("nama") or p.get("username") or "")
@@ -9974,15 +11658,20 @@ def page_pengaturan():
                     foto_baru_data = {"data": foto_baru.getvalue(), "mime": mime_foto}
                     supabase_ok, supabase_error = _simpan_foto_profil_supabase(foto_baru_data)
                     if not supabase_ok:
-                        st.warning(f"Foto disimpan lokal; Supabase: {supabase_error}")
-                    foto_map[nama_tampil] = foto_baru_data
-                    ekstensi = "png" if "png" in mime_foto else "jpg"
-                    _hapus_berkas_foto(nama_tampil, kecuali=ekstensi)
-                    st.session_state["foto_profil_path"] = str(
-                        FOTO_DIR / f"{_slug_nama(nama_tampil)}.{ekstensi}")
-                    st.session_state["_foto_ok"] = True
-                    save_all_data()
-                    st.rerun()
+                        st.error("Gagal Tersimpan: " + str(supabase_error or "Supabase gagal."))
+                    else:
+                        foto_map[nama_tampil] = foto_baru_data
+                        ekstensi = "png" if "png" in mime_foto else "jpg"
+                        _hapus_berkas_foto(nama_tampil, kecuali=ekstensi)
+                        st.session_state["foto_profil_path"] = str(
+                            FOTO_DIR / f"{_slug_nama(nama_tampil)}.{ekstensi}")
+                        hasil_simpan = save_all_data()
+                        if not hasil_simpan.get("ok"):
+                            st.error("Gagal Tersimpan: "
+                                     + str(hasil_simpan.get("error") or "Supabase gagal."))
+                        else:
+                            st.session_state["_foto_ok"] = True
+                            st.rerun()
             if st.session_state.pop("_foto_ok", False):
                 st.success(T("✅ Foto berhasil disimpan! Tidak akan hilang lagi walau pindah halaman.",
                              "✅ Photo saved! It will stay even when you switch pages.",
@@ -9993,21 +11682,26 @@ def page_pengaturan():
                     key="hapus_foto_pengaturan", use_container_width=True):
                 supabase_ok, supabase_error = _hapus_foto_profil_supabase()
                 if not supabase_ok:
-                    st.warning(f"Foto belum dihapus dari Supabase: {supabase_error}")
+                    st.error("Gagal Tersimpan: "
+                             + str(supabase_error or "Supabase tidak tersedia."))
                 else:
                     foto_map.pop(nama_tampil, None)
                     _hapus_berkas_foto(nama_tampil)
                     st.session_state.data["profil"]["foto"] = ""
                     st.session_state["_foto_profil_aktif"] = ""
                     st.session_state["foto_profil_path"] = None
-                    save_all_data()
-                    st.rerun()
+                    hasil_simpan = save_all_data()
+                    if not hasil_simpan.get("ok"):
+                        st.error("Gagal Tersimpan: "
+                                 + str(hasil_simpan.get("error") or "Supabase gagal."))
+                    else:
+                        st.rerun()
         with c2:
             st.text_input(T("Nama Tampilan", "Display Name", "اسم العرض"), key="set_nama",
                           on_change=_simpan_profil_dari_pengaturan)
             st.text_input(T("Nama Lembaga / TPQ / Sekolah", "Institution / TPQ / School Name",
                             "اسم المؤسسة / دار القرآن / المدرسة"), key="set_lembaga",
-                          on_change=autosave_pengaturan)
+                          on_change=autosave_supabase)
             st.text_input(T("Email", "Email", "البريد الإلكتروني"), key="set_email",
                           on_change=_simpan_profil_dari_pengaturan)
             st.text_input(T("Ganti Password", "Change Password", "تغيير كلمة المرور"),
@@ -10024,18 +11718,18 @@ def page_pengaturan():
             st.selectbox(T("Mode Default Saat Buka Aplikasi", "Default Mode on App Start",
                            "الوضع الافتراضي عند فتح التطبيق"),
                          ["Iqro'", "Tahsin", "Tahfidz", "Belajar & Game"], key="set_mode",
-                         on_change=autosave_pengaturan)
+                         on_change=autosave_supabase)
             st.selectbox(T("Level Iqro' Saat Ini", "Current Iqro' Level", "مستوى إقرأ الحالي"),
                          ["Iqro' 1", "Iqro' 2", "Iqro' 3", "Iqro' 4", "Iqro' 5",
                           "Iqro' 6", "Al-Qur'an"], key="set_iqro",
-                         on_change=autosave_pengaturan)
+                         on_change=autosave_supabase)
         with col2:
             st.slider(T("Target Belajar Harian (menit)", "Daily Learning Target (minutes)",
                         "هدف التعلم اليومي (دقائق)"), 5, 60, key="set_target",
-                      on_change=autosave_pengaturan)
+                      on_change=autosave_supabase)
             st.selectbox(T("Ukuran Huruf Al-Qur'an", "Qur'an Font Size", "حجم خط القرآن"),
                          ["Kecil", "Sedang", "Besar", "Sangat Besar"], key="set_huruf",
-                         on_change=autosave_pengaturan)
+                         on_change=autosave_supabase)
         st.info(
             T("Mode favoritmu: ", "Your favorite mode: ", "وضعك المفضل: ")
             + f"{st.session_state['set_mode']} | "
@@ -10054,17 +11748,17 @@ def page_pengaturan():
             st.selectbox(T("Pilih Suara Qori Laki-laki - Pembaca Al-Qur'an Dunia",
                            "Choose Male Qori Voice - World Qur'an Reciters",
                            "اختر صوت قارئ - قرّاء القرآن العالميون"),
-                         QORI_LIST, key="set_suara", on_change=autosave_pengaturan)
+                         QORI_LIST, key="set_suara", on_change=autosave_supabase)
             st.selectbox(T("Kecepatan Baca", "Reading Speed", "سرعة القراءة"),
                          ["Lambat (0.75x)", "Normal (1x)", "Cepat (1.25x)"], key="set_kecepatan",
-                         on_change=autosave_pengaturan)
+                         on_change=autosave_supabase)
         with col2:
             st.toggle(T("Auto-play Audio Saat Buka Materi", "Auto-play Audio on Material Open",
                         "التشغيل التلقائي للصوت عند فتح المادة"), key="set_autoplay",
-                      on_change=autosave_pengaturan)
+                      on_change=autosave_supabase)
             st.toggle(T("Tampilkan Warna Tajwid (Merah/Hijau)", "Show Tajwid Colors (Red/Green)",
                         "إظهار ألوان التجويد (أحمر/أخضر)"), key="set_tajwid",
-                      on_change=autosave_pengaturan)
+                      on_change=autosave_supabase)
         st.caption(T("Suara Qori laki-laki asli dari seluruh dunia. Suara ini yang akan "
                      "membacakan ayat saat belajar Tahsin / Tahfidz / Iqro'.",
                      "Authentic male Qori voices from around the world. This voice recites "
@@ -10083,11 +11777,11 @@ def page_pengaturan():
                        "🔔 د. الإشعارات والتذكيرات")):
         st.toggle(T("Aktifkan Pengingat Belajar Harian", "Enable Daily Learning Reminder",
                     "تفعيل تذكير التعلم اليومي"), key="set_reminder",
-                  on_change=autosave_pengaturan)
+                  on_change=autosave_supabase)
         if st.session_state["set_reminder"]:
             st.time_input(T("Jam Pengingat", "Reminder Time", "وقت التذكير"),
                           value=None, key="set_jam_input",
-                          on_change=autosave_pengaturan)
+                          on_change=autosave_supabase)
             st.markdown(
                 T("⏰ Kamu akan diingatkan setiap hari jam ", "⏰ You will be reminded daily at ",
                   "⏰ سيتم تذكيرك يوميًا الساعة ")
@@ -10097,7 +11791,7 @@ def page_pengaturan():
         st.toggle(T("Notifikasi Leaderboard (Ada yang menyalip poinmu)",
                     "Leaderboard Notification (Someone passed your score)",
                     "إشعار لوحة المتصدرين (تجاوز أحدهم نقاطك)"), key="set_notif_leader",
-                  on_change=autosave_pengaturan)
+                  on_change=autosave_supabase)
 
     with st.expander(T("🎨 E. Tampilan & Bahasa", "🎨 E. Appearance & Language",
                        "🎨 هـ. المظهر واللغة")):
@@ -10106,7 +11800,7 @@ def page_pengaturan():
             st.selectbox(
                 T("Tema Aplikasi", "App Theme", "مظهر التطبيق"),
                 ["Terang", "Gelap"], key="tema_aplikasi",
-                on_change=autosave_pengaturan,
+                on_change=autosave_supabase,
                 format_func=lambda v: T(
                     {"Terang": "Terang", "Gelap": "Gelap"}[v],
                     {"Terang": "Light", "Gelap": "Dark"}[v],
@@ -10115,7 +11809,7 @@ def page_pengaturan():
         with col2:
             st.selectbox(T("Bahasa", "Language", "اللغة"),
                          ["Bahasa Indonesia", "English", "العربية (Arab)"],
-                         key="bahasa_aplikasi", on_change=autosave_pengaturan)
+                         key="bahasa_aplikasi", on_change=autosave_supabase)
         st.session_state["_tampilan_aktif"] = {
             "tema": st.session_state["tema_aplikasi"],
             "bahasa": st.session_state["bahasa_aplikasi"],
@@ -10128,16 +11822,19 @@ def page_pengaturan():
 
     with st.expander(T("💾 F. Data & Aplikasi", "💾 F. Data & Application",
                        "💾 و. البيانات والتطبيق")):
-        terakhir_auto = (st.session_state.get("data_tersimpan")
-                         or _DISK_CFG or {}).get("terakhir_disimpan") or "-"
-        if error_simpan := st.session_state.get("_settings_supabase_error"):
-            st.error(T("Gagal menyimpan pengaturan ke Supabase: ",
-                       "Failed to save settings to Supabase: ",
-                       "فشل حفظ الإعدادات في Supabase: ") + error_simpan)
+        terakhir_auto = st.session_state.get("_autosave_last_success") or ""
+        error_simpan = (st.session_state.get("_autosave_supabase_error")
+                        or st.session_state.get("_settings_supabase_error") or "")
+        if error_simpan:
+            st.error(T("Gagal Tersimpan: ", "Save failed: ", "فشل الحفظ: ")
+                     + str(error_simpan))
+        elif st.session_state.get("_autosave_supabase_ok") is True and terakhir_auto:
+            st.success(T("✅ Tersimpan Otomatis - ", "✅ Autosaved - ",
+                         "✅ محفوظ تلقائيًا - ") + str(terakhir_auto))
         else:
-            st.success(T("✅ Tersimpan Otomatis - Terakhir disimpan: ",
-                         "✅ Autosaved - Last saved: ",
-                         "✅ محفوظ تلقائيًا - آخر حفظ: ") + f"{terakhir_auto}")
+            st.info(T("Autosave Otomatis - Menunggu perubahan",
+                      "Autosave enabled - Waiting for changes",
+                      "الحفظ التلقائي - في انتظار التغييرات"))
         st.caption(T("Tidak perlu pencet Simpan lagi. Setiap kamu ganti Tema / Bahasa / "
                      "Qori / Nama / Level, langsung tersimpan otomatis.",
                      "No need to press Save anymore. Every time you change Theme / Language / "
@@ -10186,11 +11883,10 @@ def page_pengaturan():
         with c3:
             if st.button(T("✅ Simpan Semua Pengaturan", "✅ Save All Settings",
                            "✅ حفظ كل الإعدادات")):
-                autosave_pengaturan()
-                if error_simpan := st.session_state.get("_settings_supabase_error"):
-                    st.error(T("Gagal menyimpan pengaturan ke Supabase: ",
-                               "Failed to save settings to Supabase: ",
-                               "فشل حفظ الإعدادات في Supabase: ") + error_simpan)
+                hasil_simpan = autosave_supabase()
+                if not hasil_simpan.get("ok"):
+                    st.error(T("Gagal Tersimpan: ", "Save failed: ", "فشل الحفظ: ")
+                             + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
                 else:
                     st.toast(T("✅ Semua pengaturan sudah tersimpan otomatis!",
                                "✅ All settings have been autosaved!",
@@ -10206,19 +11902,67 @@ def page_pengaturan():
             with cc1:
                 if st.button(T("Ya, Hapus Semua", "Yes, Delete All", "نعم، احذف الكل"),
                              type="primary"):
-                    try:
-                        AUTOSAVE_FILE.unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    sebelum = {
+                        "data": copy.deepcopy(st.session_state.data),
+                        "state": copy.deepcopy(st.session_state.get("_qori_user_state")),
+                        "kurikulum": copy.deepcopy(st.session_state.get("_kurikulum")),
+                        "chat": copy.deepcopy(st.session_state.get("ai_percakapan")),
+                        "chat_aktif": st.session_state.get("ai_chat_aktif"),
+                        "chat_dihapus": copy.deepcopy(st.session_state.get("ai_dihapus")),
+                        "cfg": copy.deepcopy(simpan_cfg),
+                        "checkpoint": {
+                            "settings": copy.deepcopy(st.session_state.get("data_tersimpan") or {}),
+                            "last_success": st.session_state.get("_autosave_last_success") or "",
+                            "sig": st.session_state.get("_sig_autosave") or "",
+                        },
+                        "widgets": {k: st.session_state[k] for k in defaults
+                                    if k in st.session_state},
+                    }
                     for k in list(st.session_state.keys()):
                         if k.startswith("set_"):
                             del st.session_state[k]
+                    st.session_state.data["progress"] = {
+                        mode: {"xp": 0, "level": 1, "halaman": 1,
+                               "skor_terakhir": None, "jumlah_percobaan": 0,
+                               "materi_selesai": []}
+                        for mode in MODE_LIST
+                    }
+                    st.session_state.data["hasil"] = []
+                    st.session_state.data["papan"] = {}
+                    st.session_state["_qori_user_state"] = _state_default()
+                    st.session_state["_kurikulum"] = {
+                        "selesai": {}, "dipelajari": {}, "kustom": [],
+                    }
+                    st.session_state["ai_percakapan"] = [_chat_ai_baru()]
+                    st.session_state["ai_chat_aktif"] = st.session_state.ai_percakapan[0]["id"]
+                    st.session_state["ai_dihapus"] = set()
                     for k in ("data_tersimpan", "_sig_autosave", "_tampilan_aktif",
-                              "tema_aplikasi", "bahasa_aplikasi"):
+                              "tema_aplikasi", "bahasa_aplikasi",
+                              "_autosave_last_success", "_autosave_supabase_error",
+                              "_settings_supabase_error", "_autosave_failed_sig"):
                         st.session_state.pop(k, None)
                     simpan_cfg.clear()
                     st.session_state["confirm_reset"] = False
-                    st.rerun()
+                    hasil_reset = _reset_hasil_supabase(
+                        clear_state=True, checkpoint=sebelum["checkpoint"])
+                    if not hasil_reset.get("ok"):
+                        if not hasil_reset.get("reset_committed"):
+                            st.session_state.data.clear()
+                            st.session_state.data.update(sebelum["data"])
+                            st.session_state["_qori_user_state"] = sebelum["state"]
+                            st.session_state["_kurikulum"] = sebelum["kurikulum"]
+                            st.session_state["ai_percakapan"] = sebelum["chat"]
+                            st.session_state["ai_chat_aktif"] = sebelum["chat_aktif"]
+                            st.session_state["ai_dihapus"] = sebelum["chat_dihapus"]
+                            simpan_cfg.clear()
+                            simpan_cfg.update(sebelum["cfg"])
+                            for k, v in sebelum["widgets"].items():
+                                st.session_state[k] = v
+                            _batalkan_autosave_bersama_gagal()
+                        st.error("Gagal Tersimpan: "
+                                 + str(hasil_reset.get("error") or "Supabase tidak tersedia."))
+                    else:
+                        st.rerun()
             with cc2:
                 if st.button(T("Batal", "Cancel", "إلغاء")):
                     st.session_state["confirm_reset"] = False
@@ -10445,22 +12189,19 @@ def _chat_ai_baru(judul: str = "") -> dict:
 def _muat_chat_ai():
     if st.session_state.get("ai_sudah_dimuat"):
         return
-    mentah = _baca_json(_chat_file_aktif(), {})
-    if not isinstance(mentah, dict):
-        mentah = {}
-    owner = _tahap8_normal(st.session_state.get("user_username") or st.session_state.get("user_name"))
-    pemilik = _tahap8_normal(mentah.get("pemilik"))
-    if (pemilik and pemilik != owner) or (not pemilik and owner != "kendar sultoni"):
-        mentah = {}
-    dihapus = {str(item) for item in (mentah.get("dihapus") or [])}
+    state = st.session_state.get("_qori_user_state") or {}
+    ai = state.get("ai") if isinstance(state, dict) else {}
+    if not isinstance(ai, dict):
+        ai = {}
+    dihapus = {str(item) for item in (ai.get("deleted") or [])}
     daftar = [
         _tahap8_normalisasi_chat(c, index)
-        for index, c in enumerate(mentah.get("percakapan") or [])
+        for index, c in enumerate(ai.get("percakapan") or ai.get("conversations") or [])
         if isinstance(c, dict) and str(c.get("id") or "") not in dihapus
     ]
     if not daftar:
         daftar = [_chat_ai_baru()]
-    aktif = str(mentah.get("aktif") or "")
+    aktif = str(ai.get("active") or ai.get("aktif") or "")
     if aktif not in {c["id"] for c in daftar}:
         aktif = daftar[-1]["id"]
     st.session_state.ai_percakapan = daftar
@@ -10469,55 +12210,23 @@ def _muat_chat_ai():
     st.session_state.ai_sudah_dimuat = True
 
 
-def _gabung_percakapan(lama, baru):
-    peta = {}
-    for c in list(lama or []) + list(baru or []):
-        if not isinstance(c, dict) or not c.get("id"):
-            continue
-        if c["id"] not in peta:
-            peta[c["id"]] = {
-                **c,
-                "pesan": [dict(m) for m in c.get("pesan", []) if isinstance(m, dict)],
-            }
-            continue
-        target = peta[c["id"]]
-        for kunci in ("judul", "waktu", "mode"):
-            if c.get(kunci):
-                target[kunci] = c[kunci]
-        pesan = {m.get("id"): m for m in target["pesan"]}
-        for m in c.get("pesan", []):
-            if isinstance(m, dict) and m.get("id"):
-                pesan[m["id"]] = m
-        target["pesan"] = sorted(pesan.values(), key=lambda m: str(m.get("id", "")))
-    return sorted(peta.values(), key=lambda c: str(c.get("id", "")))
-
-
 def _simpan_chat_ai(gabung: bool = True):
     if "ai_percakapan" not in st.session_state:
-        return
+        return {"ok": False, "error": "Riwayat chat belum tersedia."}
     daftar = st.session_state.ai_percakapan
-    path = _chat_file_aktif()
     if gabung:
-        disk = _baca_json(path, {})
-        if isinstance(disk, dict) and disk.get("percakapan"):
-            daftar = _gabung_percakapan(disk.get("percakapan"), daftar)
+        state = st.session_state.get("_qori_user_state") or {}
+        ai = state.get("ai") if isinstance(state, dict) else {}
+        if isinstance(ai, dict) and ai.get("conversations"):
+            daftar = _gabung_percakapan(ai.get("conversations"), daftar)
             st.session_state.ai_percakapan = daftar
-    owner = _tahap8_normal(st.session_state.get("user_username") or st.session_state.get("user_name"))
-    try:
-        _tulis_json(path, {
-            "versi": 1,
-            "pemilik": owner,
-            "pemilik_nama": str(st.session_state.get("user_name") or owner),
-            "aktif": st.session_state.get("ai_chat_aktif"),
-            "diperbarui": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-            "percakapan": daftar,
-            "dihapus": sorted(st.session_state.get("ai_dihapus", set())),
-        })
-    except Exception:
+    hasil = autosave_supabase()
+    if not hasil.get("ok"):
         st.session_state.ai_flash_error = T(
-            "Riwayat chat gagal disimpan ke disk.",
-            "Chat history could not be saved to disk.",
-            "تعذر حفظ سجل الدردشة على القرص.")
+            "Gagal Tersimpan: riwayat chat ",
+            "Save failed: chat history ",
+            "فشل الحفظ: سجل الدردشة ") + str(hasil.get("error") or "Supabase tidak tersedia.")
+    return hasil
 
 
 def _chat_aktif() -> dict:
@@ -10554,13 +12263,20 @@ def _chat_tambah(peran: str, isi: str, audio: str = "", audio_nama: str = "") ->
 
 
 def _chat_hapus_semua():
+    kunci = ("ai_percakapan", "ai_chat_aktif", "ai_dihapus", "ai_kuis", "ai_kuis_hasil")
+    sebelum = {key: copy.deepcopy(st.session_state[key]) for key in kunci if key in st.session_state}
     dihapus = st.session_state.setdefault("ai_dihapus", set())
     dihapus.update(str(c.get("id")) for c in st.session_state.get("ai_percakapan", []))
     st.session_state.ai_percakapan = [_chat_ai_baru()]
     st.session_state.ai_chat_aktif = st.session_state.ai_percakapan[0]["id"]
     st.session_state.pop("ai_kuis", None)
     st.session_state.pop("ai_kuis_hasil", None)
-    _simpan_chat_ai(gabung=False)
+    hasil = _simpan_chat_ai(gabung=False)
+    if not hasil.get("ok"):
+        for key in kunci:
+            st.session_state.pop(key, None)
+        st.session_state.update(sebelum)
+    return hasil
 
 
 def _statistik_topik_ai():
@@ -11034,7 +12750,19 @@ def _buat_kuis(prompt: str, jawaban: str) -> dict:
         "id": datetime.now().strftime("%H%M%S%f"),
         "topik": (prompt[:52] + "…") if len(prompt) > 52 else (prompt or "QORI AI"),
         "soal": soal[:5],
+        "jawaban": [None] * len(soal[:5]),
     }
+
+
+def _ai_kuis_catat_jawaban(kuis_id, idx, kunci):
+    kuis = st.session_state.get("ai_kuis") or {}
+    if kuis.get("id") != kuis_id:
+        return
+    jawaban = list(kuis.get("jawaban") or [])
+    jawaban.extend([None] * max(0, len(kuis.get("soal") or []) - len(jawaban)))
+    jawaban[idx] = st.session_state.get(kunci)
+    kuis["jawaban"] = jawaban
+    autosave_supabase()
 
 
 def _markdown_ke_html(teks: str) -> str:
@@ -11052,14 +12780,37 @@ def _simpan_ke_materi(teks: str, mode_materi: str, level: int):
     isi = _markdown_ke_html(teks)
     blok = ("<div class=\"materi-box\"><b>🤖 QORI AI · "
             + datetime.now().strftime("%d/%m/%Y %H:%M") + "</b><br>" + isi + "</div>")
+    key = f"{mode_materi}|{int(level)}"
+    _pastikan_cadangan_konten()
     lama = MATERI.get(mode_materi, {}).get(int(level), "")
-    MATERI[mode_materi][int(level)] = (lama + "<br><br>" + blok) if lama else blok
+    state = st.session_state.get("_qori_user_state")
+    if not isinstance(state, dict):
+        state = _state_default()
+        st.session_state["_qori_user_state"] = state
+    materials = state.setdefault("materials", {})
+    if not isinstance(materials, dict):
+        materials = {}
+        state["materials"] = materials
+    materials_lama = copy.deepcopy(materials)
     cadangan = st.session_state.get("_materi_json_cadangan")
+    cadangan_lama = copy.deepcopy(cadangan) if cadangan is not None else None
+    MATERI[mode_materi][int(level)] = (lama + "<br><br>" + blok) if lama else blok
+    materials[key] = MATERI[mode_materi][int(level)]
     if cadangan is not None:
         lama_json = cadangan.get(mode_materi, {}).get(int(level), "")
         cadangan.setdefault(mode_materi, {})[int(level)] = (
             (lama_json + "<br><br>" + blok) if lama_json else blok)
-    _tulis_semua(st.session_state.data)
+    hasil = autosave_supabase()
+    if not hasil.get("ok"):
+        if lama:
+            MATERI[mode_materi][int(level)] = lama
+        else:
+            MATERI[mode_materi].pop(int(level), None)
+        state["materials"] = materials_lama
+        if cadangan is not None:
+            st.session_state["_materi_json_cadangan"] = cadangan_lama
+        return False
+    return True
 
 
 def jawab_openai(prompt: str, mode: str = "Ramah"):
@@ -11232,11 +12983,12 @@ def page_ai_assistant():
                                         key="ai_yakin_hapus")
                     if st.button(T("Hapus Semua", "Delete All", "حذف الكل"),
                                  key="ai_hapus_semua", disabled=not yakin):
-                        _chat_hapus_semua()
-                        st.session_state.ai_flash = T(
-                            "Riwayat chat berhasil dihapus.",
-                            "Chat history has been deleted.",
-                            "تم حذف سجل الدردشة.")
+                        hasil_hapus = _chat_hapus_semua()
+                        if hasil_hapus.get("ok"):
+                            st.session_state.ai_flash = T(
+                                "Riwayat chat berhasil dihapus.",
+                                "Chat history has been deleted.",
+                                "تم حذف سجل الدردشة.")
                         st.rerun()
 
         mode_pilih = st.segmented_control(
@@ -11303,12 +13055,16 @@ def page_ai_assistant():
                     if st.button(T("Simpan ke Materi", "Save to Material", "حفظ في المادة"),
                                  key=f"ai_sm_btn_{c['id']}_{idx}", type="primary",
                                  disabled=aku_pengelola() and not _boleh_ubah()):
-                        _simpan_ke_materi(m["isi"], mode_materi, level_materi)
-                        st.session_state.ai_flash = T(
-                            f"Jawaban disimpan ke Materi {mode_materi} level {level_materi}.",
-                            f"Answer saved to {mode_materi} material level {level_materi}.",
-                            f"تم حفظ الإجابة في مادة {mode_materi} المستوى {level_materi}.")
-                        st.rerun()
+                        if _simpan_ke_materi(m["isi"], mode_materi, level_materi):
+                            st.session_state.ai_flash = T(
+                                f"Jawaban disimpan ke Materi {mode_materi} level {level_materi}.",
+                                f"Answer saved to {mode_materi} material level {level_materi}.",
+                                f"تم حفظ الإجابة في مادة {mode_materi} المستوى {level_materi}.")
+                            st.rerun()
+                        else:
+                            st.error("Gagal Tersimpan: "
+                                     + str(st.session_state.get("_autosave_supabase_error")
+                                           or "RPC Supabase gagal."))
             with k3:
                 if st.button("📝 " + T("Kuis", "Quiz", "اختبار"),
                              key=f"ai_kuis_btn_{c['id']}_{idx}", use_container_width=True,
@@ -11334,22 +13090,33 @@ def page_ai_assistant():
 
         kuis = st.session_state.get("ai_kuis")
         if kuis:
+            jawaban_kuis = list(kuis.get("jawaban") or [])
+            jawaban_kuis.extend([None] * max(0, len(kuis.get("soal") or []) - len(jawaban_kuis)))
+            kuis["jawaban"] = jawaban_kuis
             with st.expander("📝 " + T("Kuis 5 Soal", "5-Question Quiz", "اختبار ٥ أسئلة")
-                             + f" — {kuis['topik']}", expanded=True):
+                             + f" — {kuis.get('topik') or 'Kuis'}", expanded=True):
                 for i, soal in enumerate(kuis.get("soal", [])):
                     st.markdown(f"**{i + 1}. {soal['q']}**")
                     if soal.get("arab"):
                         st.markdown(f"#### {soal['arab']}")
+                    kunci = f"ai_kuis_{kuis['id']}_{i}"
+                    index_awal = (soal["options"].index(jawaban_kuis[i])
+                                  if jawaban_kuis[i] in soal["options"] else None)
                     st.radio(
                         T("Pilih jawaban", "Choose an answer", "اختر إجابة"),
-                        soal["options"], index=None, label_visibility="collapsed",
-                        key=f"ai_kuis_{kuis['id']}_{i}")
+                        soal["options"], index=index_awal, label_visibility="collapsed",
+                        key=kunci, on_change=_ai_kuis_catat_jawaban,
+                        args=(kuis["id"], i, kunci))
                 if st.button(T("✅ Periksa Jawaban", "✅ Check Answers", "✅ تحقق من الإجابات"),
                              key=f"ai_kuis_periksa_{kuis['id']}"):
                     benar = 0
                     for i, soal in enumerate(kuis.get("soal", [])):
-                        if st.session_state.get(f"ai_kuis_{kuis['id']}_{i}") == soal["answer"]:
+                        kunci = f"ai_kuis_{kuis['id']}_{i}"
+                        if kunci in st.session_state:
+                            jawaban_kuis[i] = st.session_state.get(kunci)
+                        if jawaban_kuis[i] == soal["answer"]:
                             benar += 1
+                    kuis["jawaban"] = jawaban_kuis
                     st.session_state.ai_kuis_hasil = benar
                 if st.session_state.get("ai_kuis_hasil") is not None:
                     hasil = st.session_state.ai_kuis_hasil
@@ -11446,6 +13213,7 @@ def page_ai_assistant():
 # ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
+_pulihkan_sesi_aktif()
 if menu == "Dashboard":
     page_dashboard()
 elif menu == "Belajar & Game":
@@ -11471,10 +13239,16 @@ elif menu == "Kelola Pengelola":
 elif menu == "Pengaturan":
     page_pengaturan()
 
-# Autosave berlaku di semua halaman: simpan ke Supabase dulu, lalu tulis backup disk.
-_sig_sekarang = json.dumps(_kumpulkan_pengaturan(), sort_keys=True, default=str)
-if st.session_state.get("_sig_autosave") != _sig_sekarang:
-    autosave_pengaturan()
+_catat_aktivitas_harian()
+_sig_sekarang = json.dumps(
+    {"settings": _kumpulkan_pengaturan(), "state": _kumpulkan_state()},
+    sort_keys=True, default=str)
+if (st.session_state.get("_sig_autosave") != _sig_sekarang
+        and st.session_state.get("_autosave_failed_sig") != _sig_sekarang) or (
+        st.session_state.get("_autosave_shared_actions")
+        and st.session_state.get("_autosave_failed_sig") != _sig_sekarang):
+    autosave_supabase()
+    st.rerun()
 
 st.markdown("""
 <div style="text-align:center;color:#8291aa;font-size:11px;padding:24px 0 5px">

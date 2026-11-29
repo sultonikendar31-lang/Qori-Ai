@@ -42,6 +42,7 @@ create unique index if not exists profiles_username_normalized_uidx
 create table if not exists public.progress_belajar (
     id uuid primary key default gen_random_uuid(),
     username text not null,
+    nama_siswa text,
     materi_id text not null,
     materi_nama text,
     status text not null default 'dalam_progres',
@@ -51,12 +52,21 @@ create table if not exists public.progress_belajar (
 );
 
 alter table public.progress_belajar add column if not exists username text;
+alter table public.progress_belajar add column if not exists nama_siswa text;
 alter table public.progress_belajar add column if not exists materi_id text;
 alter table public.progress_belajar add column if not exists materi_nama text;
 alter table public.progress_belajar add column if not exists status text default 'dalam_progres';
 alter table public.progress_belajar add column if not exists nilai numeric default 0;
 alter table public.progress_belajar add column if not exists terakhir_dibuka timestamptz;
 alter table public.progress_belajar add column if not exists updated_at timestamptz default now();
+alter table public.progress_belajar add column if not exists mode text;
+alter table public.progress_belajar add column if not exists xp numeric not null default 0;
+alter table public.progress_belajar add column if not exists level integer not null default 1;
+alter table public.progress_belajar add column if not exists halaman integer not null default 1;
+alter table public.progress_belajar add column if not exists skor_terakhir numeric;
+alter table public.progress_belajar add column if not exists jumlah_percobaan integer not null default 0;
+alter table public.progress_belajar add column if not exists materi_selesai jsonb not null default '[]'::jsonb;
+alter table public.progress_belajar add column if not exists revision bigint not null default 0;
 
 do $$
 declare
@@ -104,66 +114,96 @@ begin
     end if;
 end $$;
 
--- Baris lama tetap utuh; kolom baru diisi agar dapat dibaca aplikasi yang baru.
-do $$
-declare
-    v_has_mode boolean;
-    v_has_xp boolean;
-begin
-    select exists (
-        select 1 from information_schema.columns
-        where table_schema = 'public' and table_name = 'progress_belajar' and column_name = 'mode'
-    ) into v_has_mode;
-    select exists (
-        select 1 from information_schema.columns
-        where table_schema = 'public' and table_name = 'progress_belajar' and column_name = 'xp'
-    ) into v_has_xp;
+-- Baris lama tetap utuh; pemilik hanya diisi bila nama cocok dengan tepat satu profil.
+update public.progress_belajar pb
+set materi_id = coalesce(pb.materi_id, 'legacy:' || pb.id::text),
+    materi_nama = coalesce(pb.materi_nama, nullif(btrim(pb.mode), ''), 'Progress'),
+    nilai = coalesce(pb.nilai, pb.xp, 0),
+    status = coalesce(nullif(btrim(pb.status), ''), 'dalam_progres'),
+    terakhir_dibuka = coalesce(pb.terakhir_dibuka, pb.updated_at)
+where pb.materi_id is null
+   or pb.materi_nama is null
+   or pb.nilai is null
+   or pb.status is null
+   or pb.terakhir_dibuka is null;
 
-    if v_has_xp then
-        if v_has_mode then
-            execute $sql$
-                update public.progress_belajar
-                set username = coalesce(
-                        username,
-                        lower(regexp_replace(btrim(nama_siswa), '\s+', ' ', 'g'))
-                    ),
-                    materi_id = coalesce(materi_id, 'legacy:' || id::text),
-                    materi_nama = coalesce(materi_nama, nullif(btrim("mode"), ''), 'Progress'),
-                    nilai = coalesce(nilai, xp::numeric, 0),
-                    status = coalesce(nullif(btrim(status), ''), 'dalam_progres'),
-                    terakhir_dibuka = coalesce(terakhir_dibuka, updated_at)
-                where username is null
-                   or materi_id is null
-                   or materi_nama is null
-                   or nilai is null
-                   or status is null
-                   or terakhir_dibuka is null
-            $sql$;
-        else
-            execute $sql$
-                update public.progress_belajar
-                set username = coalesce(
-                        username,
-                        lower(regexp_replace(btrim(nama_siswa), '\s+', ' ', 'g'))
-                    ),
-                    materi_id = coalesce(materi_id, 'legacy:' || id::text),
-                    materi_nama = coalesce(materi_nama, 'Progress'),
-                    nilai = coalesce(nilai, xp::numeric, 0),
-                    status = coalesce(nullif(btrim(status), ''), 'dalam_progres'),
-                    terakhir_dibuka = coalesce(terakhir_dibuka, updated_at)
-                where username is null
-                   or materi_id is null
-                   or materi_nama is null
-                   or nilai is null
-                   or status is null
-                   or terakhir_dibuka is null
-            $sql$;
-        end if;
-    end if;
-end $$;
+with matched as (
+    select pb.id, min(p.username) as username
+    from public.progress_belajar pb
+    join public.profiles p
+      on p.deleted_at is null
+     and lower(regexp_replace(btrim(p.nama), '\s+', ' ', 'g'))
+       = lower(regexp_replace(btrim(pb.nama_siswa), '\s+', ' ', 'g'))
+    where pb.username is null
+      and nullif(btrim(pb.nama_siswa), '') is not null
+    group by pb.id
+    having count(*) = 1
+)
+update public.progress_belajar pb
+set username = matched.username
+from matched
+where pb.id = matched.id;
 
 create unique index if not exists progress_belajar_username_materi_uidx
     on public.progress_belajar (username, materi_id);
+
+with source as (
+    select pb.*,
+           case lower(substring(pb.materi_id from 6))
+               when 'iqro' then 'iqro'''
+               when 'iqro''' then 'iqro'''
+               when 'tahsin' then 'tahsin'
+               when 'tahfidz' then 'tahfidz'
+               else null
+           end as mode_key,
+           case lower(substring(pb.materi_id from 6))
+               when 'iqro' then 'Iqro'''
+               when 'iqro''' then 'Iqro'''
+               when 'tahsin' then 'Tahsin'
+               when 'tahfidz' then 'Tahfidz'
+               else null
+           end as mode_name
+    from public.progress_belajar pb
+    where pb.username is not null
+      and pb.materi_id like 'mode:%'
+), ranked as (
+    select distinct on (source.username, source.mode_key) *
+    from source
+    where source.mode_key is not null
+    order by source.username, source.mode_key, source.revision desc,
+             source.updated_at desc nulls last, source.id desc
+)
+insert into public.progress_belajar (
+    username, nama_siswa, materi_id, materi_nama, mode, status,
+    nilai, xp, level, halaman, skor_terakhir, jumlah_percobaan,
+    materi_selesai, revision, terakhir_dibuka, updated_at
+)
+select ranked.username,
+       coalesce(nullif(ranked.nama_siswa, ''), ranked.username || ' [' || ranked.mode_key || ']'),
+       'mode:' || ranked.mode_key, ranked.mode_name, ranked.mode_name, 'dalam_progres',
+       ranked.xp, ranked.xp, ranked.level, ranked.halaman, ranked.skor_terakhir,
+       ranked.jumlah_percobaan,
+       case when jsonb_typeof(ranked.materi_selesai) = 'array'
+            then ranked.materi_selesai else '[]'::jsonb end,
+       ranked.revision,
+       coalesce(ranked.terakhir_dibuka, ranked.updated_at, clock_timestamp()),
+       coalesce(ranked.updated_at, clock_timestamp())
+from ranked
+on conflict (username, materi_id) do update set
+    nama_siswa = excluded.nama_siswa,
+    materi_nama = excluded.materi_nama,
+    mode = excluded.mode,
+    status = excluded.status,
+    nilai = excluded.nilai,
+    xp = excluded.xp,
+    level = excluded.level,
+    halaman = excluded.halaman,
+    skor_terakhir = excluded.skor_terakhir,
+    jumlah_percobaan = excluded.jumlah_percobaan,
+    materi_selesai = excluded.materi_selesai,
+    revision = excluded.revision,
+    terakhir_dibuka = excluded.terakhir_dibuka,
+    updated_at = greatest(public.progress_belajar.updated_at, excluded.updated_at);
 
 create or replace function public.qori_current_username(p_token text)
 returns text
@@ -432,17 +472,17 @@ begin
         end if;
     end if;
 
-    update public.profiles
+    update public.profiles as p
     set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf')),
         updated_at = now()
-    where username = v_target and deleted_at is null;
+    where p.username = v_target and p.deleted_at is null;
 
     if v_target = v_current then
         v_new_token := encode(extensions.gen_random_bytes(32), 'hex');
-        update public.profiles
+        update public.profiles as p
         set session_token_hash = encode(extensions.digest(v_new_token, 'sha256'), 'hex'),
             session_expires_at = now() + interval '12 hours'
-        where username = v_current;
+        where p.username = v_current;
     end if;
     return v_new_token;
 end $$;
@@ -463,12 +503,12 @@ begin
        or v_target in ('', 'kendar sultoni', v_admin) then
         raise exception 'Akun ini tidak dapat dihapus';
     end if;
-    update public.profiles
+    update public.profiles as p
     set deleted_at = now(),
         session_token_hash = null,
         session_expires_at = null,
         updated_at = now()
-    where username = v_target and role = 'Pengelola' and deleted_at is null;
+    where p.username = v_target and p.role = 'Pengelola' and p.deleted_at is null;
     return found;
 end $$;
 
@@ -502,6 +542,52 @@ begin
     order by pb.updated_at desc nulls last;
 end $$;
 
+create or replace function public.qori_progress_metadata_load(p_token text)
+returns table (
+    mode text,
+    xp numeric,
+    level integer,
+    halaman integer,
+    skor_terakhir numeric,
+    jumlah_percobaan integer,
+    materi_selesai jsonb,
+    revision bigint
+)
+language plpgsql
+security definer
+set search_path = public, extensions, pg_temp
+as $$
+declare
+    v_username text;
+begin
+    v_username := public.qori_current_username(p_token);
+    if v_username is null then
+        return;
+    end if;
+    return query
+    with metadata as (
+        case pb.materi_id
+            when 'mode:iqro''' then 'Iqro'''
+            when 'mode:tahsin' then 'Tahsin'
+            when 'mode:tahfidz' then 'Tahfidz'
+            else null
+        end as mode,
+        pb.materi_id, pb.xp, pb.level, pb.halaman, pb.skor_terakhir,
+        pb.jumlah_percobaan, pb.materi_selesai, pb.revision, pb.updated_at
+        from public.progress_belajar pb
+        where pb.username = v_username
+          and pb.materi_id like 'mode:%'
+    )
+    select distinct on (metadata.mode)
+        metadata.mode, metadata.xp, metadata.level, metadata.halaman,
+        metadata.skor_terakhir, metadata.jumlah_percobaan,
+        metadata.materi_selesai, metadata.revision
+    from metadata
+    where metadata.mode is not null
+      and metadata.materi_id = 'mode:' || lower(metadata.mode)
+    order by metadata.mode, metadata.revision desc, metadata.updated_at desc nulls last;
+end $$;
+
 create or replace function public.qori_progress_upsert(
     p_username text,
     p_materi_id text,
@@ -515,6 +601,7 @@ set search_path = public, extensions, pg_temp
 as $$
 declare
     v_columns text := 'username, materi_id, materi_nama, status, nilai, terakhir_dibuka, updated_at';
+    v_reset_exists boolean := false;
     v_values text := format(
         '%L, %L, %L, %L, %L, now(), now()',
         p_username, p_materi_id, p_materi_nama, 'dalam_progres', p_nilai
@@ -526,6 +613,25 @@ declare
         terakhir_dibuka = now(),
         updated_at = now()';
 begin
+    if p_materi_id like 'mode:%'
+       and to_regclass('public.qori_reset_actions') is not null then
+        execute $sql$
+            select exists (
+                select 1
+                from public.qori_reset_actions r
+                where r.username = $1
+                   or (r.reset_siswa and exists (
+                       select 1 from public.profiles p
+                       where p.username = $1
+                         and p.role = 'Siswa'
+                         and p.deleted_at is null
+                   ))
+            )
+        $sql$ into v_reset_exists using p_username;
+        if v_reset_exists then
+            return;
+        end if;
+    end if;
     if exists (
         select 1 from information_schema.columns
         where table_schema = 'public' and table_name = 'progress_belajar' and column_name = 'nama_siswa'
@@ -565,7 +671,11 @@ begin
     );
 end $$;
 
-create or replace function public.qori_progress_save(p_token text, p_progress jsonb)
+create or replace function public.qori_progress_save(
+    p_token text,
+    p_progress jsonb,
+    p_reset_action_id text default ''
+)
 returns void
 language plpgsql
 security definer
@@ -573,28 +683,189 @@ set search_path = public, extensions, pg_temp
 as $$
 declare
     v_username text;
+    v_role text;
     v_item record;
+    v_mode text;
+    v_materi_id text;
+    v_materi_nama text;
     v_xp numeric;
+    v_level integer;
+    v_halaman integer;
+    v_skor numeric;
+    v_percobaan integer;
+    v_materi_selesai jsonb;
+    v_revision bigint;
+    v_max_revision bigint;
+    v_reset_id text;
+    v_reset_username text;
+    v_reset_created_at timestamptz;
+    v_reset_targeted boolean := false;
+    v_progress_revision jsonb;
+    v_student_progress_revision jsonb;
+    v_reset_revision bigint;
+    v_existing public.progress_belajar%rowtype;
 begin
     v_username := public.qori_current_username(p_token);
     if v_username is null then
         raise exception 'Sesi tidak valid';
     end if;
+    select p.role into v_role
+    from public.profiles p
+    where p.username = v_username and p.deleted_at is null;
+    if v_role is null or v_role not in ('Pengelola', 'Siswa') then
+        raise exception 'Peran tidak diizinkan menyimpan progress';
+    end if;
     if p_progress is null or jsonb_typeof(p_progress) <> 'object' then
         raise exception 'Format progress tidak valid';
     end if;
+    if coalesce(p_reset_action_id, '') !~ '^([0-9a-f]{16,64})?$' then
+        raise exception 'RESET_GENERATION_TIDAK_VALID';
+    end if;
+    v_max_revision := floor(extract(epoch from clock_timestamp()) * 1000000000)::bigint
+        + 31622400000000000;
+
     for v_item in select key, value from jsonb_each(p_progress) loop
-        if lower(btrim(v_item.key)) not in ('iqro''', 'tahsin', 'tahfidz') then
+        v_mode := lower(btrim(v_item.key));
+        if v_mode = 'iqro' then
+            v_mode := 'iqro''';
+        end if;
+        if v_mode not in ('iqro''', 'tahsin', 'tahfidz') then
             raise exception 'Mode progress tidak dikenali';
         end if;
         begin
-            v_xp := (v_item.value #>> '{}')::numeric;
+            if jsonb_typeof(v_item.value) <> 'object' then
+                raise exception 'Metadata progress harus berupa objek';
+            end if;
+            if coalesce(v_item.value ->> 'revision', '') !~ '^[0-9]+$' then
+                raise exception 'Revision progress tidak valid';
+            end if;
+            v_revision := (v_item.value ->> 'revision')::bigint;
+            if v_revision > v_max_revision then
+                raise exception 'Revision progress di luar batas';
+            end if;
+            v_xp := greatest(coalesce((v_item.value ->> 'xp')::numeric, 0), 0);
+            v_level := greatest(1, least(6, coalesce((v_item.value ->> 'level')::integer, 1)));
+            v_halaman := greatest(1, coalesce((v_item.value ->> 'halaman')::integer, 1));
+            v_skor := nullif(btrim(v_item.value ->> 'skor_terakhir'), '')::numeric;
+            v_percobaan := greatest(0, coalesce((v_item.value ->> 'jumlah_percobaan')::integer, 0));
+            if v_skor is not null and (v_skor < 0 or v_skor > 100) then
+                raise exception 'Skor terakhir tidak valid';
+            end if;
+            if coalesce(jsonb_typeof(v_item.value -> 'materi_selesai'), '') <> 'array' then
+                raise exception 'materi_selesai harus array JSONB';
+            end if;
+            v_materi_selesai := v_item.value -> 'materi_selesai';
+            if exists (
+                select 1
+                from jsonb_array_elements(v_materi_selesai) as item(value)
+                where jsonb_typeof(item.value) <> 'string'
+            ) then
+                raise exception 'materi_selesai harus berisi string';
+            end if;
         exception when others then
-            raise exception 'Nilai progress harus angka';
+            raise exception 'Nilai atau metadata progress untuk % harus valid', v_mode;
         end;
-        perform public.qori_progress_upsert(
-            v_username, 'mode:' || lower(v_item.key), v_item.key, greatest(v_xp, 0)
-        );
+
+        v_materi_id := 'mode:' || v_mode;
+        v_materi_nama := case v_mode
+            when 'iqro''' then 'Iqro'''
+            when 'tahsin' then 'Tahsin'
+            else 'Tahfidz'
+        end;
+        perform pg_advisory_xact_lock(hashtextextended(v_username || ':' || v_materi_id, 0));
+        v_reset_id := null;
+        v_reset_targeted := false;
+        if to_regclass('public.qori_reset_actions') is not null then
+            execute $sql$
+                select r.action_id, r.username, r.progress_revision,
+                       r.student_progress_revision, r.created_at
+                from public.qori_reset_actions r
+                where r.username = $1 or (r.reset_siswa and $2 = 'Siswa')
+                order by r.created_at desc, r.action_id desc
+                limit 1
+            $sql$ into v_reset_id, v_reset_username, v_progress_revision,
+                      v_student_progress_revision, v_reset_created_at
+            using v_username, v_role;
+        end if;
+        if v_reset_id is not null then
+            v_reset_targeted := true;
+            if coalesce(p_reset_action_id, '') <> v_reset_id then
+                raise exception 'RESET_GENERATION_LAMA';
+            end if;
+        elsif coalesce(p_reset_action_id, '') <> '' then
+            if to_regclass('public.qori_reset_actions') is null then
+                raise exception 'RESET_GENERATION_TIDAK_VALID';
+            end if;
+            if not exists (
+                select 1 from public.qori_reset_actions r
+                where r.action_id = p_reset_action_id
+                  and not (r.username = v_username or (r.reset_siswa and v_role = 'Siswa'))
+            ) then
+                raise exception 'RESET_GENERATION_TIDAK_VALID';
+            end if;
+        end if;
+
+        select pb.* into v_existing
+        from public.progress_belajar pb
+        where pb.username = v_username and pb.materi_id = v_materi_id
+        for update;
+        if found then
+            if v_revision < v_existing.revision then
+                raise exception 'PROGRESS_REVISION_LEBIH_LAMA';
+            end if;
+            if v_revision = v_existing.revision then
+                if v_existing.nilai is distinct from v_xp
+                   or v_existing.xp is distinct from v_xp
+                   or v_existing.level is distinct from v_level
+                   or v_existing.halaman is distinct from v_halaman
+                   or v_existing.skor_terakhir is distinct from v_skor
+                   or v_existing.jumlah_percobaan is distinct from v_percobaan
+                   or v_existing.materi_selesai is distinct from v_materi_selesai then
+                    raise exception 'PROGRESS_REVISION_BENTROK';
+                end if;
+                continue;
+            end if;
+        end if;
+        if v_reset_targeted then
+            if v_reset_username = v_username then
+                v_reset_revision := (v_progress_revision ->> v_mode)::bigint;
+            else
+                v_reset_revision := (v_student_progress_revision
+                    ->> v_username ->> v_mode)::bigint;
+            end if;
+            v_reset_revision := greatest(coalesce(v_reset_revision, 0),
+                floor(extract(epoch from v_reset_created_at) * 1000000000)::bigint);
+            if v_revision <= v_reset_revision then
+                raise exception 'PROGRESS_REVISION_LEBIH_LAMA';
+            end if;
+        end if;
+
+        insert into public.progress_belajar (
+            username, nama_siswa, materi_id, materi_nama, mode, status,
+            nilai, xp, level, halaman, skor_terakhir, jumlah_percobaan,
+            materi_selesai, revision, terakhir_dibuka, updated_at
+        )
+        values (
+            v_username, v_username || ' [' || v_materi_id || ']', v_materi_id,
+            v_materi_nama, v_materi_nama, 'dalam_progres', v_xp, v_xp,
+            v_level, v_halaman, v_skor, v_percobaan, v_materi_selesai,
+            v_revision, now(), now()
+        )
+        on conflict (username, materi_id) do update set
+            nama_siswa = excluded.nama_siswa,
+            materi_nama = excluded.materi_nama,
+            mode = excluded.mode,
+            status = excluded.status,
+            nilai = excluded.nilai,
+            xp = excluded.xp,
+            level = excluded.level,
+            halaman = excluded.halaman,
+            skor_terakhir = excluded.skor_terakhir,
+            jumlah_percobaan = excluded.jumlah_percobaan,
+            materi_selesai = excluded.materi_selesai,
+            revision = excluded.revision,
+            terakhir_dibuka = now(),
+            updated_at = now();
     end loop;
 end $$;
 
@@ -611,9 +882,13 @@ declare
     v_nama text;
     v_password text;
     v_hash text;
+    v_mode_key text;
+    v_materi_id text;
+    v_materi_nama text;
     v_xp numeric;
     v_current numeric;
     v_legacy numeric;
+    v_reset_exists boolean := false;
     v_profiles numeric := 0;
     v_progress numeric := 0;
     v_affected integer;
@@ -657,19 +932,53 @@ begin
     for v_item in select key, value from jsonb_each(coalesce(p_payload->'progress', '{}'::jsonb)) loop
         v_username := lower(regexp_replace(btrim(v_item.key), '\s+', ' ', 'g'));
         for v_mode in select key, value from jsonb_each(v_item.value) loop
+            v_mode_key := lower(btrim(v_mode.key));
+            if v_mode_key = 'iqro' then
+                v_mode_key := 'iqro''';
+            end if;
+            if v_mode_key not in ('iqro''', 'tahsin', 'tahfidz') then
+                continue;
+            end if;
+            v_materi_id := 'mode:' || v_mode_key;
+            v_materi_nama := case v_mode_key
+                when 'iqro''' then 'Iqro'''
+                when 'tahsin' then 'Tahsin'
+                else 'Tahfidz'
+            end;
+            v_reset_exists := false;
+            if to_regclass('public.qori_reset_actions') is not null then
+                execute $sql$
+                    select exists (
+                        select 1
+                        from public.qori_reset_actions r
+                        where r.username = $1
+                           or (r.reset_siswa and exists (
+                               select 1 from public.profiles p
+                               where p.username = $1
+                                 and p.role = 'Siswa'
+                                 and p.deleted_at is null
+                           ))
+                    )
+                $sql$ into v_reset_exists using v_username;
+            end if;
+            if v_reset_exists then
+                continue;
+            end if;
             v_xp := coalesce((v_mode.value #>> '{}')::numeric, 0);
             select coalesce(max(pb.nilai), 0) into v_current
             from public.progress_belajar pb
             where pb.username = v_username
-              and pb.materi_id = 'mode:' || lower(v_mode.key);
+              and pb.materi_id = v_materi_id;
             select coalesce(sum(pb.nilai), 0) into v_legacy
             from public.progress_belajar pb
             where pb.username = v_username
               and pb.materi_id like 'legacy:%'
-              and lower(pb.materi_nama) = lower(v_mode.key);
+              and lower(pb.materi_nama) in (
+                  v_mode_key, case when v_mode_key = 'iqro''' then 'iqro' else v_mode_key end
+              );
             v_xp := greatest(v_xp, v_current, v_legacy);
             perform public.qori_progress_upsert(
-                v_username, 'mode:' || lower(v_mode.key), v_mode.key, v_xp
+                v_username, v_materi_id, v_materi_nama, v_xp
             );
             v_progress := v_progress + 1;
         end loop;
@@ -697,9 +1006,30 @@ revoke all on function public.qori_users_register(text, text, text, text, text) 
 revoke all on function public.qori_users_set_password(text, text, text) from public;
 revoke all on function public.qori_users_delete(text, text) from public;
 revoke all on function public.qori_progress_load(text) from public;
-revoke all on function public.qori_progress_upsert(text, text, text, numeric) from public;
-revoke all on function public.qori_progress_save(text, jsonb) from public;
+revoke all on function public.qori_progress_metadata_load(text) from public;
+revoke all on function public.qori_progress_upsert(text, text, text, numeric) from public, anon, authenticated;
+revoke all on function public.qori_progress_save(text, jsonb, text)
+    from public, anon, authenticated, service_role;
 revoke all on function public.qori_users_migrate_json(jsonb) from public;
+
+do $legacy$
+declare
+    v_function record;
+begin
+    for v_function in
+        select p.oid::regprocedure::text as signature
+        from pg_proc p
+        join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'public'
+          and p.proname = 'qori_progress_save'
+          and p.oid <> to_regprocedure(
+              'public.qori_progress_save(text,jsonb,text)')::oid
+    loop
+        execute format('revoke all on function %s from public, anon, authenticated, service_role',
+                       v_function.signature);
+    end loop;
+end;
+$legacy$;
 
 grant execute on function public.qori_users_login(text, text) to anon, authenticated, service_role;
 grant execute on function public.qori_users_has_profiles() to anon, authenticated, service_role;
@@ -710,7 +1040,10 @@ grant execute on function public.qori_users_register(text, text, text, text, tex
 grant execute on function public.qori_users_set_password(text, text, text) to anon, authenticated, service_role;
 grant execute on function public.qori_users_delete(text, text) to anon, authenticated, service_role;
 grant execute on function public.qori_progress_load(text) to anon, authenticated, service_role;
-grant execute on function public.qori_progress_save(text, jsonb) to anon, authenticated, service_role;
+grant execute on function public.qori_progress_metadata_load(text) to anon, authenticated, service_role;
+grant execute on function public.qori_progress_save(text, jsonb, text)
+    to anon, authenticated, service_role;
+grant execute on function public.qori_progress_upsert(text, text, text, numeric) to service_role;
 grant execute on function public.qori_users_migrate_json(jsonb) to service_role;
 
 commit;
