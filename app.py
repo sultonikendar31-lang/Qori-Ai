@@ -1093,6 +1093,12 @@ def autosave_pengaturan():
     data = _kumpulkan_pengaturan()
     data["terakhir_disimpan"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     st.session_state["data_tersimpan"] = data
+    sukses, error = save_settings_supabase(data)
+    st.session_state["_settings_supabase_ok"] = sukses
+    if error:
+        st.session_state["_settings_supabase_error"] = error
+    else:
+        st.session_state.pop("_settings_supabase_error", None)
     try:
         AUTOSAVE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                                  encoding="utf-8")
@@ -2098,6 +2104,19 @@ def _rpc_konten(nama: str, payload: dict):
         return None, f"RPC {nama} gagal: HTTP {exc.code} {message}"
     except Exception as exc:
         return None, f"RPC {nama} gagal: {exc}"
+
+
+def save_settings_supabase(data: dict):
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token:
+        return False, "Sesi Supabase belum tersedia."
+    _, error = _rpc_konten("qori_settings_save", {
+        "p_token": token,
+        "p_settings": data,
+    })
+    if error:
+        return False, error
+    return True, None
 
 
 def _log_konten_supabase(nama: str, status: str, jumlah: int = 0, error: str = ""):
@@ -10111,30 +10130,55 @@ def page_pengaturan():
                        "💾 و. البيانات والتطبيق")):
         terakhir_auto = (st.session_state.get("data_tersimpan")
                          or _DISK_CFG or {}).get("terakhir_disimpan") or "-"
-        st.success(T("✅ Tersimpan Otomatis - Terakhir disimpan: ",
-                     "✅ Autosaved - Last saved: ",
-                     "✅ محفوظ تلقائيًا - آخر حفظ: ") + f"{terakhir_auto}")
+        if error_simpan := st.session_state.get("_settings_supabase_error"):
+            st.error(T("Gagal menyimpan pengaturan ke Supabase: ",
+                       "Failed to save settings to Supabase: ",
+                       "فشل حفظ الإعدادات في Supabase: ") + error_simpan)
+        else:
+            st.success(T("✅ Tersimpan Otomatis - Terakhir disimpan: ",
+                         "✅ Autosaved - Last saved: ",
+                         "✅ محفوظ تلقائيًا - آخر حفظ: ") + f"{terakhir_auto}")
         st.caption(T("Tidak perlu pencet Simpan lagi. Setiap kamu ganti Tema / Bahasa / "
                      "Qori / Nama / Level, langsung tersimpan otomatis.",
                      "No need to press Save anymore. Every time you change Theme / Language / "
                      "Qori / Name / Level, it is saved automatically.",
                      "لا حاجة للضغط على حفظ بعد الآن. كل تغيير في المظهر / اللغة / "
                      "القارئ / الاسم / المستوى يُحفظ تلقائيًا."))
-        st.markdown(T("*Lokasi Penyimpanan:* Supabase + Session + File JSON (Aman)",
-                      "*Storage Location:* Supabase + Session + JSON File (Secure)",
-                      "*موقع التخزين:* Supabase + الجلسة + ملف JSON (آمن)"))
+        st.markdown(T("*Lokasi Penyimpanan:* Supabase",
+                      "*Storage Location:* Supabase",
+                      "*موقع التخزين:* Supabase"))
         st.markdown(T("*Versi:* QORI AI v1.0 | *Dibuat oleh:* Kendar Sultoni",
                       "*Version:* QORI AI v1.0 | *Created by:* Kendar Sultoni",
                       "*الإصدار:* QORI AI v1.0 | *أنشأه:* Kendar Sultoni"))
         c1, c2, c3 = st.columns(3)
         with c1:
-            st.download_button(
-                T("⬇️ Unduh Data (JSON)", "⬇️ Download Data (JSON)",
-                  "⬇️ تنزيل البيانات (JSON)"),
-                data=json.dumps(st.session_state.get("data_tersimpan") or _DISK_CFG,
-                                ensure_ascii=False, indent=2).encode("utf-8"),
-                file_name="pengaturan_qori.json", mime="application/json",
-            )
+            token = st.session_state.get("supabase_session_token") or ""
+            rows, error = _rpc_konten("qori_settings_load", {"p_token": token})
+            if error or not token:
+                st.error(T("Gagal mengambil data pengaturan dari Supabase: ",
+                           "Failed to load settings from Supabase: ",
+                           "فشل تحميل الإعدادات من Supabase: ")
+                         + (error or "Sesi Supabase belum tersedia."))
+            else:
+                try:
+                    settings_rows = _tahap8_settings_dari_rpc(rows)
+                except Exception as exc:
+                    st.error(T("Format data pengaturan Supabase tidak valid: ",
+                               "Invalid Supabase settings format: ",
+                               "تنسيق إعدادات Supabase غير صالح: ") + str(exc))
+                else:
+                    if not settings_rows:
+                        st.warning(T("Pengaturan belum tersimpan di Supabase.",
+                                     "Settings are not saved in Supabase yet.",
+                                     "الإعدادات لم تُحفظ في Supabase بعد."))
+                    else:
+                        st.download_button(
+                            T("⬇️ Unduh Data (Supabase)", "⬇️ Download Data (Supabase)",
+                              "⬇️ تنزيل البيانات (Supabase)"),
+                            data=json.dumps(settings_rows[0]["settings"], ensure_ascii=False,
+                                            indent=2).encode("utf-8"),
+                            file_name="pengaturan_qori.json", mime="application/json",
+                        )
         with c2:
             if st.button(T("🔄 Reset Semua Data", "🔄 Reset All Data",
                            "🔄 إعادة تعيين كل البيانات")):
@@ -10143,12 +10187,17 @@ def page_pengaturan():
             if st.button(T("✅ Simpan Semua Pengaturan", "✅ Save All Settings",
                            "✅ حفظ كل الإعدادات")):
                 autosave_pengaturan()
-                st.toast(T("✅ Semua pengaturan sudah tersimpan otomatis!",
-                           "✅ All settings have been autosaved!",
-                           "✅ تم حفظ كل الإعدادات تلقائيًا!"))
-                st.success(T("✅ Semua pengaturan sudah tersimpan!",
-                             "✅ All settings have been saved!",
-                             "✅ تم حفظ كل الإعدادات!"))
+                if error_simpan := st.session_state.get("_settings_supabase_error"):
+                    st.error(T("Gagal menyimpan pengaturan ke Supabase: ",
+                               "Failed to save settings to Supabase: ",
+                               "فشل حفظ الإعدادات في Supabase: ") + error_simpan)
+                else:
+                    st.toast(T("✅ Semua pengaturan sudah tersimpan otomatis!",
+                               "✅ All settings have been autosaved!",
+                               "✅ تم حفظ كل الإعدادات تلقائيًا!"))
+                    st.success(T("✅ Semua pengaturan sudah tersimpan!",
+                                 "✅ All settings have been saved!",
+                                 "✅ تم حفظ كل الإعدادات!"))
         if st.session_state.get("confirm_reset"):
             st.error(T("Yakin hapus semua data? Tindakan ini tidak bisa dibatalkan.",
                        "Delete all data? This action cannot be undone.",
@@ -11422,7 +11471,7 @@ elif menu == "Kelola Pengelola":
 elif menu == "Pengaturan":
     page_pengaturan()
 
-# Autosave berlaku di semua halaman: begitu ada perubahan pengaturan, langsung tulis ke disk.
+# Autosave berlaku di semua halaman: simpan ke Supabase dulu, lalu tulis backup disk.
 _sig_sekarang = json.dumps(_kumpulkan_pengaturan(), sort_keys=True, default=str)
 if st.session_state.get("_sig_autosave") != _sig_sekarang:
     autosave_pengaturan()
