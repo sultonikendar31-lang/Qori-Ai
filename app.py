@@ -72,6 +72,9 @@ LEADERBOARD_FILE = DATA_DIR / "leaderboard.json"
 
 
 def asset_b64(nama: str) -> str:
+    remote = (st.session_state.get("_asset_supabase") or {}).get(nama)
+    if remote:
+        return remote
     path = ASSETS / nama
     if not path.exists():
         return ""
@@ -2108,7 +2111,7 @@ def _log_konten_supabase(nama: str, status: str, jumlah: int = 0, error: str = "
 
 def _daftar_rpc_konten(value):
     if isinstance(value, dict):
-        for key in ("data", "rows", "items", "materi", "banks", "bank_soal", "kurikulum"):
+        for key in ("data", "rows", "items", "materi", "banks", "bank_soal", "kurikulum", "aset", "foto"):
             if isinstance(value.get(key), list):
                 value = value[key]
                 break
@@ -2117,11 +2120,122 @@ def _daftar_rpc_konten(value):
     if not isinstance(value, list):
         return []
     if len(value) == 1 and isinstance(value[0], dict):
-        for key in ("data", "rows", "items", "banks", "bank_soal", "kurikulum"):
+        for key in ("data", "rows", "items", "banks", "bank_soal", "kurikulum", "aset", "foto"):
             if isinstance(value[0].get(key), list):
                 value = value[0][key]
                 break
     return [dict(row) for row in value if isinstance(row, dict)]
+
+
+def _tahap9_normal(value) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _tahap9_asset_data(row: dict):
+    content = str(row.get("content_base64") or "")
+    mime = str(row.get("mime_type") or "")
+    if not content or mime not in ("image/jpeg", "image/png"):
+        return None
+    try:
+        data = base64.b64decode(content, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return data, mime
+
+
+def _muat_aset_global_supabase():
+    if st.session_state.get("_asset_supabase_ok"):
+        return
+    token = st.session_state.get("supabase_session_token") or ""
+    rows, error = _rpc_konten("qori_assets_load", {"p_token": token})
+    if error:
+        _log_konten_supabase("qori_assets_load", "error", 0, error)
+        return
+    remote = {}
+    for row in _daftar_rpc_konten(rows):
+        parsed = _tahap9_asset_data(row)
+        if not parsed:
+            continue
+        data, mime = parsed
+        nama = str(row.get("nama") or "")
+        if nama:
+            remote[nama] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+    st.session_state["_asset_supabase"] = remote
+    st.session_state["_asset_supabase_ok"] = True
+    _log_konten_supabase("qori_assets_load", "ok", len(remote))
+
+
+def _simpan_foto_profil_supabase(foto: dict):
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token:
+        return False, "Sesi Supabase belum tersedia"
+    data = foto.get("data")
+    mime = str(foto.get("mime") or "")
+    if not isinstance(data, bytes) or not data or mime not in ("image/jpeg", "image/png"):
+        return False, "Format foto profil tidak didukung"
+    result, error = _rpc_konten("qori_profile_photo_save", {
+        "p_token": token,
+        "p_mime": mime,
+        "p_content_base64": base64.b64encode(data).decode("ascii"),
+        "p_checksum": hashlib.sha256(data).hexdigest(),
+    })
+    if error:
+        return False, error
+    st.session_state["_profile_photo_supabase_ok"] = True
+    return True, ""
+
+
+def _hapus_foto_profil_supabase():
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token:
+        return True, ""
+    result, error = _rpc_konten("qori_profile_photo_delete", {"p_token": token})
+    if error:
+        return False, error
+    if result is not True:
+        return False, "RPC penghapusan foto profil tidak mengonfirmasi perubahan"
+    st.session_state["_profile_photo_supabase_ok"] = False
+    return True, ""
+
+
+def _muat_tahap9_supabase():
+    username = (st.session_state.get("user_username") or st.session_state.get("username")
+                or st.session_state.get("user_name") or "")
+    nama = st.session_state.get("user_name") or ""
+    role = st.session_state.get("user_role") or st.session_state.get("role") or ""
+    identitas = (_tahap9_normal(username), _tahap9_normal(nama), _tahap9_normal(role))
+    _muat_aset_global_supabase()
+    if (st.session_state.get("_tahap9_identitas") == identitas
+            and st.session_state.get("_tahap9_load_ok")):
+        return
+    st.session_state["_tahap9_identitas"] = identitas
+    st.session_state["_tahap9_load_ok"] = False
+    st.session_state["_profile_photo_supabase_ok"] = False
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token:
+        _log_konten_supabase("qori_profile_photo_load", "fallback", 0, "Token sesi tidak tersedia")
+        return
+    rows, error = _rpc_konten("qori_profile_photo_load", {"p_token": token})
+    if error:
+        _log_konten_supabase("qori_profile_photo_load", "error", 0, error)
+        return
+    remote = None
+    for row in _daftar_rpc_konten(rows):
+        parsed = _tahap9_asset_data(row)
+        if parsed:
+            remote = (row, *parsed)
+            break
+    if remote:
+        _, data, mime = remote
+        ext = "jpg" if mime == "image/jpeg" else "png"
+        st.session_state.setdefault("foto_profil", {})[nama] = {
+            "data": data,
+            "mime": mime,
+            "path": str(FOTO_DIR / f"{_slug_nama(nama)}.{ext}"),
+        }
+        st.session_state["_profile_photo_supabase_ok"] = True
+    st.session_state["_tahap9_load_ok"] = True
+    _log_konten_supabase("qori_profile_photo_load", "ok", 1 if remote else 0)
 
 
 def _gabung_payload_konten(row: dict):
@@ -3146,6 +3260,12 @@ def save_users_supabase():
     return True, None
 
 
+def level_dari_xp(xp: int):
+    level = min(MAX_LEVEL, xp // XP_PER_LEVEL + 1)
+    frac = 0.0 if level >= MAX_LEVEL else (xp % XP_PER_LEVEL) / XP_PER_LEVEL
+    return level, frac
+
+
 def _progress_dari_rows(rows: list) -> dict:
     progress = {mode: {"xp": 0} for mode in MODE_LIST}
     mode_xp = {mode: 0 for mode in MODE_LIST}
@@ -3804,6 +3924,7 @@ def render_login():
                             st.session_state.setdefault("login_baru", []).append(nama)
                     _muat_tahap7_supabase()
                     _muat_tahap8_supabase()
+                    _muat_tahap9_supabase()
                     save_all_data()
                     st.rerun()
                 else:
@@ -3817,12 +3938,14 @@ if "user_name" not in st.session_state:
 if "user_role" not in st.session_state:
     st.session_state.user_role = ""
 
+_muat_aset_global_supabase()
 if not st.session_state.user_name:
     render_login()
     st.stop()
 
 _muat_tahap7_supabase()
 _muat_tahap8_supabase()
+_muat_tahap9_supabase()
 if st.session_state.pop("_tahap8_perlu_rerun", False):
     st.rerun()
 st.session_state["permintaan_izin"] = _muat_permintaan_izin()
@@ -3830,12 +3953,6 @@ if st.session_state.get("user_role") == "Pengelola":
     st.session_state["pengelola_level"] = level_pengelola()
 else:
     st.session_state["pengelola_level"] = ""
-
-
-def level_dari_xp(xp: int):
-    level = min(MAX_LEVEL, xp // XP_PER_LEVEL + 1)
-    frac = 0.0 if level >= MAX_LEVEL else (xp % XP_PER_LEVEL) / XP_PER_LEVEL
-    return level, frac
 
 
 def tanggal_relatif(teks: str) -> str:
@@ -4453,6 +4570,9 @@ with st.sidebar:
                               "_ai_supabase_ok", "_settings_supabase_ok",
                               "_log_supabase_tahap8"):
             st.session_state.pop(_kunci_tahap8, None)
+        for _kunci_tahap9 in ("_tahap9_identitas", "_tahap9_load_ok",
+                              "_profile_photo_supabase_ok"):
+            st.session_state.pop(_kunci_tahap9, None)
         _pulihkan_tahap7_json()
         _pulihkan_konten_json()
         st.session_state.pop("menu", None)
@@ -4846,20 +4966,28 @@ if menu == "Dashboard":
                 b1, b2 = st.columns(2)
                 if b1.button("💾 Ganti Foto", type="primary", use_container_width=True,
                              disabled=unggah is None, key=f"foto_simpan_{nama_tampil}"):
-                    foto_per_user[nama_tampil] = {
+                    foto_baru = {
                         "data": unggah.getvalue(),
                         "mime": unggah.type or "image/png",
                     }
+                    supabase_ok, supabase_error = _simpan_foto_profil_supabase(foto_baru)
+                    if not supabase_ok:
+                        st.warning(f"Foto disimpan lokal; Supabase: {supabase_error}")
+                    foto_per_user[nama_tampil] = foto_baru
                     ext = "png" if "png" in str(unggah.type or "png") else "jpg"
                     _hapus_berkas_foto(nama_tampil, kecuali=ext)
                     save_all_data()
                     st.rerun()
                 if b2.button("🗑️ Hapus Foto", use_container_width=True,
                              disabled=foto_aktif is None, key=f"foto_hapus_{nama_tampil}"):
-                    foto_per_user.pop(nama_tampil, None)
-                    _hapus_berkas_foto(nama_tampil)
-                    save_all_data()
-                    st.rerun()
+                    supabase_ok, supabase_error = _hapus_foto_profil_supabase()
+                    if not supabase_ok:
+                        st.warning(f"Foto belum dihapus dari Supabase: {supabase_error}")
+                    else:
+                        foto_per_user.pop(nama_tampil, None)
+                        _hapus_berkas_foto(nama_tampil)
+                        save_all_data()
+                        st.rerun()
         st.markdown(
             f'<div class="chip-role">{opsi_aman(peran_chip)}<span class="chev">▾</span></div>',
             unsafe_allow_html=True,
@@ -9809,7 +9937,11 @@ def page_pengaturan():
                                "الحجم الأقصى للصورة 200 ميجابايت."))
                 elif foto_baru.getvalue() != (foto_saya or {}).get("data"):
                     mime_foto = foto_baru.type or "image/png"
-                    foto_map[nama_tampil] = {"data": foto_baru.getvalue(), "mime": mime_foto}
+                    foto_baru_data = {"data": foto_baru.getvalue(), "mime": mime_foto}
+                    supabase_ok, supabase_error = _simpan_foto_profil_supabase(foto_baru_data)
+                    if not supabase_ok:
+                        st.warning(f"Foto disimpan lokal; Supabase: {supabase_error}")
+                    foto_map[nama_tampil] = foto_baru_data
                     ekstensi = "png" if "png" in mime_foto else "jpg"
                     _hapus_berkas_foto(nama_tampil, kecuali=ekstensi)
                     st.session_state["foto_profil_path"] = str(
@@ -9825,13 +9957,17 @@ def page_pengaturan():
                     T("🗑️ Hapus Foto Profil", "🗑️ Delete Profile Photo",
                       "🗑️ حذف صورة الملف"),
                     key="hapus_foto_pengaturan", use_container_width=True):
-                foto_map.pop(nama_tampil, None)
-                _hapus_berkas_foto(nama_tampil)
-                st.session_state.data["profil"]["foto"] = ""
-                st.session_state["_foto_profil_aktif"] = ""
-                st.session_state["foto_profil_path"] = None
-                save_all_data()
-                st.rerun()
+                supabase_ok, supabase_error = _hapus_foto_profil_supabase()
+                if not supabase_ok:
+                    st.warning(f"Foto belum dihapus dari Supabase: {supabase_error}")
+                else:
+                    foto_map.pop(nama_tampil, None)
+                    _hapus_berkas_foto(nama_tampil)
+                    st.session_state.data["profil"]["foto"] = ""
+                    st.session_state["_foto_profil_aktif"] = ""
+                    st.session_state["foto_profil_path"] = None
+                    save_all_data()
+                    st.rerun()
         with c2:
             st.text_input(T("Nama Tampilan", "Display Name", "اسم العرض"), key="set_nama",
                           on_change=_simpan_profil_dari_pengaturan)
