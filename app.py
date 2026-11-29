@@ -3864,7 +3864,7 @@ def render_login():
             )
             st.markdown(
                 '<div class="login-head"><h2>'
-                + T("Login ke QORI AI", "Log in to QORI AI", "تسجيل الدخول إلى QORI AI")
+                + T("Masuk ke QORI AI", "Log in to QORI AI", "تسجيل الدخول إلى QORI AI")
                 + '</h2><p>'
                 + T("Silakan masukkan username dan password Anda<br>untuk mengakses aplikasi.",
                     "Please enter your username and password<br>to access the app.",
