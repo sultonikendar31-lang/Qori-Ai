@@ -3859,7 +3859,7 @@ def render_login():
         with st.container(key="login_card"):
             st.markdown(
                 '<div class="login-mini">' + LOGIN_LOGO_SVG
-                + '<b>QORI AI - Kelas 11</b></div>',
+                + '<b>QORI AI MA AL-BAROKAH</b></div>',
                 unsafe_allow_html=True,
             )
             st.markdown(
