@@ -305,11 +305,17 @@ with normalized_definitions as (
       )
 )
 select function_signature,
-       strpos(definition,
-              'where r.username = v_username or (r.reset_siswa and v_role = ''Siswa'')') > 0
+       (strpos(definition,
+               'where r.username = v_username or (r.reset_siswa and v_role = ''Siswa'')') > 0
+        or strpos(definition,
+                  'where r.username = btrim(p_username) or (r.reset_siswa and v_target_role = ''Siswa'')') > 0
+        or strpos(definition,
+                  'where r.username = $1 or (r.reset_siswa and $2 = ''Siswa'')') > 0)
            as reset_generation_is_targeted,
-       strpos(definition,
-              'and not (r.username = btrim(p_username) or (r.reset_siswa and v_target_role = ''Siswa''))') > 0
+       (strpos(definition,
+               'and not (r.username = btrim(p_username) or (r.reset_siswa and v_target_role = ''Siswa''))') > 0
+        or strpos(definition,
+                  'and not (r.username = btrim(p_username) or (r.reset_siswa and v_role = ''Siswa''))') > 0)
            as accepts_valid_other_target_generation,
        strpos(definition, 'if v_canceled or not exists (') > 0
            as stale_receipt_requires_original_row,

@@ -108,7 +108,7 @@ begin
     end if;
     return query
     with metadata as (
-        case pb.materi_id
+        select case pb.materi_id
             when 'mode:iqro''' then 'Iqro'''
             when 'mode:tahsin' then 'Tahsin'
             when 'mode:tahfidz' then 'Tahfidz'
