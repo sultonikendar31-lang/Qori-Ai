@@ -3851,7 +3851,7 @@ def render_login():
                 "with Artificial Intelligence.",
                 "تعلّم القرآن بسهولة وتفاعل ومتعة بدعم الذكاء الاصطناعي.")
             + '</p>'
-            '<div class="login-footer">© 2026 QORI AI - Dibuat oleh Kendar Sultoni - Kelas 11</div>'
+            '<div class="login-footer">© 2026 QORI AI - Dibuat oleh Kendar Sultoni</div>'
             '</div>',
             unsafe_allow_html=True,
         )
