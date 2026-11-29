@@ -3722,17 +3722,24 @@ LOGIN_LOGO_SVG = (
 
 
 def render_login():
-    bg_login = asset_b64("login-bg.jpg")
+    bg_login = asset_b64("login-bg-portrait.jpeg")
     st.markdown(
         "<style>"
         "@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap');"
-        f".stApp{{background:linear-gradient(180deg,rgba(0,0,0,.60) 0%,rgba(0,0,0,.20) 100%),"
-        f"url('{bg_login}') center/cover no-repeat fixed;}}"
+        ".stApp{background:#06142e}"
         "header[data-testid='stHeader'],[data-testid='stToolbar'],[data-testid='stDecoration'],"
         "[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl']{display:none !important}"
-        ".block-container{max-width:1560px;padding:8vh 48px 5vh !important}"
+        f".login-backdrop{{position:fixed;inset:0;z-index:0;background-image:"
+        f"linear-gradient(180deg,rgba(2,8,20,.18),rgba(2,8,20,.32)),url('{bg_login}');"
+        f"background-size:cover;background-position:center;background-repeat:no-repeat}}"
+        ".stMarkdown:has(.login-backdrop){height:0 !important;min-height:0 !important;overflow:visible !important}"
+        ".block-container{position:relative;z-index:1;max-width:1560px;padding:40px 48px 5vh !important}"
+        ".block-container>.stVerticalBlock:has(.login-brand){gap:0 !important}"
+        ".stHorizontalBlock:has(.login-brand){align-items:flex-start !important}"
         "html,body,.stApp,.stMarkdown,input,button{font-family:'Poppins',system-ui,sans-serif}"
-        ".login-brand{text-align:center;color:#fff;padding:0 16px}"
+        ".login-brand{position:relative;z-index:2;text-align:center;color:#fff;padding:0 0 24px;"
+        "margin:0;width:100%;box-sizing:border-box;display:flex;flex-direction:column;"
+        "align-items:center;justify-content:center;text-shadow:0 2px 14px #000b}"
         ".login-logo svg{width:212px;height:auto;filter:drop-shadow(0 14px 34px #000c) "
         "drop-shadow(0 0 26px #22d7a655)}"
         ".login-brand h1{margin:0 0 8px;font-size:88px;font-weight:800;letter-spacing:4px;"
@@ -3740,21 +3747,22 @@ def render_login():
         "text-shadow:0 3px 0 #00000066,0 5px 16px #000000b3,0 12px 44px #000e}"
         ".login-brand h1 span{color:#fff}"
         ".login-brand .sub{display:inline-block;font-size:17px;font-weight:700;"
-        "letter-spacing:1.6px;text-transform:lowercase;color:#FFD700 !important;margin:4px 0 0;"
+        "letter-spacing:1.6px;text-transform:lowercase;color:#FFD700 !important;margin:32px 0 0;"
         "padding:7px 24px;border-top:1.5px solid #ffd70099;border-bottom:1.5px solid #ffd70099;"
         "text-shadow:0 2px 10px #000c}"
         ".login-divider{display:flex;align-items:center;justify-content:center;gap:14px;"
-        "margin:22px auto 20px;width:min(440px,82%);color:#f3cd72;font-size:13px}"
+        "margin:22px 0 20px;width:min(440px,82%);color:#f3cd72;font-size:13px}"
         ".login-divider:before,.login-divider:after{content:'';height:1.5px;flex:1;"
         "background:linear-gradient(90deg,transparent,#f3cd72b3)}"
         ".login-divider:after{background:linear-gradient(90deg,#f3cd72b3,transparent)}"
-        ".login-brand .tag{font-size:19px;line-height:1.6;font-weight:500;color:#fff !important;"
-        "max-width:540px;margin:0 auto;text-align:center;background:rgba(2,8,20,.58);"
-        "border:1px solid #ffffff26;border-radius:14px;padding:14px 22px;"
-        "backdrop-filter:blur(3px);text-shadow:0 2px 12px #000b}"
-        ".login-footer{margin:26px auto 0;max-width:540px;text-align:left;font-size:12.5px;"
-        "font-weight:500;color:#e3ecf8 !important;opacity:.92;text-shadow:0 1px 8px #000c}"
-        ".st-key-login_card{background:linear-gradient(180deg,#ffffff,#fbfdff);border-radius:26px;"
+        ".login-brand .tag{font-size:19px;line-height:1.6;font-weight:500;color:#FFFFFF !important;"
+        "max-width:540px;margin:0 auto;padding:0;text-align:center;background:transparent;"
+        "border:0;text-shadow:0 2px 12px #000b}"
+        ".login-footer{align-self:flex-start;position:fixed;bottom:20px;left:20px;z-index:3;margin:0;"
+        "max-width:540px;text-align:left;"
+        "font-size:12.5px;font-weight:500;color:#FFD700 !important;opacity:.92;"
+        "text-shadow:0 1px 8px #000c}"
+        ".st-key-login_card{position:relative;z-index:2;background:linear-gradient(180deg,#ffffff,#fbfdff);border-radius:26px;"
         "padding:44px 44px 34px;border:1px solid #ffffffb0;"
         "box-shadow:0 34px 80px #0211268c,0 1px 0 #ffffff66 inset}"
         ".st-key-login_card [data-testid='stForm']{border:none;padding:0;background:transparent}"
@@ -3808,21 +3816,26 @@ def render_login():
         ".login-brand .tag{font-size:16px}"
         ".login-brand .sub{font-size:14px}.login-logo svg{width:150px}"
         ".st-key-login_card{padding:30px 28px 26px}.login-head h2{font-size:31px}}"
-        "@media(max-width:860px){.stApp{background-attachment:scroll;background-position:center top}"
-        ".block-container{padding:26px 16px !important}"
-        ".login-brand{padding:6px 4px 0}.login-divider{display:none}"
+        "@media(max-width:860px){.block-container{padding:40px 16px !important}"
+        ".login-brand{padding:0 0 12px;margin-bottom:18px}"
+        ".login-divider{display:none}"
         ".login-brand h1{font-size:46px;letter-spacing:1.5px}"
         ".login-brand .sub{font-size:12.5px;letter-spacing:1px;padding:6px 14px}"
-        ".login-brand .tag{font-size:14px;padding:11px 16px;margin-top:16px}"
-        ".login-footer{text-align:center;font-size:11.5px;margin-top:18px}"
+        ".login-brand .tag{font-size:14px;margin-top:16px}"
+        ".login-footer{text-align:left;font-size:11.5px;margin:0}"
         ".login-logo svg{width:116px}"
-        ".st-key-login_card{padding:26px 20px 22px;border-radius:20px;margin-top:18px}"
+        ".st-key-login_card{padding:26px 20px 22px;border-radius:20px}"
         ".login-head h2{font-size:27px}.login-head p{font-size:13.5px;margin-bottom:18px}}"
         "</style>",
         unsafe_allow_html=True,
     )
 
-    kiri, kanan = st.columns([1.15, 1], gap="large", vertical_alignment="center")
+    st.markdown(
+        '<div class="login-backdrop" aria-hidden="true"></div>',
+        unsafe_allow_html=True,
+    )
+
+    kiri, kanan = st.columns([1.15, 1], gap="large", vertical_alignment="top")
     with kiri:
         st.markdown(
             '<div class="login-brand"><div class="login-logo">' + LOGIN_LOGO_SVG + '</div>'
