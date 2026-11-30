@@ -109,6 +109,10 @@ MAX_LEVEL = 6
 AUTOSAVE_RPC_TIMEOUT = 2
 XP_PER_LEVEL = 200
 MODE_LIST = ["Iqro'", "Tahsin", "Tahfidz"]
+RESET_KATEGORI_VALID = frozenset({
+    "progress_ujian", "nilai_hasil", "pengaturan", "riwayat_ai", "notifikasi",
+})
+RESET_RPC_NAMES = frozenset({"qori_hasil_reset_save", "qori_selective_reset_save"})
 MODE_COLOR = {"Iqro'": "#08ae7c", "Tahsin": "#1677e8", "Tahfidz": "#9145dc"}
 MODE_ICON = {"Iqro'": "📗", "Tahsin": "🎙️", "Tahfidz": "📚"}
 MODE_DESKRIPSI = {
@@ -131,7 +135,7 @@ PESAN_AKSES_DITOLAK = ("⚠️ Akses Ditolak. Menu ini hanya untuk Pengelola 1 "
                        "terlebih dahulu.")
 MENU_SLUGS = {
     "dashboard": "Dashboard",
-    "belajar": "Belajar & Game",
+    "belajar": "Belajar Ngaji",
     "ujian": "Ujian",
     "nilai": "Nilai & Hasil",
     "leaderboard": "Leaderboard",
@@ -1599,15 +1603,90 @@ def _muat_permintaan_izin() -> list:
     return st.session_state["permintaan_izin"]
 
 
+def _generasi_reset_hasil(action: dict, reset_action_id: str,
+                          student_reset_action_id: str = "") -> str:
+    target = " ".join(str(action.get("username") or "").strip().lower().split())
+    current = " ".join(str(st.session_state.get("user_username") or "").strip().lower().split())
+    if (target and target != current
+            and st.session_state.get("user_role") == "Pengelola"):
+        return str(student_reset_action_id or "")
+    return str(reset_action_id or "")
+
+
+def _reset_eksternal_penuh(settings: dict) -> bool:
+    if not isinstance(settings, dict) or st.session_state.get("user_role") == "Siswa":
+        return False
+    reset_id = str(settings.get("_qori_reset_action_id") or "")
+    if not reset_id or reset_id == st.session_state.get("_qori_reset_action_id"):
+        return False
+    categories = settings.get("_qori_reset_categories")
+    return not isinstance(categories, list) or not categories
+
+
+def _kategori_reset_eksternal(settings: dict) -> list[str]:
+    if not isinstance(settings, dict):
+        return []
+    role = st.session_state.get("user_role")
+    reset_id = str(settings.get("_qori_reset_action_id") or "")
+    student_reset_id = str(settings.get("_qori_student_reset_action_id") or "")
+    categories = []
+    if reset_id and reset_id != st.session_state.get("_qori_reset_action_id"):
+        remote_categories = settings.get("_qori_reset_categories")
+        if isinstance(remote_categories, list) and remote_categories:
+            categories.extend(remote_categories)
+        else:
+            categories.extend(RESET_KATEGORI_VALID)
+    if (student_reset_id
+            and student_reset_id != st.session_state.get("_qori_student_reset_action_id")
+            and role in ("Pengelola", "Siswa")):
+        categories.append("nilai_hasil")
+    if role == "Siswa":
+        categories = [item for item in categories if item == "nilai_hasil"]
+    return sorted(set(categories) & RESET_KATEGORI_VALID)
+
+
+def _hasil_sebelum_reset_nilai(action: dict, settings: dict) -> bool:
+    if str(action.get("rpc") or "") not in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
+        return False
+    if not isinstance(settings, dict):
+        return False
+    role = st.session_state.get("user_role")
+    target = " ".join(str(action.get("username") or "").strip().lower().split())
+    current = " ".join(str(st.session_state.get("user_username") or "").strip().lower().split())
+    if role == "Siswa":
+        reset_id = settings.get("_qori_student_reset_action_id") or settings.get(
+            "_qori_reset_action_id")
+        reset_at = settings.get("_qori_student_reset_created_at") or settings.get(
+            "_qori_reset_created_at")
+    elif target and target != current:
+        reset_id = settings.get("_qori_student_reset_action_id")
+        reset_at = settings.get("_qori_student_reset_created_at")
+    else:
+        categories = settings.get("_qori_reset_categories") or []
+        if isinstance(categories, list) and categories and "nilai_hasil" not in categories:
+            return False
+        reset_id = settings.get("_qori_reset_action_id")
+        reset_at = settings.get("_qori_reset_created_at")
+    if not reset_id or not reset_at:
+        return False
+    return _waktu_rpc_ns(action.get("created_at")) <= _waktu_rpc_ns(reset_at)
+
+
 def _antre_autosave_bersama(action: dict):
     item = dict(action)
     item.setdefault("action_id", secrets.token_hex(8))
-    item.setdefault("reset_action_id", str(st.session_state.get("_qori_reset_action_id") or ""))
+    item.setdefault("reset_action_id", _generasi_reset_hasil(
+        item,
+        str(st.session_state.get("_qori_reset_action_id") or ""),
+        str(st.session_state.get("_qori_student_reset_action_id") or ""),
+    ))
     if str(item.get("rpc") or "") in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
         if not item.get("created_at"):
             item["created_at"] = _timestamp_rpc()
-        item.setdefault("created_at_trusted", True)
-    if str(item.get("rpc") or "") == "qori_hasil_reset_save":
+            item["created_at_trusted"] = False
+        else:
+            item.setdefault("created_at_trusted", True)
+    if str(item.get("rpc") or "") in RESET_RPC_NAMES:
         item["username"] = str(st.session_state.get("user_username") or "")
     st.session_state.setdefault("_autosave_shared_actions", []).append(item)
     return item
@@ -1630,6 +1709,8 @@ def _normalisasi_aksi_hasil(action: dict) -> dict:
         if not item.get("created_at"):
             item["created_at"] = _timestamp_rpc()
         item.setdefault("created_at_trusted", False)
+        item.setdefault("_qori_original_created_at", item.get("created_at") or "")
+        item.setdefault("_qori_original_reset_action_id", item.get("reset_action_id") or "")
     return item
 
 
@@ -2002,6 +2083,23 @@ def _rpc_users(nama: str, payload: dict):
     return _rpc_konten(nama, payload)
 
 
+def _galat_supabase_aman(pesan, payload: dict | None = None) -> str:
+    pesan = str(pesan or "")
+    nilai_rahasia = [
+        kredensial("SUPABASE_KEY"),
+        kredensial("SUPABASE_ANON_KEY"),
+        st.session_state.get("supabase_session_token"),
+    ]
+    for kunci in ("p_token", "p_password"):
+        nilai = (payload or {}).get(kunci)
+        if nilai:
+            nilai_rahasia.append(str(nilai))
+    for nilai in nilai_rahasia:
+        if nilai:
+            pesan = pesan.replace(str(nilai), "[redacted]")
+    return pesan
+
+
 def _rpc_konten(nama: str, payload: dict, timeout: int = 30):
     url = kredensial("SUPABASE_URL")
     key = kredensial("SUPABASE_KEY") or kredensial("SUPABASE_ANON_KEY")
@@ -2026,12 +2124,25 @@ def _rpc_konten(nama: str, payload: dict, timeout: int = 30):
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")
         try:
-            message = json.loads(body).get("message") or body
+            detail = json.loads(body)
+            if isinstance(detail, dict):
+                parts = [str(detail.get("message") or body)]
+                for label, key in (("code", "code"), ("details", "details"), ("hint", "hint")):
+                    if detail.get(key):
+                        parts.append(f"{label}={detail[key]}")
+                message = "; ".join(parts)
+            else:
+                message = body
         except (json.JSONDecodeError, AttributeError):
             message = body
-        return None, f"RPC {nama} gagal: HTTP {exc.code} {message}"
+        message = _galat_supabase_aman(message, payload)
+        error = f"RPC {nama} gagal: HTTP {exc.code} {message}"
+        print(f"[QORI Supabase] {error}", flush=True)
+        return None, error
     except Exception as exc:
-        return None, f"RPC {nama} gagal: {exc}"
+        error = _galat_supabase_aman(f"RPC {nama} gagal: {exc}", payload)
+        print(f"[QORI Supabase] {error}", flush=True)
+        return None, error
 
 
 def _int_aman(value, default: int = 0) -> int:
@@ -2110,7 +2221,7 @@ def _state_default() -> dict:
         "communications": {"pengumuman": [], "notifications": [], "read": [], "deleted": []},
         "ui": {"mode_pengelola": "Contoh", "nilai_mode": "contoh", "menu": "Dashboard"},
         "ai": {"conversations": [], "active": "", "deleted": [],
-               "kuis": None, "kuis_hasil": None},
+               "kuis": None, "kuis_hasil": None, "legacy_hidden": False},
         "sessions": {"quiz": None, "mini": None, "ujian": None, "ujian_ai": {}},
         "materials": {},
     }
@@ -2323,6 +2434,7 @@ def _kumpulkan_state() -> dict:
                               else ai.get("kuis")),
         "kuis_hasil": (st.session_state.get("ai_kuis_hasil")
                        if "ai_kuis_hasil" in st.session_state else ai.get("kuis_hasil")),
+        "legacy_hidden": bool(ai.get("legacy_hidden")),
     }
     sessions = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
     state["sessions"] = {
@@ -2361,7 +2473,7 @@ def _gabung_percakapan(lama, baru):
     return sorted(peta.values(), key=lambda c: str(c.get("id", "")))
 
 
-def _terapkan_state_supabase(state: dict):
+def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
     if not isinstance(state, dict):
         return
     st.session_state["_qori_user_state"] = copy.deepcopy(state)
@@ -2374,7 +2486,7 @@ def _terapkan_state_supabase(state: dict):
             for key in ("xp", "level", "halaman", "skor_terakhir", "jumlah_percobaan", "revision"):
                 if key not in remote:
                     continue
-                if key == "xp":
+                if key == "xp" and preserve_xp:
                     try:
                         current[key] = max(int(current.get(key) or 0), int(remote[key] or 0))
                     except (TypeError, ValueError):
@@ -2466,7 +2578,7 @@ def _terapkan_state_supabase(state: dict):
     if ui.get("nilai_mode") in ("contoh", "asli"):
         st.session_state["nilai_mode"] = ui["nilai_mode"]
     menu_valid = {
-        "Dashboard", "Belajar & Game", "Ujian", "Nilai & Hasil", "Leaderboard",
+        "Dashboard", "Belajar Ngaji", "Ujian", "Nilai & Hasil", "Leaderboard",
         "Materi", "Al-Qur'an (Juz 30)", "AI Assistant", "Data Siswa",
         "Kelola Pengelola", "Pengaturan",
     }
@@ -2474,7 +2586,8 @@ def _terapkan_state_supabase(state: dict):
         st.session_state["menu"] = ui["menu"]
     ai = state.get("ai") or {}
     if isinstance(ai, dict):
-        lama = st.session_state.get("ai_percakapan") or []
+        lama = [] if ai.get("legacy_hidden") else (
+            st.session_state.get("ai_percakapan") or [])
         if lama and ai.get("conversations"):
             daftar = _gabung_percakapan(lama, ai.get("conversations"))
         else:
@@ -2561,6 +2674,7 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
     committed_action_ids = []
     canceled_action_ids = []
     committed_reset_actions = []
+    canonical_reset_settings = {}
     remaining = []
     for index, action in enumerate(actions):
         if action.pop("_qori_canceled", False):
@@ -2617,6 +2731,11 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
                 "p_clear_state": bool(action.get("clear_state")),
                 "p_action_id": str(action.get("action_id") or ""),
             })
+        elif rpc == "qori_selective_reset_save":
+            payload.update({
+                "p_action_id": str(action.get("action_id") or ""),
+                "p_categories": sorted(set(action.get("categories") or [])),
+            })
         elif rpc == "qori_hasil_game_save":
             payload.update({
                 "p_username": str(action.get("username") or ""),
@@ -2639,6 +2758,9 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
             remaining = actions[index:]
             break
         result, error = _rpc_konten(rpc, payload, timeout=AUTOSAVE_RPC_TIMEOUT)
+        if error and rpc in RESET_RPC_NAMES:
+            # Reset RPC is idempotent by action ID; retry once for lost responses.
+            result, error = _rpc_konten(rpc, payload, timeout=AUTOSAVE_RPC_TIMEOUT)
         if error:
             errors.append(f"{rpc}: {error}")
             remaining = actions[index:]
@@ -2648,7 +2770,7 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
                 errors.append(f"{rpc}: RPC tidak mengonfirmasi perubahan.")
                 remaining = actions[index:]
                 break
-        elif rpc == "qori_hasil_reset_save":
+        elif rpc in RESET_RPC_NAMES:
             row = result[0] if isinstance(result, list) and result else result
             if not isinstance(row, dict) or row.get("ok") is not True:
                 errors.append(f"{rpc}: RPC tidak mengonfirmasi reset selesai.")
@@ -2701,32 +2823,63 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
         if rpc == "qori_shared_asset_delete":
             st.session_state.setdefault("_asset_supabase", {}).pop(
                 str(action.get("asset_key") or ""), None)
-        if rpc == "qori_hasil_reset_save":
-            clear_state = bool(row.get("clear_state", action.get("clear_state")))
-            reset_targeted = (
-                row.get("username") == st.session_state.get("user_username")
-                or (row.get("reset_siswa") is True
-                    and st.session_state.get("user_role") == "Siswa"))
-            if reset_targeted:
-                if row.get("duplicate") is True:
-                    _pulihkan_reset_duplikat(action, row)
-                else:
-                    _terapkan_reset_lokal(clear_state=clear_state)
-                    _terapkan_revisi_progres_reset(row)
+        if rpc in RESET_RPC_NAMES:
             reset_action_id = str(row.get("action_id") or "")
-            reset_created_ns = _waktu_rpc_ns(row.get("created_at"))
+            if rpc == "qori_hasil_reset_save":
+                canonical_reset_settings = {}
+                clear_state = bool(row.get("clear_state", action.get("clear_state")))
+                reset_targeted = (
+                    row.get("username") == st.session_state.get("user_username")
+                    or (row.get("reset_siswa") is True
+                        and st.session_state.get("user_role") == "Siswa"))
+                if reset_targeted:
+                    if row.get("duplicate") is True:
+                        _pulihkan_reset_duplikat(action, row)
+                    else:
+                        _terapkan_reset_lokal(clear_state=clear_state)
+                        _terapkan_revisi_progres_reset(row)
+            else:
+                categories = set(row.get("categories") or action.get("categories") or [])
+                reset_targeted = row.get("username") == st.session_state.get("user_username")
+                server_settings = row.get("settings")
+                if isinstance(server_settings, dict):
+                    canonical_reset_settings = copy.deepcopy(server_settings)
+                if reset_targeted:
+                    if row.get("superseded") is True:
+                        if categories:
+                            _terapkan_reset_terpilih_lokal(categories)
+                        elif row.get("clear_state") is True:
+                            _terapkan_reset_lokal(clear_state=True)
+                        server_state = (server_settings or {}).get("_qori_state")
+                        if isinstance(server_state, dict):
+                            _terapkan_state_supabase(server_state)
+                        if isinstance(server_settings, dict):
+                            st.session_state["data_tersimpan"] = copy.deepcopy(server_settings)
+                    elif row.get("duplicate") is True:
+                        _pulihkan_reset_terpilih_duplikat(action, row)
+                    else:
+                        _terapkan_reset_terpilih_lokal(categories)
+                        _terapkan_revisi_reset_terpilih(row, categories)
             st.session_state["_qori_reset_action_id"] = reset_action_id
+            st.session_state["_qori_reset_created_at"] = str(
+                row.get("created_at")
+                or (row.get("settings") if isinstance(row.get("settings"), dict) else {}).get(
+                    "_qori_reset_created_at")
+                or "")
+            student_reset_action_id = str(
+                row.get("student_reset_action_id")
+                or st.session_state.get("_qori_student_reset_action_id") or "")
+            st.session_state["_qori_student_reset_action_id"] = student_reset_action_id
+            st.session_state["_qori_student_reset_created_at"] = str(
+                row.get("student_reset_created_at")
+                or (row.get("settings") if isinstance(row.get("settings"), dict) else {}).get(
+                    "_qori_student_reset_created_at")
+                or (row.get("created_at") if row.get("reset_siswa") is True else "")
+                or "")
             for pending in actions[index + 1:]:
-                if pending.get("rpc") not in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
-                    continue
-                if pending.get("reset_action_id") == reset_action_id:
-                    continue
-                created_ns = _waktu_rpc_ns(pending.get("created_at"))
-                if (pending.get("created_at_trusted") is not True
-                        or created_ns <= reset_created_ns):
-                    pending["_qori_canceled"] = True
-                else:
-                    pending["reset_action_id"] = reset_action_id
+                if pending.get("rpc") in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
+                    pending["reset_action_id"] = _generasi_reset_hasil(
+                        pending, reset_action_id, student_reset_action_id)
             committed_reset_actions.append(copy.deepcopy(action))
         action_id = str(action.get("action_id") or action.get("local_id") or "")
         if action_id:
@@ -2738,15 +2891,16 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
     }
     pending_nyata = [
         action for action in remaining
-        if not (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+        if not (str(action.get("rpc") or "") in RESET_RPC_NAMES
                 and str(action.get("action_id") or action.get("local_id") or "")
                 in reset_action_ids)
     ]
     st.session_state["_autosave_shared_actions"] = remaining
-    return errors, not pending_nyata, committed_action_ids, canceled_action_ids
+    return (errors, not pending_nyata, committed_action_ids, canceled_action_ids,
+            canonical_reset_settings)
 
 
-def autosave_supabase():
+def _autosave_supabase_once(force_checkpoint=False):
     token = st.session_state.get("supabase_session_token") or ""
     if not token:
         error = "Sesi Supabase belum tersedia."
@@ -2760,6 +2914,12 @@ def autosave_supabase():
     settings.update(_kumpulkan_pengaturan())
     settings["_qori_state"] = state
     settings["_qori_reset_action_id"] = str(st.session_state.get("_qori_reset_action_id") or "")
+    settings["_qori_student_reset_action_id"] = str(
+        st.session_state.get("_qori_student_reset_action_id") or "")
+    settings["_qori_reset_created_at"] = str(
+        st.session_state.get("_qori_reset_created_at") or "")
+    settings["_qori_student_reset_created_at"] = str(
+        st.session_state.get("_qori_student_reset_created_at") or "")
     settings["_qori_pending_actions"] = copy.deepcopy(
         st.session_state.get("_autosave_shared_actions") or [])
     reset_checkpoint = st.session_state.get("_qori_reset_checkpoint")
@@ -2786,6 +2946,12 @@ def autosave_supabase():
         payload_settings = copy.deepcopy(settings if data is None else data)
         payload_settings["_qori_reset_action_id"] = str(
             st.session_state.get("_qori_reset_action_id") or "")
+        payload_settings["_qori_student_reset_action_id"] = str(
+            st.session_state.get("_qori_student_reset_action_id") or "")
+        payload_settings["_qori_reset_created_at"] = str(
+            st.session_state.get("_qori_reset_created_at") or "")
+        payload_settings["_qori_student_reset_created_at"] = str(
+            st.session_state.get("_qori_student_reset_created_at") or "")
         payload_settings["_qori_merge_base"] = copy.deepcopy(settings_base)
         payload_settings["_qori_checkpoint"] = bool(checkpoint)
         result, error = _rpc_konten("qori_settings_save", {
@@ -2797,10 +2963,18 @@ def autosave_supabase():
         if not isinstance(row, dict) or not isinstance(row.get("settings"), dict):
             return False, "RPC qori_settings_save tidak mengonfirmasi data tersimpan."
         last_settings_row = copy.deepcopy(row)
+        _kalibrasi_waktu_server(row, current=True)
         settings_base["_qori_pending_actions"] = copy.deepcopy(
             row["settings"].get("_qori_pending_actions") or [])
-        st.session_state["_qori_reset_action_id"] = str(
-            row["settings"].get("_qori_reset_action_id") or "")
+        if not checkpoint:
+            st.session_state["_qori_reset_action_id"] = str(
+                row["settings"].get("_qori_reset_action_id") or "")
+            st.session_state["_qori_student_reset_action_id"] = str(
+                row["settings"].get("_qori_student_reset_action_id") or "")
+            st.session_state["_qori_reset_created_at"] = str(
+                row["settings"].get("_qori_reset_created_at") or "")
+            st.session_state["_qori_student_reset_created_at"] = str(
+                row["settings"].get("_qori_student_reset_created_at") or "")
         return True, ""
 
     def simpan_profile():
@@ -2839,16 +3013,37 @@ def autosave_supabase():
     actions = [_normalisasi_aksi_hasil(action) for action in
                copy.deepcopy(st.session_state.get("_autosave_shared_actions") or [])]
     for action in actions:
-        if (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+        if (str(action.get("rpc") or "") in RESET_RPC_NAMES
                 and not action.get("action_id")):
             action["action_id"] = secrets.token_hex(8)
+    reset_nilai_indices = [
+        index for index, action in enumerate(actions)
+        if (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+            or (str(action.get("rpc") or "") == "qori_selective_reset_save"
+                and "nilai_hasil" in (action.get("categories") or [])))
+    ]
+    pra_reset_nilai = set()
+    if reset_nilai_indices:
+        reset_nilai_terakhir = max(reset_nilai_indices)
+        pra_reset_nilai = {
+            index for index, action in enumerate(actions)
+            if index < reset_nilai_terakhir
+            and str(action.get("rpc") or "") in (
+                "qori_hasil_game_save", "qori_hasil_ujian_save")
+        }
+    for index in pra_reset_nilai:
+        action = actions[index]
+        if action.get("_qori_original_created_at"):
+            action["created_at"] = action["_qori_original_created_at"]
+        if action.get("_qori_original_reset_action_id") is not None:
+            action["reset_action_id"] = action["_qori_original_reset_action_id"]
     st.session_state["_autosave_shared_actions"] = copy.deepcopy(actions)
     shared_committed = True
     committed_action_ids = []
     canceled_action_ids = []
     reset_action_ids = set()
     checkpoint_extra_actions = []
-    if actions:
+    if actions or force_checkpoint:
         queue_settings = copy.deepcopy(
             data_terakhir if isinstance(reset_checkpoint, dict) else settings)
         queue_settings["_qori_state"] = copy.deepcopy(state_terkonfirmasi)
@@ -2859,8 +3054,39 @@ def autosave_supabase():
             return gagal("Antrean Supabase: " + (error or "RPC tidak mengonfirmasi antrean."),
                          queue_settings)
         queue_tersimpan = True
+        checkpoint_settings = copy.deepcopy(
+            last_settings_row.get("settings") or {}) if last_settings_row else {}
+        kategori_checkpoint = _kategori_reset_eksternal(checkpoint_settings)
+        if kategori_checkpoint:
+            settings["_qori_pending_actions"] = copy.deepcopy(actions)
+            reconciled = _rekonsiliasi_reset_terpilih_eksternal(
+                checkpoint_settings, settings_base, state_terkonfirmasi,
+                settings, state, kategori_checkpoint)
+            if reconciled is not None:
+                state, settings, settings_base = reconciled
+                progress_payload = _progress_payload_supabase(state)
+        for index, action in enumerate(actions):
+            if index in pra_reset_nilai or _hasil_sebelum_reset_nilai(
+                    action, checkpoint_settings):
+                pra_reset_nilai.add(index)
+                if action.get("_qori_original_created_at"):
+                    action["created_at"] = action["_qori_original_created_at"]
+                if action.get("_qori_original_reset_action_id") is not None:
+                    action["reset_action_id"] = action["_qori_original_reset_action_id"]
         canonical_reset_action_id = str(
             st.session_state.get("_qori_reset_action_id") or "")
+        canonical_student_reset_action_id = str(
+            st.session_state.get("_qori_student_reset_action_id") or "")
+        for index in pra_reset_nilai:
+            if _hasil_sebelum_reset_nilai(actions[index], checkpoint_settings):
+                actions[index]["_qori_canceled"] = True
+        for index in pra_reset_nilai:
+            if any(
+                    reset_index > index
+                    and str(actions[reset_index].get("action_id") or "")
+                    == canonical_reset_action_id
+                    for reset_index in reset_nilai_indices):
+                actions[index]["_qori_canceled"] = True
         checkpoint_queue = (last_settings_row.get("settings", {}).get(
             "_qori_pending_actions") or []) if last_settings_row else []
         local_action_ids = {
@@ -2877,20 +3103,31 @@ def autosave_supabase():
                 continue
             reset_owner = str(action.get("username") or "")
             reset_bukan_milik_sesi = (
-                str(action.get("rpc") or "") == "qori_hasil_reset_save"
+                str(action.get("rpc") or "") in RESET_RPC_NAMES
                 and ((reset_owner and reset_owner != current_username)
                      or (not reset_owner and action.get("reset_siswa") is True
                          and st.session_state.get("user_role") != "Siswa"))
             )
             if not reset_bukan_milik_sesi:
                 checkpoint_extra_actions.append(copy.deepcopy(action))
-        for action in actions:
-            if (str(action.get("rpc") or "") in ("qori_hasil_game_save", "qori_hasil_ujian_save")
-                    and not action.get("reset_action_id")):
-                action["reset_action_id"] = canonical_reset_action_id
+        reset_sebelumnya = None
+        for index, action in enumerate(actions):
+            rpc = str(action.get("rpc") or "")
+            if rpc in RESET_RPC_NAMES:
+                reset_sebelumnya = (index, action)
+                continue
+            if rpc not in ("qori_hasil_game_save", "qori_hasil_ujian_save"):
+                continue
+            if index in pra_reset_nilai:
+                continue
+            reset_index = reset_sebelumnya[0] if reset_sebelumnya is not None else None
+            if reset_index is None or index < reset_index:
+                action["reset_action_id"] = _generasi_reset_hasil(
+                    action, canonical_reset_action_id,
+                    canonical_student_reset_action_id)
         st.session_state["_autosave_shared_actions"] = copy.deepcopy(actions)
-        shared_errors, shared_committed, committed_action_ids, canceled_action_ids = (
-            _jalankan_autosave_bersama(token, actions))
+        (shared_errors, shared_committed, committed_action_ids, canceled_action_ids,
+         canonical_reset_settings) = _jalankan_autosave_bersama(token, actions)
         st.session_state["_autosave_shared_actions"] = (
             checkpoint_extra_actions
             + copy.deepcopy(st.session_state.get("_autosave_shared_actions") or []))
@@ -2898,18 +3135,35 @@ def autosave_supabase():
         reset_action_ids = {
             str(action.get("action_id") or action.get("local_id") or "")
             for action in actions
-            if str(action.get("rpc") or "") == "qori_hasil_reset_save"
+            if str(action.get("rpc") or "") in RESET_RPC_NAMES
             and str(action.get("action_id") or action.get("local_id") or "")
             in committed_action_ids
         }
         reset_terkonfirmasi = bool(reset_action_ids)
         if reset_terkonfirmasi:
             state = _kumpulkan_state()
-            settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+            settings = copy.deepcopy(
+                canonical_reset_settings
+                or st.session_state.get("data_tersimpan") or {})
+            if canonical_reset_settings:
+                settings_base = copy.deepcopy(canonical_reset_settings)
+            st.session_state["_qori_reset_checkpoint"] = {
+                "settings": copy.deepcopy(settings),
+                "last_success": cap_waktu_lama,
+                "sig": json.dumps(
+                    {"settings": _kumpulkan_pengaturan(), "state": state},
+                    sort_keys=True, default=str),
+            }
             settings.update(_kumpulkan_pengaturan())
             settings["_qori_state"] = state
             settings["_qori_reset_action_id"] = str(
                 st.session_state.get("_qori_reset_action_id") or "")
+            settings["_qori_student_reset_action_id"] = str(
+                st.session_state.get("_qori_student_reset_action_id") or "")
+            settings["_qori_reset_created_at"] = str(
+                st.session_state.get("_qori_reset_created_at") or "")
+            settings["_qori_student_reset_created_at"] = str(
+                st.session_state.get("_qori_student_reset_created_at") or "")
             settings["terakhir_disimpan"] = cap_waktu_lama
             reset_metadata = _progress_metadata({
                 "xp": 0, "level": 1, "halaman": 1, "skor_terakhir": 0,
@@ -2936,11 +3190,17 @@ def autosave_supabase():
 
     settings["_qori_pending_actions"] = [
         action for action in st.session_state.get("_autosave_shared_actions") or []
-        if not (str(action.get("rpc") or "") == "qori_hasil_reset_save"
+        if not (str(action.get("rpc") or "") in RESET_RPC_NAMES
                 and str(action.get("action_id") or action.get("local_id") or "")
                 in reset_action_ids)
     ]
     settings["_qori_reset_action_id"] = str(st.session_state.get("_qori_reset_action_id") or "")
+    settings["_qori_student_reset_action_id"] = str(
+        st.session_state.get("_qori_student_reset_action_id") or "")
+    settings["_qori_reset_created_at"] = str(
+        st.session_state.get("_qori_reset_created_at") or "")
+    settings["_qori_student_reset_created_at"] = str(
+        st.session_state.get("_qori_student_reset_created_at") or "")
     progress_reset_action_id = settings["_qori_reset_action_id"]
 
     errors = []
@@ -2975,7 +3235,8 @@ def autosave_supabase():
         settings_base = copy.deepcopy(settings)
         state = copy.deepcopy(settings.get("_qori_state") or state)
         internal_keys = {"_qori_state", "_qori_pending_actions",
-                         "_qori_reset_action_id", "terakhir_disimpan"}
+                         "_qori_reset_action_id", "_qori_student_reset_action_id",
+                         "_qori_reset_categories", "terakhir_disimpan"}
         changed_fields = sorted(
             key for key in set(settings) | set(local_settings_snapshot)
             if key not in internal_keys
@@ -3005,6 +3266,21 @@ def autosave_supabase():
             "shared_committed": shared_committed,
             "committed_action_ids": committed_action_ids,
             "canceled_action_ids": canceled_action_ids}
+
+
+def autosave_supabase():
+    hasil = _autosave_supabase_once()
+    error = str(hasil.get("error") or "")
+    if hasil.get("ok") or not any(marker in error for marker in (
+            "RESET_GENERATION_LAMA", "RESET_GENERATION_SISWA_LAMA")):
+        return hasil
+    retry = _autosave_supabase_once(force_checkpoint=True)
+    for key in ("committed_action_ids", "canceled_action_ids"):
+        retry[key] = list(dict.fromkeys(
+            list(hasil.get(key) or []) + list(retry.get(key) or [])))
+    retry["shared_committed"] = bool(
+        hasil.get("shared_committed") or retry.get("shared_committed"))
+    return retry
 
 
 def _simpan_level_belajar(mode: str):
@@ -3066,8 +3342,9 @@ def _shared_asset_data(row: dict):
     content = str(row.get("content_base64") or "")
     mime = str(row.get("mime_type") or "")
     if not content or mime not in (
-            "image/jpeg", "image/png", "application/pdf",
-            "audio/mpeg", "audio/wav", "audio/x-wav"):
+            "image/jpeg", "image/png", "image/webp", "application/pdf",
+            "audio/mpeg", "audio/wav", "audio/x-wav", "audio/webm",
+            "audio/mp4", "audio/ogg"):
         return None
     try:
         data = base64.b64decode(content, validate=True)
@@ -3743,6 +4020,9 @@ def _tahap8_ai_dari_rpc(value) -> list[dict]:
 
 
 def _tahap8_gabung_ai(remote: list[dict]) -> list[dict]:
+    state = st.session_state.get("_qori_user_state") or {}
+    if isinstance(state, dict) and (state.get("ai") or {}).get("legacy_hidden"):
+        remote = []
     dihapus = {str(item) for item in st.session_state.get("ai_dihapus", set())}
     lokal = [
         _tahap8_normalisasi_chat(item, index)
@@ -3815,8 +4095,15 @@ def _tahap8_terapkan_pengaturan_widget(remote: dict, fields=None):
 def _tahap8_terapkan_settings(rows: list[dict]) -> bool:
     if not rows:
         return False
+    _kalibrasi_waktu_server(rows[0])
     remote = dict(rows[0]["settings"])
     remote["terakhir_disimpan"] = str(remote.get("terakhir_disimpan") or "")
+    reset_id = str(remote.get("_qori_reset_action_id") or "")
+    reset_categories = _kategori_reset_eksternal(remote)
+    if _reset_eksternal_penuh(remote):
+        _terapkan_reset_lokal(clear_state=True)
+    elif reset_categories:
+        _terapkan_reset_terpilih_lokal(reset_categories)
     _tahap8_terapkan_pengaturan_widget(remote)
     if st.session_state.get("set_suara") not in QORI_LIST:
         st.session_state["set_suara"] = QORI_LIST[0]
@@ -3836,7 +4123,13 @@ def _tahap8_terapkan_settings(rows: list[dict]) -> bool:
         except (TypeError, ValueError):
             pass
     st.session_state["data_tersimpan"] = remote
-    st.session_state["_qori_reset_action_id"] = str(remote.get("_qori_reset_action_id") or "")
+    st.session_state["_qori_reset_action_id"] = reset_id
+    st.session_state["_qori_student_reset_action_id"] = str(
+        remote.get("_qori_student_reset_action_id") or "")
+    st.session_state["_qori_reset_created_at"] = str(
+        remote.get("_qori_reset_created_at") or "")
+    st.session_state["_qori_student_reset_created_at"] = str(
+        remote.get("_qori_student_reset_created_at") or "")
     st.session_state["pengaturan_tersimpan"] = {
         **remote,
         **{kunci: st.session_state[kunci] for kunci in _TAHAP8_PEMETAAN_WIDGET.values()
@@ -3909,7 +4202,41 @@ def _muat_tahap8_supabase():
 
     if st.session_state.get("_settings_supabase_ok") is True:
         st.session_state["_tahap8_identitas"] = identitas
+        st.session_state["_reset_generation_checked_at"] = time.monotonic()
     return st.session_state.get("_settings_supabase_ok") is True
+
+
+def _rekonsiliasi_reset_terpilih_aktif():
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token or isinstance(st.session_state.get("_qori_reset_checkpoint"), dict):
+        return False
+    if any(str(action.get("rpc") or "") in RESET_RPC_NAMES
+           for action in st.session_state.get("_autosave_shared_actions") or []
+           if isinstance(action, dict)):
+        return False
+    sekarang = time.monotonic()
+    if sekarang - float(st.session_state.get("_reset_generation_checked_at") or 0) < 15:
+        return False
+    st.session_state["_reset_generation_checked_at"] = sekarang
+    rows, error = _rpc_konten(
+        "qori_settings_load", {"p_token": token}, timeout=AUTOSAVE_RPC_TIMEOUT)
+    if error:
+        return False
+    try:
+        remote = _tahap8_settings_dari_rpc(rows)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+    if not remote:
+        return False
+    _kalibrasi_waktu_server(remote[0])
+    reset_id = str(remote[0].get("settings", {}).get("_qori_reset_action_id") or "")
+    student_reset_id = str(
+        remote[0].get("settings", {}).get("_qori_student_reset_action_id") or "")
+    if ((not reset_id or reset_id == st.session_state.get("_qori_reset_action_id"))
+            and (not student_reset_id
+                 or student_reset_id == st.session_state.get("_qori_student_reset_action_id"))):
+        return False
+    return _tahap8_terapkan_settings(remote)
 
 
 def _pastikan_cadangan_konten():
@@ -4267,16 +4594,22 @@ def _terapkan_profil_supabase(profile: dict):
             }
 
 
+def _gagal_muat_data_supabase(tahap: str, error):
+    message = _galat_supabase_aman(error)
+    st.session_state["supabase_users_error"] = message
+    print(f"[QORI Supabase] {tahap}: {message}", flush=True)
+    return False
+
+
 def _muat_data_pengguna_supabase():
     profile, error = load_users_supabase()
     if error or not profile:
-        st.session_state["supabase_users_error"] = error or "Profil Supabase tidak ditemukan."
-        return False
+        return _gagal_muat_data_supabase(
+            "Muat profil", error or "Profil Supabase tidak ditemukan.")
     _terapkan_profil_supabase(profile)
     progress, error = load_progress_supabase()
     if error:
-        st.session_state["supabase_users_error"] = error
-        return False
+        return _gagal_muat_data_supabase("Muat progress", error)
     st.session_state.data["progress"] = progress
     st.session_state["_qori_progress_supabase"] = copy.deepcopy(progress)
     st.session_state["_qori_progress_observed"] = {
@@ -4288,8 +4621,7 @@ def _muat_data_pengguna_supabase():
     }
     siswa, error = load_students_supabase()
     if error:
-        st.session_state["supabase_users_error"] = error
-        return False
+        return _gagal_muat_data_supabase("Muat data siswa", error)
     st.session_state.data["siswa"] = siswa
     st.session_state.pop("supabase_users_error", None)
     _muat_konten_supabase()
@@ -4497,7 +4829,14 @@ def _timestamp_rpc(value=""):
         except ValueError:
             return str(value).strip()
     else:
-        parsed = datetime.now(timezone.utc)
+        server_ns = st.session_state.get("_qori_server_time_ns") or 0
+        monotonic_ns = st.session_state.get("_qori_server_monotonic_ns") or 0
+        if server_ns and monotonic_ns:
+            server_ns += max(0, time.monotonic_ns() - monotonic_ns)
+            parsed = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(
+                microseconds=server_ns // 1000)
+        else:
+            parsed = datetime.now(timezone.utc)
     if parsed.tzinfo is None:
         parsed = parsed.astimezone()
     return parsed.astimezone(timezone.utc).isoformat(sep=" ", timespec="microseconds")
@@ -4513,6 +4852,15 @@ def _waktu_rpc_ns(value) -> int:
                 + delta.microseconds * 1000)
     except (TypeError, ValueError, OverflowError, OSError):
         return 0
+
+
+def _kalibrasi_waktu_server(row, current=False):
+    if not current or not isinstance(row, dict):
+        return
+    server_ns = _waktu_rpc_ns(row.get("updated_at") or row.get("created_at"))
+    if server_ns > 0:
+        st.session_state["_qori_server_time_ns"] = server_ns
+        st.session_state["_qori_server_monotonic_ns"] = time.monotonic_ns()
 
 
 def _kirim_hasil_supabase(isi) -> dict:
@@ -4688,6 +5036,111 @@ def _gabung_delta_reset(baseline, current, target, path=""):
     return copy.deepcopy(current)
 
 
+def _rekonsiliasi_reset_terpilih_eksternal(
+        server_settings, baseline_settings, baseline_state,
+        current_settings, current_state, categories=None):
+    if not isinstance(server_settings, dict):
+        return None
+    if categories is None:
+        categories = _kategori_reset_eksternal(server_settings)
+    categories = set(categories or []) & RESET_KATEGORI_VALID
+    if st.session_state.get("user_role") == "Siswa":
+        categories &= {"nilai_hasil"}
+    if not categories or not isinstance(server_settings.get("_qori_state"), dict):
+        return None
+    if not isinstance(baseline_settings, dict):
+        baseline_settings = {}
+    if not isinstance(current_settings, dict):
+        current_settings = {}
+    if not isinstance(baseline_state, dict):
+        baseline_state = _state_default()
+    if not isinstance(current_state, dict):
+        current_state = _kumpulkan_state()
+
+    full_reset = _reset_eksternal_penuh(server_settings)
+    if full_reset:
+        _terapkan_reset_lokal(clear_state=True)
+    else:
+        _terapkan_reset_terpilih_lokal(categories)
+    target_settings = copy.deepcopy(server_settings)
+    target_state = copy.deepcopy(server_settings["_qori_state"])
+    merged_state = _gabung_delta_reset(
+        baseline_state, current_state, target_state)
+    merged_state["badges"] = _lencana_otomatis(merged_state)
+    observed = st.session_state.setdefault("_qori_progress_observed", {})
+    for mode in MODE_LIST:
+        progress = (merged_state.get("progress") or {}).get(mode) or {}
+        observed[mode] = {
+            "metadata": _progress_metadata(progress),
+            "revision": max(0, _int_aman(progress.get("revision"))),
+        }
+    for kunci in ("ujian", "ujian_ai"):
+        st.session_state.pop(kunci, None)
+    _terapkan_state_supabase(merged_state, preserve_xp=not full_reset)
+
+    baseline = copy.deepcopy(baseline_settings)
+    current = copy.deepcopy(current_settings)
+    target = copy.deepcopy(target_settings)
+    for key in ("_qori_state", "_qori_pending_actions", "_qori_reset_action_id",
+                "_qori_student_reset_action_id", "_qori_reset_created_at",
+                "_qori_student_reset_created_at", "_qori_reset_categories",
+                "terakhir_disimpan"):
+        baseline.pop(key, None)
+        current.pop(key, None)
+        target.pop(key, None)
+    merged_settings = _gabung_delta_reset(baseline, current, target)
+    merged_settings["_qori_state"] = copy.deepcopy(merged_state)
+    merged_settings["_qori_pending_actions"] = copy.deepcopy(
+        current_settings.get("_qori_pending_actions") or [])
+    merged_settings["_qori_reset_action_id"] = str(
+        server_settings.get("_qori_reset_action_id") or "")
+    merged_settings["_qori_student_reset_action_id"] = str(
+        server_settings.get("_qori_student_reset_action_id") or "")
+    merged_settings["_qori_reset_created_at"] = str(
+        server_settings.get("_qori_reset_created_at") or "")
+    merged_settings["_qori_student_reset_created_at"] = str(
+        server_settings.get("_qori_student_reset_created_at") or "")
+    merged_settings["_qori_reset_categories"] = copy.deepcopy(
+        server_settings.get("_qori_reset_categories") or [])
+    st.session_state["_qori_reset_action_id"] = merged_settings["_qori_reset_action_id"]
+    st.session_state["_qori_student_reset_action_id"] = merged_settings[
+        "_qori_student_reset_action_id"]
+    st.session_state["_qori_reset_created_at"] = merged_settings["_qori_reset_created_at"]
+    st.session_state["_qori_student_reset_created_at"] = merged_settings[
+        "_qori_student_reset_created_at"]
+    merged_settings["terakhir_disimpan"] = (
+        current_settings.get("terakhir_disimpan")
+        or baseline_settings.get("terakhir_disimpan") or "")
+    st.session_state["data_tersimpan"] = merged_settings
+    _tahap8_terapkan_pengaturan_widget(merged_settings)
+    if "notifikasi" in categories:
+        jam = merged_settings.get("jam_pengingat")
+        if jam:
+            try:
+                st.session_state["set_jam_input"] = datetime.strptime(
+                    str(jam), "%H:%M").time()
+            except (TypeError, ValueError):
+                pass
+    st.session_state["pengaturan_tersimpan"] = {
+        **merged_settings,
+        **{kunci: st.session_state[kunci] for kunci in _TAHAP8_PEMETAAN_WIDGET.values()
+           if kunci in st.session_state},
+    }
+    st.session_state["_tampilan_aktif"] = {
+        "tema": st.session_state.get("tema_aplikasi", "Terang"),
+        "bahasa": st.session_state.get("bahasa_aplikasi", "Bahasa Indonesia"),
+    }
+    if "nilai_hasil" in categories:
+        data = st.session_state.setdefault("data", {})
+        data["hasil"] = []
+        data["papan"] = {}
+        for kunci in ("_nilai_riwayat_cache", "_nilai_riwayat_error",
+                      "_nilai_riwayat_incomplete", "lb_meta"):
+            st.session_state.pop(kunci, None)
+    st.session_state.pop("_qori_progress_supabase", None)
+    return merged_state, merged_settings, target_settings
+
+
 def _pulihkan_reset_duplikat(action, result):
     checkpoint = st.session_state.get("_qori_reset_checkpoint")
     baseline_settings = copy.deepcopy(
@@ -4758,6 +5211,115 @@ def _pulihkan_reset_duplikat(action, result):
     st.session_state["_nilai_riwayat_cache"] = copy.deepcopy(merged_history)
 
 
+def _pulihkan_reset_terpilih_duplikat(action, result):
+    checkpoint = st.session_state.get("_qori_reset_checkpoint")
+    baseline_settings = copy.deepcopy(
+        checkpoint.get("settings") if isinstance(checkpoint, dict)
+        else st.session_state.get("data_tersimpan") or {})
+    if not isinstance(baseline_settings, dict):
+        baseline_settings = {}
+    baseline_state = baseline_settings.get("_qori_state")
+    if not isinstance(baseline_state, dict):
+        baseline_state = _state_default()
+    current_state = _kumpulkan_state()
+    current_settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+    current_settings.update(_kumpulkan_pengaturan())
+    current_settings["_qori_state"] = current_state
+    current_settings["_qori_pending_actions"] = copy.deepcopy(
+        st.session_state.get("_autosave_shared_actions") or [])
+    cache = st.session_state.get("_nilai_riwayat_cache")
+    current_history = copy.deepcopy(
+        cache if isinstance(cache, list)
+        else st.session_state.get("data", {}).get("hasil") or [])
+    categories = set(result.get("categories") or action.get("categories") or [])
+
+    _terapkan_reset_terpilih_lokal(categories)
+    _terapkan_revisi_reset_terpilih(result, categories)
+    canonical_settings = result.get("settings")
+    if isinstance(canonical_settings, dict):
+        target_settings = copy.deepcopy(canonical_settings)
+        target_state = target_settings.get("_qori_state")
+        if not isinstance(target_state, dict):
+            target_state = _kumpulkan_state()
+    else:
+        local_target_state = _kumpulkan_state()
+        target_state = copy.deepcopy(baseline_state)
+        if "progress_ujian" in categories:
+            target_sessions = target_state.setdefault("sessions", {})
+            local_sessions = local_target_state.get("sessions") or {}
+            for kunci in ("ujian", "ujian_ai"):
+                target_sessions[kunci] = copy.deepcopy(local_sessions.get(kunci))
+        if "riwayat_ai" in categories:
+            target_state["ai"] = copy.deepcopy(local_target_state.get("ai") or {})
+        target_progress = target_state.setdefault("progress", {})
+        local_progress = local_target_state.get("progress") or {}
+        for mode in MODE_LIST:
+            target_progress.setdefault(mode, {})["revision"] = _int_aman(
+                (local_progress.get(mode) or {}).get("revision"))
+        target_settings = copy.deepcopy(st.session_state.get("data_tersimpan") or {})
+        target_settings.update(_kumpulkan_pengaturan())
+    merged_state = _gabung_delta_reset(
+        baseline_state, current_state, target_state)
+    merged_state["badges"] = _lencana_otomatis(merged_state)
+    observed = st.session_state.setdefault("_qori_progress_observed", {})
+    for mode in MODE_LIST:
+        progress = (merged_state.get("progress") or {}).get(mode) or {}
+        observed[mode] = {
+            "metadata": _progress_metadata(progress),
+            "revision": max(0, _int_aman(progress.get("revision"))),
+        }
+    for kunci in ("quiz", "mini", "ujian", "ujian_ai", "_qori_progress_supabase"):
+        st.session_state.pop(kunci, None)
+    _terapkan_state_supabase(merged_state)
+
+    for key in ("_qori_state", "_qori_pending_actions", "terakhir_disimpan"):
+        baseline_settings.pop(key, None)
+        current_settings.pop(key, None)
+        target_settings.pop(key, None)
+    merged_settings = _gabung_delta_reset(
+        baseline_settings, current_settings, target_settings)
+    merged_settings["_qori_state"] = copy.deepcopy(merged_state)
+    merged_settings["_qori_pending_actions"] = copy.deepcopy(
+        st.session_state.get("_autosave_shared_actions") or [])
+    merged_settings["terakhir_disimpan"] = (
+        (checkpoint.get("last_success") if isinstance(checkpoint, dict) else "")
+        or st.session_state.get("_autosave_last_success") or "")
+    st.session_state["data_tersimpan"] = merged_settings
+    _tahap8_terapkan_pengaturan_widget(merged_settings)
+    jam = merged_settings.get("jam_pengingat")
+    if jam:
+        try:
+            st.session_state["set_jam_input"] = datetime.strptime(str(jam), "%H:%M").time()
+        except (TypeError, ValueError):
+            pass
+    st.session_state["pengaturan_tersimpan"] = {
+        **merged_settings,
+        **{kunci: st.session_state[kunci] for kunci in _TAHAP8_PEMETAAN_WIDGET.values()
+           if kunci in st.session_state},
+    }
+    st.session_state["_tampilan_aktif"] = {
+        "tema": st.session_state.get("tema_aplikasi", "Terang"),
+        "bahasa": st.session_state.get("bahasa_aplikasi", "Bahasa Indonesia"),
+    }
+
+    if "nilai_hasil" in categories:
+        baseline_history_ids = {str(item) for item in action.get("baseline_history_ids") or []}
+        merged_history = [row for row in current_history
+                          if not baseline_history_ids
+                          or _identitas_hasil(row) not in baseline_history_ids]
+    else:
+        merged_history = current_history
+    data = st.session_state.setdefault("data", {})
+    data["hasil"] = copy.deepcopy(merged_history)
+    data["papan"] = {}
+    for row in merged_history:
+        nama = str(row.get("siswa") or "").strip()
+        if nama:
+            data["papan"][nama] = max(
+                data["papan"].get(nama, 0), _lb_int(row.get("skor"), 0))
+    st.session_state["_nilai_riwayat_cache"] = copy.deepcopy(merged_history)
+
+
 def _terapkan_revisi_progres_reset(result):
     if not isinstance(result, dict):
         return
@@ -4792,6 +5354,139 @@ def _terapkan_revisi_progres_reset(result):
         observed[mode] = {"metadata": copy.deepcopy(metadata),
                           "revision": revision}
     st.session_state.pop("_qori_progress_supabase", None)
+
+
+def _reset_progress_terpilih_lokal():
+    for kunci in ("ujian", "ujian_ai"):
+        _tutup_sesi(kunci)
+
+
+def _reset_nilai_terpilih_lokal():
+    data = st.session_state.setdefault("data", {})
+    data["hasil"] = []
+    data["papan"] = {}
+    for siswa in data.get("siswa", []) or []:
+        if isinstance(siswa, dict):
+            siswa["nilai_tahsin"] = 0
+            siswa["nilai_tahfidz"] = 0
+    for kunci in ("_nilai_riwayat_cache", "_nilai_riwayat_error",
+                  "_nilai_riwayat_incomplete", "lb_meta"):
+        st.session_state.pop(kunci, None)
+
+
+def _reset_pengaturan_terpilih_lokal():
+    nilai = {
+        "set_lembaga": "TPQ Nurul Ilmi",
+        "set_mode": "Tahsin", "set_iqro": "Iqro' 3", "set_target": 30,
+        "set_huruf": "Sedang", "set_suara": QORI_LIST[0],
+        "set_kecepatan": "Normal (1x)", "set_autoplay": True,
+        "set_tajwid": True, "tema_aplikasi": "Terang",
+        "bahasa_aplikasi": "Bahasa Indonesia",
+    }
+    st.session_state.update(nilai)
+    st.session_state["_tampilan_aktif"] = {
+        "tema": "Terang", "bahasa": "Bahasa Indonesia",
+    }
+    for kunci in ("data_tersimpan", "pengaturan_tersimpan"):
+        cfg = st.session_state.setdefault(kunci, {})
+        cfg.update({
+            "sekolah": "TPQ Nurul Ilmi", "qori": QORI_LIST[0],
+            "tema": "Terang", "bahasa": "Bahasa Indonesia", "level": "Tahsin",
+            "level_iqro": "Iqro' 3", "target": 30, "huruf": "Sedang",
+            "kecepatan": "Normal (1x)", "autoplay": True, "tajwid": True,
+            "tema_aplikasi": "Terang", "bahasa_aplikasi": "Bahasa Indonesia",
+        })
+
+
+def _reset_ai_terpilih_lokal():
+    st.session_state["ai_percakapan"] = [_chat_ai_baru()]
+    st.session_state["ai_chat_aktif"] = st.session_state.ai_percakapan[0]["id"]
+    st.session_state["ai_dihapus"] = set()
+    st.session_state["ai_sudah_dimuat"] = True
+    st.session_state.pop("ai_kuis", None)
+    st.session_state.pop("ai_kuis_hasil", None)
+    state = st.session_state.setdefault("_qori_user_state", _state_default())
+    state["ai"] = copy.deepcopy(_state_default()["ai"])
+    state["ai"]["legacy_hidden"] = True
+
+
+def _reset_notifikasi_terpilih_lokal():
+    st.session_state["set_reminder"] = True
+    st.session_state["set_jam_input"] = datetime(2000, 1, 1, 19, 0).time()
+    st.session_state["set_notif_leader"] = True
+    for kunci in ("data_tersimpan", "pengaturan_tersimpan"):
+        cfg = st.session_state.setdefault(kunci, {})
+        cfg.update({"notifikasi": True, "jam_pengingat": "19:00",
+                    "notif_leader": True, "set_jam_input": "19:00"})
+
+
+def _terapkan_reset_terpilih_lokal(categories):
+    kategori = set(categories or []) & RESET_KATEGORI_VALID
+    if "progress_ujian" in kategori:
+        _reset_progress_terpilih_lokal()
+    if "nilai_hasil" in kategori:
+        _reset_nilai_terpilih_lokal()
+    if "pengaturan" in kategori:
+        _reset_pengaturan_terpilih_lokal()
+    if "riwayat_ai" in kategori:
+        _reset_ai_terpilih_lokal()
+    if "notifikasi" in kategori:
+        _reset_notifikasi_terpilih_lokal()
+
+
+def _terapkan_revisi_reset_terpilih(result, categories):
+    if not isinstance(result, dict) or not isinstance(result.get("progress_revision"), dict):
+        return
+    progress = st.session_state.setdefault("data", {}).setdefault("progress", {})
+    observed = st.session_state.setdefault("_qori_progress_observed", {})
+    state = st.session_state.setdefault("_qori_user_state", _state_default())
+    state_progress = state.setdefault("progress", {})
+    reset_created_ns = _waktu_rpc_ns(result.get("created_at"))
+    for mode in MODE_LIST:
+        reset_revision = max(
+            0, _int_aman(result["progress_revision"].get(mode)), reset_created_ns)
+        current = progress.setdefault(mode, {})
+        known = observed.get(mode) if isinstance(observed.get(mode), dict) else {}
+        state_current = state_progress.get(mode) if isinstance(state_progress.get(mode), dict) else {}
+        current_revision = max(
+            _int_aman(current.get("revision")),
+            _int_aman(state_current.get("revision")),
+            _int_aman(known.get("revision")),
+        )
+        revision = max(current_revision, reset_revision)
+        current["revision"] = revision
+        state_progress.setdefault(mode, {})["revision"] = revision
+        observed[mode] = {"metadata": _progress_metadata(current),
+                          "revision": revision}
+    st.session_state.pop("_qori_progress_supabase", None)
+
+
+def _reset_terpilih_supabase(categories, checkpoint=None):
+    kategori = sorted(set(categories or []) & RESET_KATEGORI_VALID)
+    if st.session_state.get("user_role") != "Pengelola" or not aku_super_admin():
+        return {"ok": False, "error": "Reset Data hanya untuk Pengelola 1."}
+    if not kategori:
+        return {"ok": False, "error": "Pilih minimal satu data yang akan direset."}
+    if not isinstance(st.session_state.get("_qori_reset_checkpoint"), dict):
+        st.session_state["_qori_reset_checkpoint"] = copy.deepcopy(
+            checkpoint or {
+                "settings": copy.deepcopy(st.session_state.get("data_tersimpan") or {}),
+                "last_success": st.session_state.get("_autosave_last_success") or "",
+                "sig": st.session_state.get("_sig_autosave") or "",
+            })
+    cache_riwayat = st.session_state.get("_nilai_riwayat_cache")
+    riwayat_baseline = (cache_riwayat if isinstance(cache_riwayat, list)
+                        else st.session_state.get("data", {}).get("hasil") or [])
+    action = _antre_autosave_bersama({
+        "rpc": "qori_selective_reset_save", "categories": kategori,
+        "baseline_history_ids": list(dict.fromkeys(
+            _identitas_hasil(row) for row in riwayat_baseline)),
+    })
+    hasil = autosave_supabase()
+    reset_terkonfirmasi = action["action_id"] in hasil.get("committed_action_ids", [])
+    if hasil.get("ok"):
+        st.session_state.pop("_qori_reset_checkpoint", None)
+    return {**hasil, "reset_committed": reset_terkonfirmasi, "categories": kategori}
 
 
 def _terapkan_reset_lokal(clear_state=False):
@@ -4831,6 +5526,8 @@ def _terapkan_reset_lokal(clear_state=False):
 
 
 def _reset_hasil_supabase(reset_siswa=False, clear_state=False, checkpoint=None):
+    if not aku_super_admin():
+        return {"ok": False, "reset_committed": False, "error": "HANYA_PENGELOLA_1"}
     if not isinstance(st.session_state.get("_qori_reset_checkpoint"), dict):
         st.session_state["_qori_reset_checkpoint"] = copy.deepcopy(
             checkpoint or {
@@ -4862,6 +5559,95 @@ def _reset_hasil_supabase(reset_siswa=False, clear_state=False, checkpoint=None)
         st.error("Gagal Tersimpan: " + str(hasil.get("error") or "RPC Supabase gagal."))
     return {**hasil, "reset_committed": reset_terkonfirmasi,
             "clear_state": bool(clear_state)}
+
+
+def _backup_reset_supabase():
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token:
+        return None, None, "Sesi Supabase belum tersedia."
+    errors = []
+
+    def ambil(rpc, payload):
+        rows, error = _rpc_konten(rpc, payload, timeout=AUTOSAVE_RPC_TIMEOUT)
+        if error:
+            errors.append(f"{rpc}: {error}")
+            return []
+        return rows or []
+
+    settings_rows = ambil("qori_settings_load", {"p_token": token})
+    profile_rows = ambil("qori_users_profile", {"p_token": token})
+    progress_rows = ambil("qori_progress_load", {"p_token": token})
+    metadata_rows = ambil("qori_progress_metadata_load", {"p_token": token})
+    siswa_rows = ambil("qori_siswa_list", {"p_token": token})
+    materi_rows = ambil("qori_materi_load", {"p_token": token})
+    bank_rows = ambil("qori_bank_soal_load", {"p_token": token})
+    ai_rows = ambil("qori_ai_history_load", {"p_token": token})
+    notifikasi_rows = ambil("qori_notifikasi_load", {"p_token": token})
+    pengumuman_rows = ambil("qori_pengumuman_load", {"p_token": token})
+    izin_rows = ambil("qori_izin_load", {"p_token": token})
+    leaderboard_rows = ambil("qori_leaderboard_load", {
+        "p_mode": "", "p_kontrak": "agregat",
+    })
+    leaderboard_meta_rows = ambil("qori_leaderboard_meta_load", {})
+
+    usernames = [username for username, _ in SISWA_AWAL]
+    usernames.extend(str(row.get("username") or row.get("nama") or "").strip()
+                     for row in st.session_state.get("data", {}).get("siswa", []) or []
+                     if isinstance(row, dict))
+    usernames.append(str(st.session_state.get("user_username") or "").strip())
+    usernames = list(dict.fromkeys(username for username in usernames if username))
+
+    def muat_riwayat(username):
+        rows, error = _rpc_konten("qori_riwayat_load", {"p_username": username},
+                                  timeout=AUTOSAVE_RPC_TIMEOUT)
+        return username, rows or [], error
+
+    riwayat = []
+    if usernames:
+        with ThreadPoolExecutor(max_workers=min(8, len(usernames))) as executor:
+            for username, rows, error in executor.map(muat_riwayat, usernames):
+                if error:
+                    errors.append(f"qori_riwayat_load ({username}): {error}")
+                    continue
+                for row in rows:
+                    record = dict(row) if isinstance(row, dict) else {"data": row}
+                    record.setdefault("username", username)
+                    riwayat.append(record)
+    if errors:
+        return None, None, "; ".join(errors)
+
+    profil = (profile_rows[0] if isinstance(profile_rows, list) and profile_rows
+              else profile_rows if isinstance(profile_rows, dict) else {})
+    profil_aman = {key: profil.get(key) for key in
+                   ("username", "nama", "role", "email", "target", "foto")
+                   if isinstance(profil, dict) and key in profil}
+    dibuat = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = {
+        "aplikasi": "QORI AI", "versi_backup": 1, "dibuat_pada": dibuat,
+        "akun": profil_aman, "pengaturan": settings_rows,
+        "progress": {"detail": progress_rows, "metadata": metadata_rows},
+        "data_siswa": siswa_rows, "riwayat_hasil": riwayat,
+        "leaderboard": leaderboard_rows, "metadata_leaderboard": leaderboard_meta_rows,
+        "materi": materi_rows, "bank_soal": bank_rows,
+        "riwayat_ai": ai_rows, "notifikasi": notifikasi_rows,
+        "pengumuman": pengumuman_rows, "izin": izin_rows,
+    }
+    kunci_rahasia = {
+        "password", "password_hash", "p_password", "p_token", "session_token",
+        "access_token", "refresh_token", "apikey", "service_role_key", "authorization",
+    }
+
+    def amankan_nilai(value):
+        if isinstance(value, dict):
+            return {key: amankan_nilai(item) for key, item in value.items()
+                    if str(key).casefold() not in kunci_rahasia}
+        if isinstance(value, list):
+            return [amankan_nilai(item) for item in value]
+        return value
+
+    data = json.dumps(amankan_nilai(backup), ensure_ascii=False, indent=2,
+                      default=str).encode("utf-8")
+    return data, f"backup_qori_ai_{dibuat}.json", ""
 
 
 # ---------------------------------------------------------------------------
@@ -5085,7 +5871,9 @@ def render_login():
                     st.session_state.user_role = ""
                     st.session_state.pop("user_username", None)
                     st.session_state.pop("pengelola_level", None)
-                    st.error("Login Supabase berhasil, tetapi profil/progress gagal dimuat. Coba lagi.")
+                    detail = st.session_state.get("supabase_users_error") or ""
+                    st.error("Login Supabase berhasil, tetapi profil/progress gagal dimuat. Coba lagi."
+                             + (f" Detail: {detail}" if detail else ""))
                     st.stop()
                 st.session_state.pop("_nilai_riwayat_cache", None)
                 st.session_state.pop("_nilai_riwayat_error", None)
@@ -5967,8 +6755,8 @@ with st.sidebar:
         )
     nav_button(T("Dashboard", "Dashboard", "لوحة التحكم"), "nav_dashboard", "Dashboard",
                icon=":material/home:")
-    nav_button(T("Belajar & Game", "Learn & Games", "تعلم وألعاب") + "  ▾",
-               "nav_belajar", "Belajar & Game",
+    nav_button(T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن") + "  ▾",
+               "nav_belajar", "Belajar Ngaji",
                icon=":material/sports_esports:")
     for mode, slug, ikon_mode in (("Iqro'", "iqro", ":material/menu_book:"),
                                   ("Tahsin", "tahsin", ":material/mic:"),
@@ -5977,7 +6765,7 @@ with st.sidebar:
         label_mode = T(mode, mode, {"Iqro'": "إقرأ", "Tahsin": "تحسين",
                                     "Tahfidz": "تحفيظ"}[mode])
         nav_button(f"🔒 {label_mode}" if kunci else label_mode, f"nav_mode_{slug}",
-                   "Belajar & Game", mode, icon=ikon_mode, terkunci=kunci)
+                   "Belajar Ngaji", mode, icon=ikon_mode, terkunci=kunci)
     nav_button(T("Ujian", "Exam", "اختبار"), "nav_ujian", "Ujian", icon=":material/quiz:")
     nav_button(T("Nilai & Hasil", "Scores & Results", "الدرجات والنتائج"),
                "nav_nilai", "Nilai & Hasil", icon=":material/bar_chart:")
@@ -6761,7 +7549,7 @@ def page_dashboard():
                 xp = st.session_state.data["progress"].get(mode_nama, {"xp": 0})["xp"]
                 level = level_dari_xp(xp)[0]
                 st.session_state.mode = mode_nama
-                st.session_state.menu = "Belajar & Game"
+                st.session_state.menu = "Belajar Ngaji"
                 mulai_sesi("game", mode_nama, level)
                 st.rerun()
 
@@ -6930,7 +7718,7 @@ def page_dashboard():
                             mode_awal = MODE_LIST[0]
                         st.session_state.mode = mode_awal
                         st.session_state.mini_mode = mode_awal
-                        st.session_state.menu = "Belajar & Game"
+                        st.session_state.menu = "Belajar Ngaji"
                     elif slug == "ujian":
                         st.session_state.menu = "Ujian"
                     elif slug == "nilai":
@@ -7008,7 +7796,7 @@ def page_dashboard():
                     mode_awal = MODE_LIST[0]
                 st.session_state.mode = mode_awal
                 st.session_state.mini_mode = mode_awal
-                st.session_state.menu = "Belajar & Game"
+                st.session_state.menu = "Belajar Ngaji"
                 st.rerun()
 
 # ---------------------------------------------------------------------------
@@ -7531,10 +8319,10 @@ def render_mini_game():
 
 
 # ---------------------------------------------------------------------------
-# Belajar & Game
+# Belajar Ngaji
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
-# Belajar & Game
+# Belajar Ngaji
 # ---------------------------------------------------------------------------
 BELAJAR_LEVEL = {
     "Iqro'": ["Mengenal Huruf Hijaiyah ا - ث", "Harakat (fathah, kasrah, dhammah)",
@@ -7632,131 +8420,242 @@ def _belajar_skor():
     return terakhir, (max(skor_kelas) if skor_kelas else None)
 
 
+def _simpan_aset_belajar(asset_key: str, nama: str, mime: str, raw: bytes):
+    """Simpan audio/gambar belajar melalui mekanisme shared asset Supabase."""
+    if not raw:
+        return False, "Berkas kosong."
+    if len(raw) > 8 * 1024 * 1024:
+        return False, "Ukuran berkas maksimal 8 MB."
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token:
+        return False, "Sesi Supabase belum tersedia. Silakan login ulang."
+    _antre_autosave_bersama({
+        "rpc": "qori_shared_asset_save",
+        "asset_key": asset_key,
+        "nama": nama[:255],
+        "mime": mime,
+        "content_base64": base64.b64encode(raw).decode("ascii"),
+        "checksum": hashlib.sha256(raw).hexdigest(),
+    })
+    hasil = autosave_supabase()
+    if not hasil.get("ok"):
+        return False, str(hasil.get("error") or "Supabase gagal menyimpan berkas.")
+    return True, ""
+
+
+def _rekaman_belajar_semua():
+    """Baca metadata rekaman dari asset_key agar riwayat lintas akun dapat dilihat pengelola."""
+    aset = st.session_state.get("_asset_supabase") or {}
+    hasil = []
+    for key, uri in aset.items():
+        if not str(key).startswith("rekaman_ngaji:"):
+            continue
+        try:
+            encoded = str(key).split(":", 1)[1]
+            meta = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+            if not isinstance(meta, dict):
+                continue
+            meta = dict(meta)
+            meta["asset_key"] = key
+            meta["audio_uri"] = uri
+            hasil.append(meta)
+        except Exception:
+            continue
+    hasil.sort(key=lambda x: str(x.get("tanggal") or ""), reverse=True)
+    return hasil
+
+
+def _rekam_audio_belajar(mode: str, detail: str, key: str, label: str = "🎙️ Rekam Suara"):
+    rekaman = st.audio_input(label, key=key)
+    if rekaman is None:
+        return
+    raw = bytes(rekaman.getvalue())
+    digest = hashlib.sha256(raw).hexdigest()
+    if st.session_state.get(key + "_saved_hash") == digest:
+        st.success("Rekaman ini sudah tersimpan.")
+        return
+    st.audio(raw, format=getattr(rekaman, "type", None) or "audio/wav")
+    if st.button("💾 Simpan Rekaman", key=key + "_save", type="primary"):
+        nama = str(st.session_state.get("user_name") or
+                   st.session_state.get("data", {}).get("profil", {}).get("nama") or "").strip()
+        username = str(st.session_state.get("user_username") or "").strip()
+        if not nama:
+            st.error("Nama siswa tidak ditemukan. Silakan login ulang.")
+            return
+        mime = str(getattr(rekaman, "type", "") or "audio/wav").lower()
+        if mime not in ("audio/wav", "audio/x-wav", "audio/webm", "audio/mpeg", "audio/mp4", "audio/ogg"):
+            mime = "audio/wav"
+        tanggal = datetime.now().astimezone().isoformat(timespec="seconds")
+        metadata = {
+            "nama_siswa": nama,
+            "username": username,
+            "mode": mode,
+            "level_surat": detail,
+            "tanggal": tanggal,
+        }
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        asset_key = "rekaman_ngaji:" + encoded
+        ok, error = _simpan_aset_belajar(
+            asset_key, f"Rekaman {nama} - {mode} - {detail}", mime, raw)
+        if not ok:
+            st.error("Rekaman belum tersimpan: " + error)
+            return
+        st.session_state[key + "_saved_hash"] = digest
+        st.success("✅ Rekaman berhasil disimpan ke Supabase. Pengelola dapat menilai secara manual.")
+        st.rerun()
+
+
+def _halaman_buku_iqro(level: int):
+    aset = st.session_state.get("_asset_supabase") or {}
+    prefix = f"iqro_buku:jilid_{level}:"
+    kandidat = sorted((k for k in aset if str(k).startswith(prefix)), reverse=True)
+    if kandidat:
+        uri = aset[kandidat[0]]
+        st.image(uri, caption=f"Buku Iqro' Jilid {level}", use_container_width=True)
+    else:
+        st.markdown(
+            '<div class="meta-card" style="text-align:center;padding:22px 16px;">'
+            '<div style="font-size:42px;line-height:1.3;">📖</div>'
+            f'<h3 style="margin:8px 0 4px;">Halaman Buku Iqro\' Jilid {level}</h3>'
+            '<p style="margin:0;color:#718096;">Placeholder halaman buku. Upload gambar jilid ini untuk menggantikannya.</p>'
+            '</div>', unsafe_allow_html=True)
+    unggah = st.file_uploader(
+        f"Upload gambar halaman Buku Iqro' Jilid {level}",
+        type=["png", "jpg", "jpeg", "webp"],
+        key=f"iqro_buku_upload_{level}")
+    if unggah is not None:
+        raw = bytes(unggah.getbuffer())
+        digest = hashlib.sha256(raw).hexdigest()
+        if st.session_state.get(f"iqro_buku_hash_{level}") != digest:
+            mime = str(getattr(unggah, "type", "image/png") or "image/png")
+            asset_key = f"{prefix}{digest[:20]}"
+            ok, error = _simpan_aset_belajar(
+                asset_key, f"Halaman Buku Iqro' Jilid {level} - {unggah.name}", mime, raw)
+            if ok:
+                st.session_state[f"iqro_buku_hash_{level}"] = digest
+                st.success("Gambar buku berhasil disimpan. Placeholder sudah diganti.")
+                st.rerun()
+            else:
+                st.error("Gambar belum tersimpan: " + error)
+
+
 def page_belajar():
     _muat_konten_supabase()
+    _muat_aset_global_supabase()
     st.markdown(_CSS_BELAJAR, unsafe_allow_html=True)
     st.markdown(f"""
     <div class="hero-small">
-      <h2>🎮 {T("Belajar & Game", "Learn & Games", "تعلم وألعاب")}</h2>
-      <p>{T("Pilih Mode, Level, lalu Mulai. Nilai otomatis masuk ke Nilai & Hasil "
-           "dan Leaderboard (khusus Siswa).",
-           "Choose Mode, Level, then Start. Scores automatically go to Scores & Results "
-           "and the Leaderboard (students only).",
-           "اختر الوضع والمستوى ثم ابدأ. تُضاف الدرجات تلقائيًا إلى الدرجات والنتائج "
-           "ولوحة المتصدرين (للطلاب فقط).")}</p>
+      <h2>📖 {T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن")}</h2>
+      <p>{T("Pilih Iqro', Tahsin, atau Tahfidz untuk belajar, berlatih, dan menyetorkan bacaan.",
+           "Choose Iqro', Tahsin, or Tahfidz to learn, practice, and submit recitations.",
+           "اختر إقرأ أو تحسين أو تحفيظ للتعلم والتدرب وإرسال التلاوة.")}</p>
     </div>
     """, unsafe_allow_html=True)
-    st.markdown(
-        '<div class="bl-chips">'
-        '<span class="bl-chip">📚 20 Soal per Sesi</span>'
-        '<span class="bl-chip">🎮 Mini Game 10 Ronde</span>'
-        '<span class="bl-chip">⏱️ Tanpa Batas Waktu / Bisa Diulang</span>'
-        '</div>', unsafe_allow_html=True)
-    if st.session_state.get("quiz") and st.session_state.quiz["tipe"] == "game":
+
+    if st.session_state.get("quiz") and st.session_state.quiz.get("tipe") == "game":
         render_quiz()
         return
+
     if st.session_state.get("user_role") == "Pengelola":
         st.session_state.setdefault("belajar_mode_tes", False)
-        st.checkbox("Simpan hasil coba ini ke Supabase (Mode Tes)",
+        st.checkbox("Simpan hasil game percobaan ini ke Supabase (Mode Tes)",
                     key="belajar_mode_tes")
-        if st.session_state.get("belajar_mode_tes"):
-            st.caption("Mode Tes aktif: hasil disimpan dengan is_tes=true dan "
-                       "tidak masuk progres atau peringkat Siswa.")
-    tab_latihan, tab_mini = st.tabs([
-        T("📝 Latihan Soal (20 Soal)", "📝 Question Practice (20 Qs)", "📝 تدريب الأسئلة (٢٠)"),
-        T("🎮 Mini Game (10 Ronde)", "🎮 Mini Games (10 Rounds)", "🎮 ألعاب مصغرة (١٠)")])
-    with tab_latihan:
-        st.markdown(
-            '<div class="bl-info">📝 Mode serius: 20 soal, nilai masuk rapor.</div>',
-            unsafe_allow_html=True)
-        st.markdown('<div class="section-title">'
-                    + T("Pilih Sesi", "Choose Session", "اختر الجلسة")
-                    + '</div>', unsafe_allow_html=True)
-        k1, k2 = st.columns([1, 1.6])
-        with k1:
-            mode_terpilih = st.session_state.get("mode", MODE_LIST[0])
-            if mode_terpilih not in MODE_LIST:
-                mode_terpilih = MODE_LIST[0]
-            kelas = kelas_siswa()
-            ikon_mode = {"Iqro'": "📖", "Tahsin": "🎙️", "Tahfidz": "🧠"}
-            label_mode = [(f"🔒 {ikon_mode[m]} {m}" if kelas is not None and m != kelas
-                           else f"{ikon_mode[m]} {m}") for m in MODE_LIST]
-            if kelas is not None and mode_terpilih != kelas:
-                mode_terpilih = kelas
-            indeks_mode = MODE_LIST.index(mode_terpilih)
-            pilihan_mode = st.selectbox(T("Mode pembelajaran", "Learning mode", "وضع التعلم"),
-                                        label_mode, index=indeks_mode)
-            mode = MODE_LIST[label_mode.index(pilihan_mode)]
-            if mode_terkunci(mode):
-                kartu_terkunci(mode, "kembali_dari_belajar")
-                return
-            st.session_state.mode = mode
-        with k2:
-            progres = st.session_state.data.get("progress", {}).get(mode, {})
-            try:
-                level_tersimpan = int(progres.get("level") or 1)
-            except (TypeError, ValueError):
-                level_tersimpan = 1
-            level_tersimpan = max(1, min(MAX_LEVEL, level_tersimpan))
-            level_key = f"belajar_level_{mode}"
-            level = st.select_slider(T("Tingkat", "Level", "المستوى"),
-                                     options=list(range(1, MAX_LEVEL + 1)),
-                                     value=st.session_state.get(level_key, level_tersimpan),
-                                     key=level_key, on_change=_simpan_level_belajar,
-                                     args=(mode,))
-            label_level = BELAJAR_LEVEL[mode][level - 1]
-            st.markdown(
-                '<div class="bl-level"><b>Level ' + str(level) + ' - '
-                + label_level + '</b>'
-                '<div class="bl-bar"><span style="width:'
-                + str(round(level / MAX_LEVEL * 100)) + '%"></span></div>'
-                '<small>Level ' + str(level) + ' dari ' + str(MAX_LEVEL) + '</small></div>',
-                unsafe_allow_html=True)
-        st.markdown(
-            '<div class="bl-desc"><p class="mode">' + MODE_DESKRIPSI[mode] + '</p>'
-            '<div class="bl-grid">'
-            '<div class="cell"><span>🎯</span><b>Target</b><p>' + label_level + '</p></div>'
-            '<div class="cell"><span>📝</span><b>Jumlah</b><p>20 Soal</p></div>'
-            '<div class="cell"><span>⭐</span><b>Poin Max</b><p>100</p></div>'
-            '</div>'
-            '<div class="bl-contoh">' + BELAJAR_CONTOH[mode] + '</div></div>',
-            unsafe_allow_html=True)
-        jumlah = 20
-        render_start_sesi("game", mode, level, jumlah,
-                          label=T("Mulai Latihan Soal - 20 Soal",
-                                  "Start Question Practice - 20 Qs",
-                                  "ابدأ تدريب الأسئلة - ٢٠ سؤالًا"),
-                          key="mulai_game", dengan_catatan=False)
-        if st.session_state.get("user_role") == "Pengelola":
-            st.markdown(
-                '<div class="bl-warn">⚠️ Sesi ini terdiri dari 20 soal. '
-                'Mode coba Pengelola: nilai tidak dimasukkan ke peringkat.</div>',
-                unsafe_allow_html=True)
+
+    tab_iqro, tab_tahsin, tab_tahfidz = st.tabs(["📗 Iqro'", "🎙️ Tahsin", "📚 Tahfidz"])
+
+    with tab_iqro:
+        st.markdown('<div class="section-title">📗 Belajar Buku Iqro\'</div>',
+                    unsafe_allow_html=True)
+        level = st.selectbox("Pilih Level / Jilid Iqro'", list(range(1, 7)),
+                             format_func=lambda x: f"Level {x} — Jilid {x}",
+                             key="belajar_ngaji_iqro_level")
+        _halaman_buku_iqro(int(level))
+        st.markdown("### 🎙️ Latihan Membaca Iqro'")
+        _rekam_audio_belajar("Iqro'", f"Jilid {level}", f"rekam_iqro_{level}")
+        with st.expander("🎮 Latihan Soal Iqro' (fitur game yang sudah ada)"):
+            label = BELAJAR_LEVEL["Iqro'"][int(level) - 1]
+            st.caption(label)
+            render_start_sesi("game", "Iqro'", int(level), 20,
+                              label=f"Mulai Game Iqro' Level {level}",
+                              key=f"mulai_game_iqro_ngaji_{level}", dengan_catatan=False)
+
+    with tab_tahsin:
+        st.markdown('<div class="section-title">🎙️ Tahsin — Surat Juz 30</div>',
+                    unsafe_allow_html=True)
+        daftar_surah = list(reversed(SURAH_JUZ30))
+        opsi = [f"{no} · {nama} ({jumlah} ayat)" for no, nama, jumlah, _ in daftar_surah]
+        pilihan = st.selectbox("Pilih surat (An-Nas sampai An-Naba')", opsi,
+                               key="belajar_ngaji_tahsin_surah")
+        nomor = int(pilihan.split("·", 1)[0].strip())
+        nama, jumlah, arti = SURAH_INFO[nomor]
+        st.markdown(f"**Surah {nama}** · {arti} · {jumlah} ayat")
+        data_surah = ambil_surah(nomor)
+        if data_surah and data_surah.get("ayat"):
+            for ayah in data_surah["ayat"]:
+                st.markdown(
+                    f'<div class="meta-card" style="margin:7px 0;padding:14px 16px;">'
+                    f'<div style="font-family:serif;font-size:25px;line-height:2;text-align:right;direction:rtl;">'
+                    f'{ayah.get("teksArab", "")}</div>'
+                    f'<div style="font-size:12px;color:#718096;">Ayat {ayah.get("nomorAyat", "")}</div>'
+                    f'</div>', unsafe_allow_html=True)
         else:
-            st.markdown(
-                '<div class="bl-ok">✅ Nilai kamu akan otomatis masuk ke '
-                'Nilai &amp; Hasil dan Leaderboard.</div>',
-                unsafe_allow_html=True)
-        skor_terakhir, skor_top = _belajar_skor()
-        st.markdown(
-            '<div class="bl-score">'
-            '<div class="cell"><span>🏆 Skor Terakhir Kamu</span><b>'
-            + (str(skor_terakhir) + ' / 100' if skor_terakhir is not None
-               else '- / Belum pernah main')
-            + '</b></div>'
-            '<div class="cell"><span>🥇 Top Skor Kelas 11</span><b>'
-            + (str(skor_top) if skor_top is not None else '-')
-            + '</b></div></div>',
-            unsafe_allow_html=True)
-    with tab_mini:
-        st.markdown(
-            '<div class="bl-info">🎮 Mode santai: 10 ronde cepat, kumpulkan poin '
-            'untuk naik leaderboard.</div>',
-            unsafe_allow_html=True)
-        render_mini_game()
+            st.warning("Teks ayat belum dapat dimuat. Periksa koneksi internet lalu coba lagi.")
+        nama_qori, url_audio = audio_qori(qori_terpilih(), nomor)
+        st.caption(f"Contoh bacaan: {nama_qori}")
+        st.button("▶️ Play Contoh Bacaan", key=f"play_tahsin_{nomor}",
+                  on_click=lambda u=url_audio: st.session_state.__setitem__("_tahsin_audio_play", u))
+        if st.session_state.get("_tahsin_audio_play") == url_audio:
+            st.audio(url_audio)
+        st.markdown("### 🎙️ Rekam Bacaan Tahsin")
+        _rekam_audio_belajar("Tahsin", f"Surah {nama}", f"rekam_tahsin_{nomor}")
+        with st.expander("🎮 Latihan Soal Tahsin (fitur game yang sudah ada)"):
+            mode = "Tahsin"
+            try:
+                level_tahsin = max(1, min(MAX_LEVEL, int(st.session_state.data.get("progress", {}).get(mode, {}).get("level") or 1)))
+            except (TypeError, ValueError):
+                level_tahsin = 1
+            render_start_sesi("game", mode, level_tahsin, 20,
+                              label="Mulai Game Tahsin", key="mulai_game_tahsin_ngaji",
+                              dengan_catatan=False)
+
+    with tab_tahfidz:
+        st.markdown('<div class="section-title">📚 Tahfidz — Setoran Hafalan Juz 30</div>',
+                    unsafe_allow_html=True)
+        daftar_surah = list(reversed(SURAH_JUZ30))
+        opsi = [f"{no} · {nama} ({jumlah} ayat)" for no, nama, jumlah, _ in daftar_surah]
+        pilihan = st.selectbox("Pilih surat (An-Nas sampai An-Naba')", opsi,
+                               key="belajar_ngaji_tahfidz_surah")
+        nomor = int(pilihan.split("·", 1)[0].strip())
+        nama, jumlah, arti = SURAH_INFO[nomor]
+        st.markdown(f"**Surah {nama}** · {arti} · {jumlah} ayat")
+        sembunyikan = st.toggle("🙈 Sembunyikan Ayat", value=False,
+                                key=f"tahfidz_sembunyikan_{nomor}")
+        data_surah = ambil_surah(nomor)
+        if not sembunyikan:
+            if data_surah and data_surah.get("ayat"):
+                for ayah in data_surah["ayat"]:
+                    st.markdown(
+                        f'<div class="meta-card" style="margin:7px 0;padding:14px 16px;">'
+                        f'<div style="font-family:serif;font-size:25px;line-height:2;text-align:right;direction:rtl;">'
+                        f'{ayah.get("teksArab", "")}</div>'
+                        f'<div style="font-size:12px;color:#718096;">Ayat {ayah.get("nomorAyat", "")}</div>'
+                        f'</div>', unsafe_allow_html=True)
+            else:
+                st.warning("Teks ayat belum dapat dimuat. Periksa koneksi internet lalu coba lagi.")
+        else:
+            st.info("Ayat disembunyikan. Coba setorkan hafalan tanpa melihat teks.")
+        st.markdown("### 🎙️ Rekam Setoran Hafalan")
+        _rekam_audio_belajar("Tahfidz", f"Surah {nama}", f"rekam_tahfidz_{nomor}",
+                             label="🎙️ Rekam Setoran Hafalan")
+        nama_qori, url_audio = audio_qori(qori_terpilih(), nomor)
+        with st.expander("▶️ Dengarkan contoh murottal"):
+            st.caption(nama_qori)
+            st.audio(url_audio)
+
     st.markdown(
-        '<div class="bl-tips"><span>💡</span><span>Tips: Selesaikan Level 1 dulu sebelum '
-        'pindah ke Level 2 agar progress naik.</span></div>',
+        '<div class="bl-tips"><span>💡</span><span>Rekaman tersimpan untuk didengarkan dan dinilai secara manual oleh pengelola. Tidak ada pemberian nilai otomatis.</span></div>',
         unsafe_allow_html=True)
 
 
@@ -8717,6 +9616,64 @@ def page_nilai():
            "تقرير الفصل 11: الدرجات والتقديرات والاتجاهات ونصائح التحسين لكل طالب.")}</p>
     </div>
     """, unsafe_allow_html=True)
+    _muat_aset_global_supabase()
+    with st.expander("🎙️ Riwayat Rekaman Belajar Ngaji", expanded=False):
+        rekaman_rows = _rekaman_belajar_semua()
+        pengelola_rekaman = st.session_state.get("user_role") == "Pengelola"
+        nama_aktif = str(st.session_state.get("user_name") or "").strip().casefold()
+        if not pengelola_rekaman:
+            rekaman_rows = [r for r in rekaman_rows
+                            if str(r.get("nama_siswa") or "").strip().casefold() == nama_aktif]
+        if not rekaman_rows:
+            st.info("Belum ada rekaman yang tersimpan.")
+        else:
+            for idx, rek in enumerate(rekaman_rows, start=1):
+                st.markdown(
+                    f"**{idx}. {opsi_aman(rek.get('nama_siswa') or 'Siswa')}** · "
+                    f"{opsi_aman(rek.get('mode') or '')} · "
+                    f"{opsi_aman(rek.get('level_surat') or '')} · "
+                    f"{opsi_aman(rek.get('tanggal') or '')}"
+                )
+                uri = rek.get("audio_uri") or ""
+                if uri:
+                    st.audio(uri)
+                if pengelola_rekaman:
+                    asset_id = str(rek.get("asset_key") or idx)
+                    assessment_key = hashlib.sha1(asset_id.encode("utf-8")).hexdigest()[:12]
+                    state_user = st.session_state.setdefault("_qori_user_state", _state_default())
+                    material_state = state_user.setdefault("materials", {})
+                    semua_penilaian = material_state.setdefault("penilaian_rekaman", {})
+                    penilaian_lama = semua_penilaian.get(asset_id) or {}
+                    with st.form(f"form_penilaian_rekaman_{assessment_key}"):
+                        pilihan_nilai = st.selectbox(
+                            "Penilaian bacaan manual",
+                            ["Belum dinilai", "Baik", "Cukup", "Perlu perbaikan"],
+                            index=["Belum dinilai", "Baik", "Cukup", "Perlu perbaikan"].index(
+                                penilaian_lama.get("penilaian", "Belum dinilai")
+                                if penilaian_lama.get("penilaian") in
+                                ["Belum dinilai", "Baik", "Cukup", "Perlu perbaikan"]
+                                else "Belum dinilai"),
+                            key=f"nilai_manual_rekaman_{assessment_key}")
+                        catatan = st.text_area(
+                            "Catatan pengelola",
+                            value=str(penilaian_lama.get("catatan") or ""),
+                            key=f"catatan_manual_rekaman_{assessment_key}")
+                        simpan_penilaian = st.form_submit_button("💾 Simpan Penilaian Manual")
+                    if simpan_penilaian:
+                        semua_penilaian[asset_id] = {
+                            "penilaian": pilihan_nilai,
+                            "catatan": catatan.strip(),
+                            "penilai": str(st.session_state.get("user_name") or "Pengelola"),
+                            "tanggal": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        }
+                        hasil_penilaian = autosave_supabase()
+                        if hasil_penilaian.get("ok"):
+                            st.success("Penilaian manual berhasil disimpan.")
+                        else:
+                            st.error("Penilaian belum tersimpan: " + str(hasil_penilaian.get("error") or "Supabase gagal."))
+                    elif penilaian_lama.get("penilaian"):
+                        st.caption("Penilaian terakhir: " + str(penilaian_lama.get("penilaian")))
+                st.divider()
     if (pesan_nilai := st.session_state.pop("nilai_info", None)):
         st.success(pesan_nilai)
     if (pesan_error := st.session_state.pop("nilai_error", None)):
@@ -8901,7 +9858,7 @@ def page_nilai():
     if pengelola:
         st.caption("🔑 Seed / Kode Sesi membuktikan setiap siswa mendapat paket soal "
                    "yang diacak berbeda (contoh: FRISCHA-2611-TAHSIN-L1).")
-    kol_dl, kol_reset = st.columns([3, 1.4])
+    kol_dl, _ = st.columns([3, 1.4])
     with kol_dl:
         d1, d2 = st.columns(2)
         d1.download_button("📥 " + T("Download Excel", "Download Excel", "تنزيل Excel"),
@@ -8917,64 +9874,6 @@ def page_nilai():
                                                    if pengelola else None)),
                            file_name="raport_kelas11_qori_ai.pdf", mime="application/pdf",
                            use_container_width=True)
-    with kol_reset:
-        if pengelola:
-            if st.button("🔄 " + T("Reset Semua Nilai", "Reset All Scores", "إعادة تعيين كل الدرجات"),
-                         key="btn_reset_nilai", use_container_width=True,
-                         disabled=not boleh_ubah):
-                st.session_state["aksi_reset"] = True
-                st.rerun()
-    if boleh_ubah and st.session_state.get("aksi_reset"):
-        st.warning(T("Yakin mau hapus semua nilai? Data tidak bisa dikembalikan.",
-                     "Are you sure you want to delete all scores? This cannot be undone.",
-                     "هل أنت متأكد من حذف كل الدرجات؟ لا يمكن التراجع."))
-        k_ya, k_batal, _ = st.columns([1, 1, 3])
-        if k_ya.button(T("Ya", "Yes", "نعم"), key="btn_reset_ya", use_container_width=True):
-            sebelum_reset = copy.deepcopy(data)
-            sesi_sebelum_reset = {
-                kunci: copy.deepcopy(st.session_state[kunci])
-                for kunci in ("quiz", "mini", "ujian", "ujian_ai")
-                if kunci in st.session_state
-            }
-            st.session_state.pop("_nilai_riwayat_cache", None)
-            st.session_state.pop("lb_meta", None)
-            data["hasil"] = []
-            data["papan"] = {}
-            data["progress"] = {
-                mode: {"xp": 0, "level": 1, "halaman": 1, "skor_terakhir": 0,
-                       "jumlah_percobaan": 0, "materi_selesai": []}
-                for mode in MODE_LIST
-            }
-            for mode in MODE_LIST:
-                st.session_state.pop(f"belajar_level_{mode}", None)
-            for kunci in ("quiz", "mini", "ujian", "ujian_ai"):
-                _tutup_sesi(kunci)
-            hasil_reset = _reset_hasil_supabase(reset_siswa=True)
-            for kunci in ("aksi_reset", "aksi_edit_idx", "aksi_hapus_idx"):
-                st.session_state.pop(kunci, None)
-            if not hasil_reset.get("ok"):
-                if not hasil_reset.get("reset_committed"):
-                    data.clear()
-                    data.update(sebelum_reset)
-                    for kunci in ("quiz", "mini", "ujian", "ujian_ai"):
-                        st.session_state.pop(kunci, None)
-                    st.session_state.update(sesi_sebelum_reset)
-                    _batalkan_autosave_bersama_gagal()
-                pesan_reset = (
-                    "Reset nilai sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
-                    if hasil_reset.get("reset_committed")
-                    else "Reset nilai di Supabase gagal: ")
-                st.session_state["nilai_error"] = (
-                    pesan_reset + str(hasil_reset.get("error") or "RPC Supabase gagal."))
-                st.rerun()
-            st.session_state["nilai_info"] = T("Semua nilai berhasil direset.",
-                                               "All scores were reset.", "تمت إعادة تعيين كل الدرجات.")
-            st.rerun()
-        if k_batal.button(T("Batal", "Cancel", "إلغاء"), key="btn_reset_batal",
-                          use_container_width=True):
-            st.session_state.pop("aksi_reset", None)
-            st.rerun()
-
     if guru:
         with st.expander("➕ " + T("Input Nilai Manual (Guru)", "Manual Score Entry (Teacher)",
                                  "إدخال درجة يدوية (المعلم)")):
@@ -9905,7 +10804,7 @@ def _mulai_kuis_materi(mat):
 
 def _latih_materi(mat):
     mode = _mode_dari_kategori(mat.get("kategori"))
-    st.session_state.menu = "Belajar & Game"
+    st.session_state.menu = "Belajar Ngaji"
     if mode:
         mulai_sesi("game", mode, max(1, min(MAX_LEVEL, int(mat.get("lv") or 1))))
 
@@ -11717,7 +12616,7 @@ def page_pengaturan():
         with col1:
             st.selectbox(T("Mode Default Saat Buka Aplikasi", "Default Mode on App Start",
                            "الوضع الافتراضي عند فتح التطبيق"),
-                         ["Iqro'", "Tahsin", "Tahfidz", "Belajar & Game"], key="set_mode",
+                         ["Iqro'", "Tahsin", "Tahfidz", "Belajar Ngaji"], key="set_mode",
                          on_change=autosave_supabase)
             st.selectbox(T("Level Iqro' Saat Ini", "Current Iqro' Level", "مستوى إقرأ الحالي"),
                          ["Iqro' 1", "Iqro' 2", "Iqro' 3", "Iqro' 4", "Iqro' 5",
@@ -11847,7 +12746,7 @@ def page_pengaturan():
         st.markdown(T("*Versi:* QORI AI v1.0 | *Dibuat oleh:* Kendar Sultoni",
                       "*Version:* QORI AI v1.0 | *Created by:* Kendar Sultoni",
                       "*الإصدار:* QORI AI v1.0 | *أنشأه:* Kendar Sultoni"))
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
         with c1:
             token = st.session_state.get("supabase_session_token") or ""
             rows, error = _rpc_konten("qori_settings_load", {"p_token": token})
@@ -11877,10 +12776,6 @@ def page_pengaturan():
                             file_name="pengaturan_qori.json", mime="application/json",
                         )
         with c2:
-            if st.button(T("🔄 Reset Semua Data", "🔄 Reset All Data",
-                           "🔄 إعادة تعيين كل البيانات")):
-                st.session_state["confirm_reset"] = True
-        with c3:
             if st.button(T("✅ Simpan Semua Pengaturan", "✅ Save All Settings",
                            "✅ حفظ كل الإعدادات")):
                 hasil_simpan = autosave_supabase()
@@ -11894,79 +12789,172 @@ def page_pengaturan():
                     st.success(T("✅ Semua pengaturan sudah tersimpan!",
                                  "✅ All settings have been saved!",
                                  "✅ تم حفظ كل الإعدادات!"))
-        if st.session_state.get("confirm_reset"):
-            st.error(T("Yakin hapus semua data? Tindakan ini tidak bisa dibatalkan.",
-                       "Delete all data? This action cannot be undone.",
-                       "حذف كل البيانات؟ لا يمكن التراجع عن هذا الإجراء."))
-            cc1, cc2 = st.columns(2)
-            with cc1:
-                if st.button(T("Ya, Hapus Semua", "Yes, Delete All", "نعم، احذف الكل"),
-                             type="primary"):
-                    sebelum = {
-                        "data": copy.deepcopy(st.session_state.data),
-                        "state": copy.deepcopy(st.session_state.get("_qori_user_state")),
-                        "kurikulum": copy.deepcopy(st.session_state.get("_kurikulum")),
-                        "chat": copy.deepcopy(st.session_state.get("ai_percakapan")),
-                        "chat_aktif": st.session_state.get("ai_chat_aktif"),
-                        "chat_dihapus": copy.deepcopy(st.session_state.get("ai_dihapus")),
-                        "cfg": copy.deepcopy(simpan_cfg),
-                        "checkpoint": {
-                            "settings": copy.deepcopy(st.session_state.get("data_tersimpan") or {}),
-                            "last_success": st.session_state.get("_autosave_last_success") or "",
-                            "sig": st.session_state.get("_sig_autosave") or "",
-                        },
-                        "widgets": {k: st.session_state[k] for k in defaults
-                                    if k in st.session_state},
-                    }
-                    for k in list(st.session_state.keys()):
-                        if k.startswith("set_"):
-                            del st.session_state[k]
-                    st.session_state.data["progress"] = {
-                        mode: {"xp": 0, "level": 1, "halaman": 1,
-                               "skor_terakhir": None, "jumlah_percobaan": 0,
-                               "materi_selesai": []}
-                        for mode in MODE_LIST
-                    }
-                    st.session_state.data["hasil"] = []
-                    st.session_state.data["papan"] = {}
-                    st.session_state["_qori_user_state"] = _state_default()
-                    st.session_state["_kurikulum"] = {
-                        "selesai": {}, "dipelajari": {}, "kustom": [],
-                    }
-                    st.session_state["ai_percakapan"] = [_chat_ai_baru()]
-                    st.session_state["ai_chat_aktif"] = st.session_state.ai_percakapan[0]["id"]
-                    st.session_state["ai_dihapus"] = set()
-                    for k in ("data_tersimpan", "_sig_autosave", "_tampilan_aktif",
-                              "tema_aplikasi", "bahasa_aplikasi",
-                              "_autosave_last_success", "_autosave_supabase_error",
-                              "_settings_supabase_error", "_autosave_failed_sig"):
-                        st.session_state.pop(k, None)
-                    simpan_cfg.clear()
-                    st.session_state["confirm_reset"] = False
-                    hasil_reset = _reset_hasil_supabase(
-                        clear_state=True, checkpoint=sebelum["checkpoint"])
-                    if not hasil_reset.get("ok"):
-                        if not hasil_reset.get("reset_committed"):
-                            st.session_state.data.clear()
-                            st.session_state.data.update(sebelum["data"])
-                            st.session_state["_qori_user_state"] = sebelum["state"]
-                            st.session_state["_kurikulum"] = sebelum["kurikulum"]
-                            st.session_state["ai_percakapan"] = sebelum["chat"]
-                            st.session_state["ai_chat_aktif"] = sebelum["chat_aktif"]
-                            st.session_state["ai_dihapus"] = sebelum["chat_dihapus"]
-                            simpan_cfg.clear()
-                            simpan_cfg.update(sebelum["cfg"])
-                            for k, v in sebelum["widgets"].items():
-                                st.session_state[k] = v
-                            _batalkan_autosave_bersama_gagal()
-                        st.error("Gagal Tersimpan: "
-                                 + str(hasil_reset.get("error") or "Supabase tidak tersedia."))
-                    else:
-                        st.rerun()
-            with cc2:
-                if st.button(T("Batal", "Cancel", "إلغاء")):
-                    st.session_state["confirm_reset"] = False
-                    st.rerun()
+
+        if aku_super_admin():
+            if pesan_reset := st.session_state.pop("_reset_terpilih_pesan", None):
+                for kategori in RESET_KATEGORI_VALID:
+                    st.session_state[f"reset_pilih_{kategori}"] = False
+                st.success(pesan_reset)
+            if error_reset := st.session_state.pop("_reset_terpilih_error", None):
+                st.error(error_reset)
+            tahap_reset = int(st.session_state.get("_reset_terpilih_tahap") or 0)
+            if tahap_reset == 0:
+                st.session_state.pop("reset_konfirmasi_teks", None)
+
+            with st.container(border=True):
+                st.markdown(T("**Reset Data - Pilih yang mau dihapus:**",
+                              "**Reset Data - Choose what to delete:**",
+                              "**إعادة تعيين البيانات - اختر ما تريد حذفه:**"))
+                pilihan_reset = [
+                    ("progress_ujian", T(
+                        "Progress Ujian (jawaban ujian, soal yang sudah dikerjakan, balik ke 0)",
+                        "Exam progress (exam answers and completed questions reset to zero)",
+                        "تقدم الامتحان (إعادة الإجابات والأسئلة المنجزة إلى الصفر)")),
+                    ("nilai_hasil", T(
+                        "Nilai & Hasil + Leaderboard (nilai, skor, riwayat ujian, dan leaderboard ikut ke-reset)",
+                        "Grades & Results + Leaderboard (grades, scores, exam history, and leaderboard reset)",
+                        "الدرجات والنتائج ولوحة المتصدرين (إعادة الدرجات والنتائج وسجل الامتحانات)")),
+                    ("pengaturan", T(
+                        "Pengaturan Aplikasi (Tema, Bahasa, Qori, Nama, Level balik ke default)",
+                        "Application settings (Theme, Language, Qori, Name, Level reset to default)",
+                        "إعدادات التطبيق (إعادة المظهر واللغة والقارئ والاسم والمستوى)")),
+                    ("riwayat_ai", T(
+                        "Riwayat AI Assistant (chat dengan AI Assistant)",
+                        "AI Assistant history (chats with the AI Assistant)",
+                        "سجل مساعد الذكاء الاصطناعي (المحادثات)")),
+                    ("notifikasi", T(
+                        "Notifikasi & Pengingat (setting notifikasi balik ke default)",
+                        "Notifications & Reminders (notification settings reset to default)",
+                        "الإشعارات والتذكيرات (إعادة إعدادات الإشعارات)")),
+                ]
+                for kategori, label in pilihan_reset:
+                    st.checkbox(label, key=f"reset_pilih_{kategori}")
+                st.caption(T(
+                    "Nama akun/login, username, password, data Siswa & Pengelola, "
+                    "serta materi Al-Qur'an Juz 30 tidak pernah direset.",
+                    "Account name/login, username, password, student and manager master data, "
+                    "and Qur'an Juz 30 materials are never reset.",
+                    "لن يتم إعادة تعيين اسم الحساب أو اسم المستخدم أو كلمة المرور "
+                    "أو بيانات الطلاب والمشرفين أو مواد جزء 30."))
+
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button(T("Unduh Backup Dulu", "Download Backup First",
+                                   "تنزيل نسخة احتياطية أولاً")):
+                        backup_data, backup_name, backup_error = _backup_reset_supabase()
+                        if backup_error:
+                            st.session_state["_reset_backup_error"] = backup_error
+                            st.session_state.pop("_reset_backup_data", None)
+                            st.session_state.pop("_reset_backup_filename", None)
+                        else:
+                            st.session_state["_reset_backup_data"] = backup_data
+                            st.session_state["_reset_backup_filename"] = backup_name
+                            st.session_state.pop("_reset_backup_error", None)
+                with b2:
+                    if st.button(T("Reset yang Dipilih", "Reset Selected",
+                                   "إعادة تعيين المحدد"), type="primary"):
+                        dipilih = [kategori for kategori, _ in pilihan_reset
+                                   if st.session_state.get(f"reset_pilih_{kategori}")]
+                        if not dipilih:
+                            st.warning(T("Pilih minimal satu data yang akan direset.",
+                                         "Select at least one item to reset.",
+                                         "اختر عنصرًا واحدًا على الأقل لإعادة تعيينه."))
+                        else:
+                            st.session_state["_reset_terpilih_kategori"] = dipilih
+                            st.session_state["_reset_terpilih_tahap"] = 1
+                            st.session_state.pop("reset_konfirmasi_teks", None)
+                            st.rerun()
+
+                if error_backup := st.session_state.pop("_reset_backup_error", None):
+                    st.error(T("Backup gagal: ", "Backup failed: ", "فشل النسخ الاحتياطي: ")
+                             + str(error_backup))
+                backup_data = st.session_state.get("_reset_backup_data")
+                if isinstance(backup_data, bytes) and backup_data:
+                    st.download_button(
+                        T("Unduh File Backup", "Download Backup File",
+                          "تنزيل ملف النسخة الاحتياطية"),
+                        data=backup_data,
+                        file_name=st.session_state.get("_reset_backup_filename")
+                        or "backup_qori_ai.json",
+                        mime="application/json",
+                    )
+
+                if tahap_reset == 1:
+                    kategori_tersimpan = st.session_state.get("_reset_terpilih_kategori") or []
+                    label_terpilih = [label for kategori, label in pilihan_reset
+                                      if kategori in kategori_tersimpan]
+                    st.error(T(
+                        "Konfirmasi pertama: data berikut akan direset dan tindakan ini "
+                        "tidak bisa dibatalkan.",
+                        "First confirmation: the following data will be reset and this "
+                        "action cannot be undone.",
+                        "التأكيد الأول: ستتم إعادة تعيين البيانات التالية ولا يمكن التراجع."))
+                    for label in label_terpilih:
+                        st.markdown("- " + label)
+                    cc1, cc2 = st.columns(2)
+                    with cc1:
+                        if st.button(T("Ya, Lanjutkan", "Yes, Continue", "نعم، متابعة")):
+                            st.session_state["_reset_terpilih_tahap"] = 2
+                            st.rerun()
+                    with cc2:
+                        if st.button(T("Batal", "Cancel", "إلغاء")):
+                            st.session_state["_reset_terpilih_tahap"] = 0
+                            st.session_state.pop("_reset_terpilih_kategori", None)
+                            st.rerun()
+
+                elif tahap_reset == 2:
+                    st.error(T(
+                        "Konfirmasi kedua: ketik RESET untuk melanjutkan.",
+                        "Second confirmation: type RESET to continue.",
+                        "التأكيد الثاني: اكتب RESET للمتابعة."))
+                    st.text_input(T("Ketik RESET", "Type RESET", "اكتب RESET"),
+                                  key="reset_konfirmasi_teks")
+                    cc1, cc2 = st.columns(2)
+                    with cc1:
+                        if st.button(T("Ya, Reset Sekarang", "Yes, Reset Now",
+                                       "نعم، إعادة التعيين الآن"), type="primary"):
+                            if st.session_state.get("reset_konfirmasi_teks") != "RESET":
+                                st.error(T("Konfirmasi harus tepat berupa RESET.",
+                                           "Confirmation must be exactly RESET.",
+                                           "يجب أن يكون التأكيد RESET تمامًا."))
+                            else:
+                                kategori = st.session_state.get("_reset_terpilih_kategori") or []
+                                hasil_reset = _reset_terpilih_supabase(kategori)
+                                if hasil_reset.get("ok") and hasil_reset.get("reset_committed"):
+                                    st.session_state["_reset_terpilih_pesan"] = T(
+                                        "Reset berhasil. Data yang dipilih sudah tersimpan ke Supabase.",
+                                        "Reset succeeded. Selected data has been saved to Supabase.",
+                                        "نجحت إعادة التعيين. تم حفظ البيانات المحددة في Supabase.")
+                                    st.session_state["_reset_terpilih_tahap"] = 0
+                                    st.session_state.pop("_reset_terpilih_kategori", None)
+                                    st.session_state.pop("_reset_backup_data", None)
+                                    st.session_state.pop("_reset_backup_filename", None)
+                                    st.rerun()
+                                else:
+                                    if not hasil_reset.get("reset_committed"):
+                                        _pulihkan_reset_terpilih(snapshot)
+                                        _batalkan_autosave_bersama_gagal()
+                                    pesan = str(hasil_reset.get("error") or "Supabase tidak tersedia.")
+                                    if hasil_reset.get("reset_committed"):
+                                        pesan = T(
+                                            "Reset sudah diterapkan Supabase, tetapi konfirmasi "
+                                            "autosave akhir gagal: ",
+                                            "Reset was applied in Supabase, but final autosave "
+                                            "confirmation failed: ",
+                                            "تم تطبيق إعادة التعيين في Supabase، لكن فشل تأكيد "
+                                            "الحفظ التلقائي النهائي: ") + pesan
+                                    else:
+                                        pesan = T("Gagal Tersimpan: ", "Save failed: ",
+                                                  "فشل الحفظ: ") + pesan
+                                    st.session_state["_reset_terpilih_tahap"] = 0
+                                    st.session_state.pop("_reset_terpilih_kategori", None)
+                                    st.session_state["_reset_terpilih_error"] = pesan
+                                    st.rerun()
+                    with cc2:
+                        if st.button(T("Batal", "Cancel", "إلغاء")):
+                            st.session_state["_reset_terpilih_tahap"] = 0
+                            st.session_state.pop("_reset_terpilih_kategori", None)
+                            st.rerun()
 
     for k in defaults:
         if k in st.session_state:
@@ -13213,10 +14201,12 @@ def page_ai_assistant():
 # ---------------------------------------------------------------------------
 # Router
 # ---------------------------------------------------------------------------
+if _rekonsiliasi_reset_terpilih_aktif():
+    st.rerun()
 _pulihkan_sesi_aktif()
 if menu == "Dashboard":
     page_dashboard()
-elif menu == "Belajar & Game":
+elif menu == "Belajar Ngaji":
     page_belajar()
 elif menu == "Terkunci":
     page_terkunci()
