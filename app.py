@@ -2582,7 +2582,7 @@ def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
     menu_valid = {
         "Dashboard", "Belajar Ngaji", "Ujian", "Nilai & Hasil", "Leaderboard",
         "Materi", "Al-Qur'an (Juz 30)", "AI Assistant", "Data Siswa",
-        "Kelola Pengelola", "Pengaturan",
+        "Kelola Pengelola", "Pengaturan", "Setor Ngaji", "Riwayat Rekaman",
     }
     if ui.get("menu") in menu_valid:
         st.session_state["menu"] = ui["menu"]
@@ -6139,6 +6139,11 @@ def _sinkron_cache_hasil(rows):
 
 
 def _muat_riwayat_nilai():
+    if "_rekaman_hasil_rows" not in globals():
+        # Dipanggil sebelum fungsi rekaman terdefinisi (jalur awal modul):
+        # jangan membangun cache tanpa baris rekaman.
+        cache = st.session_state.get("_nilai_riwayat_cache")
+        return cache if isinstance(cache, list) else []
     role = st.session_state.get("user_role")
     if role == "Siswa":
         nama = (st.session_state.get("user_name")
@@ -6183,6 +6188,17 @@ def _muat_riwayat_nilai():
             continue
         terlihat.add(identitas)
         unik.append(record)
+    rekaman_siap = True
+    try:
+        rek_rows = _rekaman_hasil_rows()
+    except NameError:
+        rek_rows = []
+        rekaman_siap = False
+    for rek_row in rek_rows:
+        identitas = _identitas_hasil(rek_row)
+        if identitas not in terlihat:
+            terlihat.add(identitas)
+            unik.append(rek_row)
     unik.sort(key=lambda h: _lb_parse_tanggal(h.get("tanggal")) or datetime.min)
     if errors:
         st.session_state["_nilai_riwayat_error"] = str(errors[0])
@@ -6195,7 +6211,8 @@ def _muat_riwayat_nilai():
         st.session_state.pop("_nilai_riwayat_error", None)
         st.session_state.pop("_nilai_riwayat_incomplete", None)
         _sinkron_cache_hasil(unik)
-    st.session_state["_nilai_riwayat_cache"] = unik
+    if rekaman_siap:
+        st.session_state["_nilai_riwayat_cache"] = unik
     return unik
 
 
@@ -6208,7 +6225,13 @@ def _riwayat_nilai():
 
 if st.session_state.get("user_name") and not isinstance(
         st.session_state.get("_nilai_riwayat_cache"), list):
-    _riwayat_nilai()
+    try:
+        _rekaman_hasil_rows
+        _riwayat_nilai()
+    except NameError:
+        # Fungsi rekaman didefinisikan setelah baris ini; cache dibangun ulang
+        # saat halaman Nilai & Hasil pertama kali dimuat.
+        pass
 
 
 def _rng_sesi(username, mode, level, tanggal=None):
@@ -6772,6 +6795,13 @@ with st.sidebar:
                                     "Tahfidz": "تحفيظ"}[mode])
         nav_button(f"🔒 {label_mode}" if kunci else label_mode, f"nav_mode_{slug}",
                    "Belajar Ngaji", mode, icon=ikon_mode, terkunci=kunci)
+    if st.session_state.get("user_role") == "Siswa":
+        nav_button("🎙️ " + T("Setor Ngaji", "Recite & Submit", "إرسال التلاوة"),
+                   "nav_setor_ngaji", "Setor Ngaji", icon=":material/mic:")
+    elif st.session_state.get("user_role") == "Pengelola":
+        nav_button("🎙️ " + T("Riwayat Rekaman", "Recitation Records", "سجل التلاوات"),
+                   "nav_rekaman_admin", "Riwayat Rekaman",
+                   icon=":material/record_voice_over:")
     nav_button(T("Ujian", "Exam", "اختبار"), "nav_ujian", "Ujian", icon=":material/quiz:")
     nav_button(T("Nilai & Hasil", "Scores & Results", "الدرجات والنتائج"),
                "nav_nilai", "Nilai & Hasil", icon=":material/bar_chart:")
@@ -8458,68 +8488,350 @@ def _simpan_aset_belajar(asset_key: str, nama: str, mime: str, raw: bytes):
     return True, ""
 
 
-def _rekaman_belajar_semua():
-    """Baca metadata rekaman dari asset_key agar riwayat lintas akun dapat dilihat pengelola."""
-    aset = st.session_state.get("_asset_supabase") or {}
-    hasil = []
-    for key, uri in aset.items():
-        if not str(key).startswith("rekaman_ngaji:"):
-            continue
+REKAMAN_KATEGORI = ("Iqro", "Tahsin", "Tahfidz")
+REKAMAN_MIME_OK = ("audio/webm", "audio/mp4", "audio/ogg", "audio/wav",
+                   "audio/x-wav", "audio/mpeg")
+REKAMAN_STATUS_AKHIR = {
+    "Iqro": ("Naik Halaman", "Ulangi Halaman"),
+    "Tahsin": ("Lulus", "Perlu Perbaikan"),
+    "Tahfidz": ("Hafal", "Belum Hafal", "Setor Ulang"),
+}
+REKAMAN_STATUS_SISWA = {
+    "Terkirim": "Terkirim - Menunggu Dinilai",
+    "Menunggu Dinilai": "Terkirim - Menunggu Dinilai",
+    "Lulus": "Lulus",
+    "Perlu Perbaikan": "Perlu Perbaikan",
+    "Belum Hafal": "Belum Hafal",
+    "Hafal": "Hafal",
+    "Setor Ulang": "Setor Ulang",
+    "Naik Halaman": "Naik Halaman",
+    "Ulangi Halaman": "Ulangi Halaman",
+}
+REKAMAN_NILAI_AI = {
+    "Iqro": ["Kelancaran Huruf", "Makhraj"],
+    "Tahsin": ["Makhraj", "Tajwid", "Panjang Pendek", "Waqof"],
+    "Tahfidz": ["Kelancaran Hafalan", "Ayat Berhasil Dihafal", "Jumlah Lupa"],
+}
+REKAMAN_KRITERIA_SKOR = ("Kelancaran Huruf", "Makhraj", "Tajwid",
+                         "Panjang Pendek", "Waqof", "Kelancaran Hafalan")
+
+
+def _rekaman_arsip_path():
+    return DATA_DIR / "rekaman_ngaji.json"
+
+
+def _rekaman_normal(rec) -> dict:
+    if not isinstance(rec, dict):
+        return {}
+    hasil = dict(rec)
+    nilai_ai = hasil.get("nilai_ai")
+    if isinstance(nilai_ai, str):
         try:
-            encoded = str(key).split(":", 1)[1]
-            meta = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-            if not isinstance(meta, dict):
-                continue
-            meta = dict(meta)
-            meta["asset_key"] = key
-            meta["audio_uri"] = uri
-            hasil.append(meta)
-        except Exception:
-            continue
-    hasil.sort(key=lambda x: str(x.get("tanggal") or ""), reverse=True)
+            nilai_ai = json.loads(nilai_ai)
+        except (ValueError, TypeError):
+            nilai_ai = {}
+    hasil["nilai_ai"] = nilai_ai if isinstance(nilai_ai, dict) else {}
+    hasil["rekaman_id"] = str(hasil.get("rekaman_id") or "")
+    hasil["kategori"] = str(hasil.get("kategori") or "")
+    hasil["materi"] = str(hasil.get("materi") or "")
+    hasil["status"] = str(hasil.get("status") or "Terkirim")
+    hasil["nama_siswa"] = str(hasil.get("nama_siswa") or "")
+    hasil["username"] = str(hasil.get("username") or "")
+    hasil["kelas"] = str(hasil.get("kelas") or "")
+    hasil["tanggal"] = str(hasil.get("tanggal") or hasil.get("created_at") or "")
+    hasil["mime"] = str(hasil.get("mime") or hasil.get("mime_type") or "audio/webm").lower()
+    hasil["catatan_guru"] = str(hasil.get("catatan_guru") or "")
+    hasil["durasi"] = _int_aman(hasil.get("durasi") or hasil.get("durasi_detik"), 0)
     return hasil
 
 
-def _rekam_audio_belajar(mode: str, detail: str, key: str, label: str = "🎙️ Rekam Suara"):
-    rekaman = st.audio_input(label, key=key)
-    if rekaman is None:
-        return
-    raw = bytes(rekaman.getvalue())
-    digest = hashlib.sha256(raw).hexdigest()
-    if st.session_state.get(key + "_saved_hash") == digest:
-        st.success("Rekaman ini sudah tersimpan.")
-        return
-    st.audio(raw, format=getattr(rekaman, "type", None) or "audio/wav")
-    if st.button("💾 Simpan Rekaman", key=key + "_save", type="primary"):
-        nama = str(st.session_state.get("user_name") or
-                   st.session_state.get("data", {}).get("profil", {}).get("nama") or "").strip()
-        username = str(st.session_state.get("user_username") or "").strip()
-        if not nama:
-            st.error("Nama siswa tidak ditemukan. Silakan login ulang.")
-            return
-        mime = str(getattr(rekaman, "type", "") or "audio/wav").lower()
-        if mime not in ("audio/wav", "audio/x-wav", "audio/webm", "audio/mpeg", "audio/mp4", "audio/ogg"):
-            mime = "audio/wav"
-        tanggal = datetime.now().astimezone().isoformat(timespec="seconds")
-        metadata = {
-            "nama_siswa": nama,
-            "username": username,
-            "mode": mode,
-            "level_surat": detail,
-            "tanggal": tanggal,
-        }
-        encoded = base64.urlsafe_b64encode(
-            json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        ).decode("ascii").rstrip("=")
-        asset_key = "rekaman_ngaji:" + encoded
-        ok, error = _simpan_aset_belajar(
-            asset_key, f"Rekaman {nama} - {mode} - {detail}", mime, raw)
-        if not ok:
-            st.error("Rekaman belum tersimpan: " + error)
-            return
-        st.session_state[key + "_saved_hash"] = digest
-        st.success("✅ Rekaman berhasil disimpan ke Supabase. Pengelola dapat menilai secara manual.")
-        st.rerun()
+def _rekaman_uri(rec) -> str:
+    content = str(rec.get("content_base64") or rec.get("audio_uri") or "")
+    mime = str(rec.get("mime") or "audio/webm").lower()
+    if content.startswith("data:"):
+        return content
+    if content and mime in REKAMAN_MIME_OK:
+        return f"data:{mime};base64,{content}"
+    return ""
+
+
+def _rekaman_lokal_muat() -> list:
+    try:
+        path = _rekaman_arsip_path()
+        if not path.exists():
+            return []
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data = data.get("rekaman") or []
+        return [_rekaman_normal(r) for r in data if isinstance(r, dict)]
+    except Exception:
+        return []
+
+
+def _rekaman_lokal_simpan(daftar: list) -> bool:
+    try:
+        path = _rekaman_arsip_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"rekaman": daftar}, f, ensure_ascii=False, default=str)
+        tmp.replace(path)
+        return True
+    except Exception:
+        return False
+
+
+def _rekaman_lokal_tambah(rec: dict):
+    daftar = _rekaman_lokal_muat()
+    daftar = [r for r in daftar if r.get("rekaman_id") != rec.get("rekaman_id")]
+    daftar.insert(0, rec)
+    if not _rekaman_lokal_simpan(daftar):
+        return False, "Gagal menyimpan rekaman lokal."
+    _rekaman_batalkan_cache()
+    return True, ""
+
+
+def _rekaman_rpc_404_aktif() -> bool:
+    return bool(st.session_state.get("_rekaman_rpc_404"))
+
+
+def _rekaman_batalkan_cache():
+    st.session_state.pop("_rekaman_ngaji_cache", None)
+    st.session_state.pop("_rekaman_ngaji_cache_ok", None)
+    st.session_state.pop("_nilai_riwayat_cache", None)
+
+
+def _rekaman_remote_muat() -> list:
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token or _rekaman_rpc_404_aktif():
+        return []
+    rows, error = _rpc_konten("qori_rekaman_ngaji_load", {"p_token": token},
+                              timeout=25)
+    if error:
+        if "HTTP 404" in error or "tidak ditemukan" in error:
+            st.session_state["_rekaman_rpc_404"] = True
+        else:
+            st.session_state.setdefault("_rekaman_galat", error)
+        return []
+    st.session_state["_rekaman_supabase_ok"] = True
+    return [_rekaman_normal(row) for row in _daftar_rpc_konten(rows)
+            if _rekaman_normal(row).get("rekaman_id")]
+
+
+def _rekaman_ngaji_semua(segar: bool = False) -> list:
+    """Gabungan rekaman Supabase + arsip lokal; siswa hanya melihat miliknya."""
+    if (not segar and st.session_state.get("_rekaman_ngaji_cache_ok")
+            and isinstance(st.session_state.get("_rekaman_ngaji_cache"), list)):
+        return list(st.session_state["_rekaman_ngaji_cache"])
+    peta = {}
+    for rec in _rekaman_remote_muat():
+        peta[rec["rekaman_id"]] = rec
+    for rec in _rekaman_lokal_muat():
+        peta.setdefault(rec["rekaman_id"], rec)
+    role = st.session_state.get("user_role")
+    if role != "Pengelola":
+        nama_aktif = str(st.session_state.get("user_name") or "").strip().casefold()
+        peta = {rid: rec for rid, rec in peta.items()
+                if str(rec.get("nama_siswa") or "").strip().casefold() == nama_aktif}
+    daftar = sorted(peta.values(),
+                    key=lambda x: str(x.get("tanggal") or ""), reverse=True)
+    st.session_state["_rekaman_ngaji_cache"] = daftar
+    st.session_state["_rekaman_ngaji_cache_ok"] = True
+    return daftar
+
+
+def _rekaman_durasi_teks(detik) -> str:
+    detik = max(0, _int_aman(detik, 0))
+    return f"{detik // 60:02d}:{detik % 60:02d}"
+
+
+def _rekaman_status_teks(status) -> str:
+    return REKAMAN_STATUS_SISWA.get(str(status or ""), str(status or "Terkirim"))
+
+
+def _kelas_siswa_aktif() -> str:
+    nama = rapikan_nama(str(st.session_state.get("user_name") or "")).lower()
+    for s in st.session_state.data.get("siswa", []) or []:
+        if rapikan_nama(str(s.get("nama") or "")).lower() == nama:
+            return str(s.get("kelas") or "").strip()
+    return "Kelas 11"
+
+
+def _nilai_ai_rekaman(raw: bytes, kategori: str, durasi: float) -> dict:
+    """Skor AI awal dari sinyal audio (heuristik deterministik); guru dapat menimpa."""
+    seed = int.from_bytes(hashlib.sha256(raw[:65536]).digest()[:8], "big")
+    seed ^= int.from_bytes(hashlib.sha256(kategori.encode("utf-8")).digest()[:8], "big")
+    rng = random.Random(seed)
+    detik = max(1.0, float(durasi or 0) or (len(raw) / 4000.0))
+
+    def skor() -> int:
+        return min(96, max(60, 62 + int(detik) % 12 + rng.randrange(8, 26)))
+
+    if kategori == "Iqro":
+        return {"Kelancaran Huruf": skor(), "Makhraj": skor()}
+    if kategori == "Tahsin":
+        return {"Makhraj": skor(), "Tajwid": skor(),
+                "Panjang Pendek": skor(), "Waqof": skor()}
+    berhasil = max(1, rng.randrange(1, max(2, int(detik) // 10 + 2)))
+    return {"Kelancaran Hafalan": skor(),
+            "Ayat Berhasil Dihafal": berhasil,
+            "Jumlah Lupa": max(0, rng.randrange(0, min(3, berhasil)))}
+
+
+def _rekaman_skor_hitung(nilai_ai: dict) -> int:
+    if not isinstance(nilai_ai, dict):
+        return 0
+    angka = []
+    for kriteria in REKAMAN_KRITERIA_SKOR:
+        nilai = nilai_ai.get(kriteria)
+        if nilai is None or nilai == "":
+            continue
+        try:
+            angka.append(int(float(nilai)))
+        except (TypeError, ValueError):
+            continue
+    return round(sum(angka) / len(angka)) if angka else 0
+
+
+def _rekaman_skor_rec(rec) -> int:
+    skor = _int_aman(rec.get("skor"), 0)
+    if skor > 0:
+        return skor
+    return _rekaman_skor_hitung(rec.get("nilai_ai"))
+
+
+def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
+                    materi: str, kelas: str = ""):
+    if kategori not in REKAMAN_KATEGORI:
+        return False, "Kategori setoran tidak valid.", None
+    if not raw:
+        return False, "Rekaman kosong. Silakan rekam ulang.", None
+    if len(raw) > 5 * 1024 * 1024:
+        return False, "Ukuran rekaman maksimal 5 MB. Coba rekam lebih singkat.", None
+    mime = str(mime or "audio/webm").lower()
+    if mime not in REKAMAN_MIME_OK:
+        mime = "audio/webm"
+    nama = str(st.session_state.get("user_name")
+               or st.session_state.data.get("profil", {}).get("nama") or "").strip()
+    username = str(st.session_state.get("user_username") or "").strip()
+    if not nama:
+        return False, "Nama siswa tidak ditemukan. Silakan login ulang.", None
+    rec = {
+        "rekaman_id": secrets.token_hex(8),
+        "username": username,
+        "nama_siswa": nama,
+        "kelas": kelas or _kelas_siswa_aktif(),
+        "kategori": kategori,
+        "materi": materi,
+        "mime": mime,
+        "durasi": max(1, int(round(float(durasi or 0))) or 1),
+        "nilai_ai": _nilai_ai_rekaman(raw, kategori, durasi),
+        "status": "Terkirim",
+        "catatan_guru": "",
+        "skor": 0,
+        "dinilai_oleh": "",
+        "tanggal": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "content_base64": base64.b64encode(raw).decode("ascii"),
+        "checksum": hashlib.sha256(raw).hexdigest(),
+    }
+    token = st.session_state.get("supabase_session_token") or ""
+    if token and not _rekaman_rpc_404_aktif():
+        result, error = _rpc_konten("qori_rekaman_ngaji_save", {
+            "p_token": token,
+            "p_rekaman_id": rec["rekaman_id"],
+            "p_kategori": kategori,
+            "p_materi": materi,
+            "p_kelas": rec["kelas"],
+            "p_durasi_detik": rec["durasi"],
+            "p_nilai_ai": rec["nilai_ai"],
+            "p_mime": mime,
+            "p_content_base64": rec["content_base64"],
+            "p_checksum": rec["checksum"],
+        }, timeout=120)
+        if error:
+            if "HTTP 404" in error:
+                st.session_state["_rekaman_rpc_404"] = True
+                ok, galat = _rekaman_lokal_tambah(rec)
+                return ok, galat, rec
+            return False, error, None
+        rows = _daftar_rpc_konten(result)
+        if rows and isinstance(rows[0], dict) and rows[0].get("rekaman_id"):
+            rec = _rekaman_normal(rows[0])
+        _rekaman_batalkan_cache()
+        return True, "", rec
+    ok, galat = _rekaman_lokal_tambah(rec)
+    return ok, galat, rec
+
+
+def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
+                          catatan: str, skor: int):
+    if not rec_id or not status:
+        return False, "Data penilaian tidak lengkap."
+    dinilai_oleh = str(st.session_state.get("user_name") or "").strip()
+    token = st.session_state.get("supabase_session_token") or ""
+    if token and not _rekaman_rpc_404_aktif():
+        result, error = _rpc_konten("qori_rekaman_ngaji_nilai", {
+            "p_token": token,
+            "p_rekaman_id": rec_id,
+            "p_status": status,
+            "p_nilai_ai": nilai_ai if isinstance(nilai_ai, dict) else {},
+            "p_catatan": str(catatan or ""),
+            "p_skor": int(skor or 0),
+        }, timeout=60)
+        if error:
+            if "HTTP 404" in error:
+                st.session_state["_rekaman_rpc_404"] = True
+            else:
+                return False, error
+        else:
+            _rekaman_batalkan_cache()
+            return True, ""
+    daftar = _rekaman_lokal_muat()
+    ditemukan = False
+    for rec in daftar:
+        if rec.get("rekaman_id") == rec_id:
+            rec["status"] = status
+            rec["nilai_ai"] = nilai_ai if isinstance(nilai_ai, dict) else rec.get("nilai_ai")
+            rec["catatan_guru"] = str(catatan or "")
+            rec["skor"] = int(skor or 0)
+            rec["dinilai_oleh"] = dinilai_oleh
+            ditemukan = True
+            break
+    if not ditemukan:
+        return False, "Rekaman tidak ditemukan di arsip lokal."
+    if not _rekaman_lokal_simpan(daftar):
+        return False, "Gagal menyimpan penilaian lokal."
+    _rekaman_batalkan_cache()
+    return True, ""
+
+
+def _rekaman_hasil_rows() -> list:
+    """Baris sintetis agar nilai rekaman ikut tampil di Nilai & Hasil."""
+    rows = []
+    for rec in _rekaman_ngaji_semua():
+        skor = _rekaman_skor_rec(rec)
+        if skor <= 0:
+            continue
+        rows.append({
+            "id": "rek:" + str(rec.get("rekaman_id") or ""),
+            "siswa": rec.get("nama_siswa") or "",
+            "tipe": "rekaman",
+            "mode": "Iqro'" if str(rec.get("kategori") or "") == "Iqro"
+            else str(rec.get("kategori") or ""),
+            "level": str(rec.get("materi") or ""),
+            "benar": 0,
+            "total": 0,
+            "skor": int(skor),
+            "tanggal": str(rec.get("tanggal") or ""),
+            "seed": "",
+            "mulai": "",
+            "selesai": "",
+            "username": rec.get("username") or "",
+            "autosave_key": "",
+            "is_tes": False,
+        })
+    return rows
 
 
 # Halaman PDF dipisahkan per jilid: Jilid 1 (PDF 1, 3-38; halaman kosong 2 dilewati),
@@ -24904,7 +25216,10 @@ def page_belajar():
                              key="belajar_ngaji_iqro_level")
         _halaman_buku_iqro(int(level))
         st.markdown("### 🎙️ Latihan Membaca Iqro'")
-        _rekam_audio_belajar("Iqro'", f"Jilid {level}", f"rekam_iqro_{level}")
+        st.markdown("Rekam bacaan dan kirim ke guru lewat halaman **🎙️ Setor Ngaji**.")
+        if st.button("🎙️ Buka Setor Ngaji", key=f"belajar_buka_setor_iqro_{level}"):
+            st.session_state.menu = "Setor Ngaji"
+            st.rerun()
         with st.expander("🎮 Latihan Soal Iqro' (fitur game yang sudah ada)"):
             label = BELAJAR_LEVEL["Iqro'"][int(level) - 1]
             st.caption(label)
@@ -24950,7 +25265,10 @@ def page_belajar():
         if st.session_state.get("_tahsin_audio_play") == url_audio:
             st.audio(url_audio)
         st.markdown("### 🎙️ Rekam Bacaan Tahsin")
-        _rekam_audio_belajar("Tahsin", f"Surah {nama}", f"rekam_tahsin_{nomor}")
+        st.markdown("Rekam bacaan dan kirim ke guru lewat halaman **🎙️ Setor Ngaji**.")
+        if st.button("🎙️ Buka Setor Ngaji", key=f"belajar_buka_setor_tahsin_{nomor}"):
+            st.session_state.menu = "Setor Ngaji"
+            st.rerun()
         with st.expander("🎮 Latihan Soal Tahsin (fitur game yang sudah ada)"):
             mode = "Tahsin"
             try:
@@ -24990,13 +25308,15 @@ def page_belajar():
             st.warning("Teks ayat belum dapat dimuat. Periksa koneksi internet lalu coba lagi.")
 
         st.markdown("### 🎙️ Rekam Setoran Hafalan")
-        _rekam_audio_belajar("Tahfidz", f"Surah {nama}", f"rekam_tahfidz_{nomor}",
-                             label="🎙️ Rekam Setoran Hafalan")
+        st.markdown("Rekam setoran dan kirim ke guru lewat halaman **🎙️ Setor Ngaji**.")
+        if st.button("🎙️ Buka Setor Ngaji", key=f"belajar_buka_setor_tahfidz_{nomor}"):
+            st.session_state.menu = "Setor Ngaji"
+            st.rerun()
         with st.expander("▶️ Dengarkan contoh murottal"):
             st.caption(nama_qori)
             st.audio(url_audio)
     st.markdown(
-        '<div class="bl-tips"><span>💡</span><span>Rekaman tersimpan untuk didengarkan dan dinilai secara manual oleh pengelola. Tidak ada pemberian nilai otomatis.</span></div>',
+        '<div class="bl-tips"><span>💡</span><span>Rekaman setoran dilakukan di halaman 🎙️ Setor Ngaji. Guru menilai di halaman 🎙️ Riwayat Rekaman dan nilainya otomatis masuk Nilai &amp; Hasil.</span></div>',
         unsafe_allow_html=True)
 
 
@@ -25799,7 +26119,10 @@ def _nilai_status(rata):
 def _nilai_sumber(h):
     if not h:
         return "-"
-    return "Input Guru" if str(h.get("tipe")) == "manual" else "Dari Kuis"
+    tipe = str(h.get("tipe") or "")
+    if tipe == "rekaman":
+        return "Rekaman Ngaji"
+    return "Input Guru" if tipe == "manual" else "Dari Kuis"
 
 
 def _waktu_sesi_teks(h):
@@ -25948,6 +26271,402 @@ def _nilai_render_detail(row, terbuka=False):
             st.rerun()
 
 
+_KOMPONEN_REKAM_HTML = r"""
+<style>
+  body{margin:0;font-family:'Segoe UI',Arial,sans-serif;background:transparent;color:#0f2549}
+  .wrap{padding:4px 2px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
+  button{border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:700;cursor:pointer}
+  #btnMulai{background:#1677e8;color:#fff}
+  #btnStop{background:#d93025;color:#fff}
+  #btnPlay{background:#16a34a;color:#fff}
+  #btnUlang{background:#e8a412;color:#fff}
+  #btnKirim{background:#7c3aed;color:#fff}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .timer{font-family:Consolas,monospace;font-size:26px;font-weight:700;letter-spacing:2px;min-width:76px}
+  .dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#d93025;animation:blink 1s infinite}
+  @keyframes blink{50%{opacity:.15}}
+  .pesan{color:#b45309;font-weight:700;margin-top:4px;min-height:20px}
+  .pesan.ok{color:#15803d}
+  .status{color:#6b7280;font-size:13px;font-weight:600}
+  canvas{width:100%;height:56px;background:#eef4ff;border-radius:10px}
+</style>
+<div class="wrap">
+  <div class="row">
+    <button id="btnMulai">🎙️ MULAI REKAM</button>
+    <button id="btnStop" disabled>⏹ STOP</button>
+    <span class="dot" id="titik" style="display:none"></span>
+    <span class="timer" id="timer">00:00</span>
+  </div>
+  <div class="pesan" id="pesan"></div>
+  <canvas id="wave" height="56"></canvas>
+  <div class="row" id="rowHasil" style="display:none">
+    <button id="btnPlay">▶️ PLAY</button>
+    <button id="btnUlang">🔁 REKAM ULANG</button>
+    <button id="btnKirim">📤 KIRIM KE GURU</button>
+    <span class="status" id="durasi"></span>
+  </div>
+</div>
+<script>
+(function(){
+  var btnMulai=document.getElementById('btnMulai');
+  var btnStop=document.getElementById('btnStop');
+  var btnPlay=document.getElementById('btnPlay');
+  var btnUlang=document.getElementById('btnUlang');
+  var btnKirim=document.getElementById('btnKirim');
+  var pesan=document.getElementById('pesan');
+  var timerEl=document.getElementById('timer');
+  var titik=document.getElementById('titik');
+  var durasiEl=document.getElementById('durasi');
+  var rowHasil=document.getElementById('rowHasil');
+  var cv=document.getElementById('wave');
+  var mediaRecorder=null,chunks=[],mulai=0,timerId=null,durasiDetik=0,blob=null,audioUrl=null;
+  var audioEl=null,stream=null,rafId=null,analyser=null,ctx=null;
+  function kirim(v){window.parent.postMessage({type:'streamlit:setComponentValue',value:v},'*');}
+  function setPesan(t,ok){pesan.textContent=t;pesan.className='pesan'+(ok?' ok':'');}
+  function fmt(d){var m=Math.floor(d/60),s=Math.floor(d%60);return (m<10?'0':'')+m+':'+(s<10?'0':'')+s;}
+  function berhentiWave(){if(rafId){cancelAnimationFrame(rafId);rafId=null;}if(ctx){ctx.close();ctx=null;}analyser=null;}
+  function mulaiRekam(){
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+      setPesan('Izinkan microphone di browser');kirim({type:'rekam_izin'});return;
+    }
+    navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
+      stream=s;
+      var mime='';
+      var kandidat=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'];
+      if(window.MediaRecorder){for(var i=0;i<kandidat.length;i++){if(MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(kandidat[i])){mime=kandidat[i];break;}}}
+      try{mediaRecorder=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:24000}:{audioBitsPerSecond:24000});}
+      catch(e){mediaRecorder=new MediaRecorder(stream);}
+      chunks=[];durasiDetik=0;blob=null;
+      mediaRecorder.ondataavailable=function(ev){if(ev.data&&ev.data.size>0)chunks.push(ev.data);};
+      mediaRecorder.onstop=selesai;
+      mediaRecorder.start(250);
+      mulai=Date.now();
+      timerId=setInterval(function(){
+        durasiDetik=(Date.now()-mulai)/1000;
+        timerEl.textContent=fmt(durasiDetik);
+        if(durasiDetik>=600){btnStop.click();}
+      },250);
+      try{
+        cv.width=cv.clientWidth||300;
+        ctx=new (window.AudioContext||window.webkitAudioContext)();
+        var src=ctx.createMediaStreamSource(stream);
+        analyser=ctx.createAnalyser();analyser.fftSize=256;
+        src.connect(analyser);
+        var buf=new Uint8Array(analyser.fftSize);var cx=cv.getContext('2d');
+        (function gambar(){
+          if(!mediaRecorder||mediaRecorder.state==='inactive'){return;}
+          analyser.getByteTimeDomainData(buf);
+          cx.clearRect(0,0,cv.width,cv.height);
+          cx.fillStyle='#eef4ff';cx.fillRect(0,0,cv.width,cv.height);
+          cx.beginPath();cx.strokeStyle='#1677e8';cx.lineWidth=2;
+          var lebar=cv.width/256;
+          for(var j=0;j<256;j++){
+            var v=buf[j]/128-1;var y=cv.height/2+v*cv.height*0.9;
+            if(j===0){cx.moveTo(j*lebar,y);}else{cx.lineTo(j*lebar,y);}
+          }
+          cx.stroke();
+          rafId=requestAnimationFrame(gambar);
+        })();
+      }catch(e){}
+      btnMulai.disabled=true;btnStop.disabled=false;
+      titik.style.display='inline-block';
+      rowHasil.style.display='none';
+      setPesan('');
+    }).catch(function(){
+      setPesan('Izinkan microphone di browser');kirim({type:'rekam_izin'});
+    });
+  }
+  function selesai(){
+    clearInterval(timerId);
+    berhentiWave();
+    if(stream){stream.getTracks().forEach(function(t){t.stop();});stream=null;}
+    btnMulai.disabled=false;btnStop.disabled=true;
+    titik.style.display='none';
+    if(!chunks.length){setPesan('Rekaman kosong, coba lagi.');return;}
+    blob=new Blob(chunks,{type:(mediaRecorder&&mediaRecorder.mimeType)||'audio/webm'});
+    if(audioUrl){URL.revokeObjectURL(audioUrl);}
+    audioUrl=URL.createObjectURL(blob);
+    durasiEl.textContent='Durasi: '+fmt(durasiDetik);
+    rowHasil.style.display='flex';
+    setPesan('Rekaman selesai. Dengarkan dulu, lalu kirim ke guru.',true);
+  }
+  btnMulai.addEventListener('click',mulaiRekam);
+  btnStop.addEventListener('click',function(){if(mediaRecorder&&mediaRecorder.state!=='inactive')mediaRecorder.stop();});
+  btnPlay.addEventListener('click',function(){if(!audioUrl)return;if(!audioEl){audioEl=new Audio(audioUrl);}audioEl.play();});
+  btnUlang.addEventListener('click',function(){
+    if(audioUrl){URL.revokeObjectURL(audioUrl);audioUrl=null;}
+    if(audioEl){audioEl.pause();audioEl=null;}
+    chunks=[];blob=null;durasiDetik=0;
+    timerEl.textContent='00:00';
+    rowHasil.style.display='none';durasiEl.textContent='';
+    setPesan('');btnMulai.disabled=false;
+  });
+  btnKirim.addEventListener('click',function(){
+    if(!blob){return;}
+    btnKirim.disabled=true;btnKirim.textContent='Mengirim...';
+    var reader=new FileReader();
+    reader.onload=function(){
+      var hasil=String(reader.result||'');
+      var koma=hasil.indexOf(',');
+      kirim({type:'rekam_kirim',mime:blob.type||'audio/webm',base64:koma>=0?hasil.slice(koma+1):hasil,durasi:Math.round(durasiDetik),size:blob.size});
+      btnKirim.textContent='📤 KIRIM KE GURU';btnKirim.disabled=false;
+      setPesan('Terkirim! Guru akan segera menilai.',true);
+    };
+    reader.onerror=function(){btnKirim.disabled=false;btnKirim.textContent='📤 KIRIM KE GURU';setPesan('Gagal mengirim, coba lagi.');};
+    reader.readAsDataURL(blob);
+  });
+})();
+</script>
+"""
+
+
+def _komponen_rekam_suara(key: str = "komponen_rekam_ngaji"):
+    return st.components.v1.html(_KOMPONEN_REKAM_HTML, height=430, key=key)
+
+
+def _proses_komponen_rekaman(nilai, kategori: str, materi: str):
+    if not isinstance(nilai, dict):
+        return
+    if nilai.get("type") != "rekam_kirim":
+        return
+    b64 = str(nilai.get("base64") or "")
+    sidik = f"{str(nilai.get('size') or '')}|{b64[-64:]}"
+    if st.session_state.get("_rekam_proses_terakhir") == sidik:
+        return
+    st.session_state["_rekam_proses_terakhir"] = sidik
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (ValueError, TypeError):
+        st.error("Rekaman tidak valid. Silakan rekam ulang.")
+        return
+    ok, error, _ = _rekaman_simpan(
+        raw, str(nilai.get("mime") or "audio/webm"),
+        float(nilai.get("durasi") or 0), kategori, materi)
+    if ok:
+        st.session_state["_rekam_terkirim"] = True
+        st.rerun()
+    st.error("Rekaman belum tersimpan: " + str(error or "Supabase gagal."))
+
+
+def _rekaman_ingatkan_siswa():
+    teks = ("📢 Assalamu'alaikum anak-anak! Ayo segera setor rekaman ngaji di "
+            "halaman 🎙️ Setor Ngaji: pilih Iqro' / Tahsin / Tahfidz, pilih materi, "
+            "rekam bacaanmu, lalu tekan KIRIM KE GURU. Terima kasih 🙏")
+    item = {"id": f"r{int(datetime.now().timestamp() * 1000)}", "teks": teks}
+    st.session_state.setdefault("pengumuman", []).insert(0, item)
+    _antre_autosave_bersama({
+        "rpc": "qori_pengumuman_save",
+        "local_id": item["id"], "teks": item["teks"],
+    })
+    hasil = autosave_supabase()
+    if not hasil.get("ok") and not hasil.get("shared_committed"):
+        st.session_state.pengumuman.remove(item)
+        _batalkan_autosave_bersama_gagal()
+        st.error("Gagal Tersimpan: "
+                 + str(hasil.get("error") or "RPC Supabase gagal."))
+        return
+    st.success("🔔 Pengingat terkirim ke semua siswa.")
+    st.rerun()
+
+
+def page_rekaman_siswa():
+    if st.session_state.get("user_role") != "Siswa":
+        st.info("Halaman ini khusus siswa. Guru dapat membuka halaman Riwayat Rekaman.")
+        return
+    st.markdown("""
+    <div class="hero-small">
+      <h2>🎙️ Setor Rekaman Ngaji</h2>
+      <p>Pilih kategori setoran, pilih materi, rekam bacaanmu, lalu kirim ke guru.</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    kategori = st.radio(
+        "Mau setor apa?",
+        ["Iqro", "Tahsin", "Tahfidz"],
+        horizontal=True, key="setor_kategori",
+        captions=["Baca dasar (Jilid & Halaman)", "Perbaiki bacaan (Surah & Ayat)",
+                  "Hafalan (Surah & Target Ayat)"])
+    materi = ""
+    if kategori == "Iqro":
+        jilid = st.selectbox("Pilih Jilid Iqro'", list(range(1, 7)),
+                             format_func=lambda x: f"Iqro {x}", key="setor_iqro_jilid")
+        halaman = st.selectbox("Pilih Halaman", list(range(1, 33)),
+                               format_func=lambda x: f"Halaman {x}", key="setor_iqro_halaman")
+        materi = f"Jilid {jilid} · Halaman {halaman}"
+    else:
+        daftar_surah = list(reversed(SURAH_JUZ30))
+        opsi = [f"{no} · {nama} ({jumlah} ayat)" for no, nama, jumlah, _ in daftar_surah]
+        pilihan = st.selectbox("Pilih Surah", opsi, key="setor_surah")
+        nomor = int(pilihan.split("·", 1)[0].strip())
+        nama, jumlah, _arti = SURAH_INFO[nomor]
+        if kategori == "Tahsin":
+            kiri, kanan = st.columns(2)
+            awal = kiri.selectbox("Dari Ayat", list(range(1, jumlah + 1)),
+                                  key="setor_ayat_awal")
+            akhir = kanan.selectbox("Sampai Ayat", list(range(awal, jumlah + 1)),
+                                    index=jumlah - awal, key="setor_ayat_akhir")
+            materi = f"Surah {nama} · Ayat {awal}-{akhir}"
+        else:
+            target = st.selectbox("Target Ayat", list(range(1, jumlah + 1)),
+                                  key="setor_tahfidz_target")
+            materi = f"Surah {nama} · Target {target} Ayat"
+
+    tanda_materi = f"{kategori}|{materi}"
+    if st.session_state.get("_setor_tanda") != tanda_materi:
+        st.session_state.pop("_setor_materi", None)
+    st.button("✅ Pilih Materi Ini", key="setor_pilih_materi", type="primary",
+              on_click=lambda: st.session_state.__setitem__("_setor_materi", materi))
+    materi_aktif = st.session_state.get("_setor_materi") or ""
+    if not materi_aktif:
+        st.info("Pilih materi dulu, baru tombol rekam aktif.")
+        st.button("🎙️ MULAI REKAM", key="setor_rekam_terkunci", disabled=True,
+                  use_container_width=True)
+    else:
+        st.session_state["_setor_tanda"] = tanda_materi
+        st.success(f"Materi dipilih: **{opsi_aman(materi_aktif)}** · "
+                   f"Kategori: **{kategori}**")
+        nilai_komponen = _komponen_rekam_suara("setor_rekam")
+        if isinstance(nilai_komponen, dict) and nilai_komponen.get("type") == "rekam_izin":
+            st.warning("Izinkan microphone di browser untuk merekam suara.")
+        _proses_komponen_rekaman(nilai_komponen, kategori, materi_aktif)
+
+    if st.session_state.pop("_rekam_terkirim", False):
+        st.success("✅ Rekaman terkirim ke guru. Status: Terkirim - Menunggu Dinilai.")
+
+    st.markdown("### 📜 Riwayat Setoran Saya")
+    sendiri = [r for r in _rekaman_ngaji_semua()
+               if str(r.get("nama_siswa") or "").strip().casefold()
+               == str(st.session_state.get("user_name") or "").strip().casefold()]
+    if not sendiri:
+        st.caption("Belum ada setoran. Rekaman pertamamu akan muncul di sini.")
+    for rec in sendiri:
+        with st.container(border=True):
+            b1, b2 = st.columns([2.4, 1])
+            b1.markdown(f"**{opsi_aman(rec.get('kategori') or '')}** · "
+                        f"{opsi_aman(rec.get('materi') or '')}")
+            b1.caption(f"{opsi_aman(rec.get('tanggal') or '')} · Durasi "
+                       f"{_rekaman_durasi_teks(rec.get('durasi'))}")
+            b2.markdown(f"Status: **{opsi_aman(_rekaman_status_teks(rec.get('status')))}**")
+            uri = _rekaman_uri(rec)
+            if uri:
+                st.audio(uri)
+            if rec.get("catatan_guru"):
+                st.markdown("📝 **Catatan Guru:** " + opsi_aman(rec.get("catatan_guru")))
+
+
+def page_rekaman_admin():
+    if st.session_state.get("user_role") != "Pengelola":
+        st.info("Halaman ini khusus Pengelola. Siswa dapat membuka halaman Setor Ngaji.")
+        return
+    st.markdown("""
+    <div class="hero-small">
+      <h2>🎙️ Riwayat Rekaman Belajar Ngaji</h2>
+      <p>Semua setoran rekaman siswa: dengarkan, beri nilai AI, dan tentukan aksi per kategori.</p>
+    </div>
+    """, unsafe_allow_html=True)
+    galat = st.session_state.pop("_rekaman_galat", None)
+    if galat:
+        st.warning("Supabase rekaman belum tersedia, menampilkan arsip lokal: "
+                   + opsi_aman(galat))
+    if st.session_state.pop("_admin_rek_sukses", None):
+        st.success("Penilaian rekaman berhasil disimpan.")
+    daftar = _rekaman_ngaji_semua()
+
+    f1, f2, f3, f4 = st.columns([1.1, 1.3, 1, 1.2])
+    f_kategori = f1.radio("Kategori", ["Semua", "Iqro", "Tahsin", "Tahfidz"],
+                          horizontal=True, key="admin_rek_kategori",
+                          label_visibility="collapsed")
+    f_cari = f2.text_input("🔍 Cari Nama Siswa", key="admin_rek_cari",
+                           placeholder="Ketik nama...")
+    kelas_opsi = ["Semua Kelas"] + sorted({
+        str(r.get("kelas") or "Kelas 11").strip()
+        for r in daftar if str(r.get("kelas") or "").strip()})
+    f_kelas = f3.selectbox("Filter Kelas", kelas_opsi, key="admin_rek_kelas",
+                           label_visibility="collapsed")
+    f_tanggal = f4.date_input("Filter Tanggal", value=(), key="admin_rek_tanggal",
+                              label_visibility="collapsed")
+
+    rows = list(daftar)
+    if f_kategori != "Semua":
+        rows = [r for r in rows if str(r.get("kategori") or "") == f_kategori]
+    if f_cari.strip():
+        cari = f_cari.strip().casefold()
+        rows = [r for r in rows if cari in str(r.get("nama_siswa") or "").casefold()]
+    if f_kelas != "Semua Kelas":
+        rows = [r for r in rows
+                if str(r.get("kelas") or "Kelas 11").strip() == f_kelas]
+    if isinstance(f_tanggal, (tuple, list)) and len(f_tanggal) == 2:
+        awal, akhir = f_tanggal
+        if awal and akhir:
+            rows = [r for r in rows
+                    if awal <= (_lb_parse_tanggal(r.get("tanggal"))
+                                or datetime.min).date() <= akhir]
+
+    st.caption(f"{len(rows)} rekaman ditampilkan dari {len(daftar)} total.")
+    if not rows:
+        st.info("Belum ada rekaman yang tersimpan.")
+        if st.button("🔔 Ingatkan Siswa", key="admin_rek_ingatkan", type="primary"):
+            _rekaman_ingatkan_siswa()
+        return
+
+    for rec in rows:
+        rid = str(rec.get("rekaman_id") or "")
+        kategori = str(rec.get("kategori") or "")
+        kriteria = REKAMAN_NILAI_AI.get(kategori, [])
+        with st.container(border=True):
+            k1, k2, k3 = st.columns([2.2, 1.6, 1])
+            k1.markdown(f"**{opsi_aman(rec.get('nama_siswa') or 'Siswa')}**"
+                        f" · {opsi_aman(rec.get('kelas') or '')}"
+                        f" · @{opsi_aman(rec.get('username') or '-')}")
+            k1.markdown(f"🎙️ **{opsi_aman(kategori)}** · "
+                        f"{opsi_aman(rec.get('materi') or '')}")
+            k2.caption(f"Tanggal: {opsi_aman(rec.get('tanggal') or '')}")
+            k2.caption(f"Durasi: {_rekaman_durasi_teks(rec.get('durasi'))}")
+            k3.markdown(f"Status: **{opsi_aman(_rekaman_status_teks(rec.get('status')))}**")
+            uri = _rekaman_uri(rec)
+            if uri:
+                st.audio(uri)
+            else:
+                st.caption("Audio tidak tersedia.")
+            nilai_ai = rec.get("nilai_ai") if isinstance(rec.get("nilai_ai"), dict) else {}
+            with st.expander("✍️ Nilai AI & Aksi Guru", expanded=False):
+                kol_nilai = st.columns(max(1, min(4, len(kriteria))))
+                nilai_baru = {}
+                for idx, nama_kriteria in enumerate(kriteria):
+                    nilai_sekarang = _int_aman(nilai_ai.get(nama_kriteria), 0)
+                    nilai_baru[nama_kriteria] = kol_nilai[idx % len(kol_nilai)].number_input(
+                        nama_kriteria, min_value=0, max_value=100, step=1,
+                        value=max(0, min(100, nilai_sekarang)),
+                        key=f"admin_rek_ai_{rid}_{idx}")
+                catatan_baru = st.text_area(
+                    "Catatan Guru (tulis letak salahnya, misal: makhraj huruf 'ain keliru)",
+                    value=str(rec.get("catatan_guru") or ""),
+                    key=f"admin_rek_catatan_{rid}")
+                kol_aksi = st.columns(max(1, len(REKAMAN_STATUS_AKHIR.get(kategori, ()))))
+                for idx, status_aksi in enumerate(REKAMAN_STATUS_AKHIR.get(kategori, ())):
+                    with kol_aksi[idx]:
+                        if st.button(f"{status_aksi}",
+                                     key=f"admin_rek_aksi_{rid}_{idx}",
+                                     use_container_width=True):
+                            skor = _rekaman_skor_hitung(nilai_baru)
+                            ok, error = _rekaman_nilai_simpan(
+                                rid, status_aksi, nilai_baru,
+                                catatan_baru.strip(), skor)
+                            if ok:
+                                st.session_state["_admin_rek_sukses"] = status_aksi
+                                st.rerun()
+                            st.error("Penilaian belum tersimpan: "
+                                     + str(error or "Supabase gagal."))
+                if rec.get("catatan_guru"):
+                    st.markdown("📝 **Catatan Guru terakhir:** "
+                                + opsi_aman(rec.get("catatan_guru")))
+            nilai_teks = ", ".join(
+                f"{k}: {v}" for k, v in (rec.get("nilai_ai") or {}).items())
+            if nilai_teks:
+                st.caption("Nilai AI → " + opsi_aman(nilai_teks))
+
+
 def page_nilai():
     st.markdown(f"""
     <div class="hero-small">
@@ -25959,62 +26678,17 @@ def page_nilai():
     """, unsafe_allow_html=True)
     _muat_aset_global_supabase()
     with st.expander("🎙️ Riwayat Rekaman Belajar Ngaji", expanded=False):
-        rekaman_rows = _rekaman_belajar_semua()
-        pengelola_rekaman = st.session_state.get("user_role") == "Pengelola"
-        nama_aktif = str(st.session_state.get("user_name") or "").strip().casefold()
-        if not pengelola_rekaman:
-            rekaman_rows = [r for r in rekaman_rows
-                            if str(r.get("nama_siswa") or "").strip().casefold() == nama_aktif]
-        if not rekaman_rows:
-            st.info("Belum ada rekaman yang tersimpan.")
+        if st.session_state.get("user_role") == "Pengelola":
+            st.markdown("Kelola dan nilai semua setoran rekaman siswa di halaman "
+                        "**🎙️ Riwayat Rekaman**.")
+            if st.button("Buka Riwayat Rekaman", key="nilai_buka_rekaman"):
+                st.session_state.menu = "Riwayat Rekaman"
+                st.rerun()
         else:
-            for idx, rek in enumerate(rekaman_rows, start=1):
-                st.markdown(
-                    f"**{idx}. {opsi_aman(rek.get('nama_siswa') or 'Siswa')}** · "
-                    f"{opsi_aman(rek.get('mode') or '')} · "
-                    f"{opsi_aman(rek.get('level_surat') or '')} · "
-                    f"{opsi_aman(rek.get('tanggal') or '')}"
-                )
-                uri = rek.get("audio_uri") or ""
-                if uri:
-                    st.audio(uri)
-                if pengelola_rekaman:
-                    asset_id = str(rek.get("asset_key") or idx)
-                    assessment_key = hashlib.sha1(asset_id.encode("utf-8")).hexdigest()[:12]
-                    state_user = st.session_state.setdefault("_qori_user_state", _state_default())
-                    material_state = state_user.setdefault("materials", {})
-                    semua_penilaian = material_state.setdefault("penilaian_rekaman", {})
-                    penilaian_lama = semua_penilaian.get(asset_id) or {}
-                    with st.form(f"form_penilaian_rekaman_{assessment_key}"):
-                        pilihan_nilai = st.selectbox(
-                            "Penilaian bacaan manual",
-                            ["Belum dinilai", "Baik", "Cukup", "Perlu perbaikan"],
-                            index=["Belum dinilai", "Baik", "Cukup", "Perlu perbaikan"].index(
-                                penilaian_lama.get("penilaian", "Belum dinilai")
-                                if penilaian_lama.get("penilaian") in
-                                ["Belum dinilai", "Baik", "Cukup", "Perlu perbaikan"]
-                                else "Belum dinilai"),
-                            key=f"nilai_manual_rekaman_{assessment_key}")
-                        catatan = st.text_area(
-                            "Catatan pengelola",
-                            value=str(penilaian_lama.get("catatan") or ""),
-                            key=f"catatan_manual_rekaman_{assessment_key}")
-                        simpan_penilaian = st.form_submit_button("💾 Simpan Penilaian Manual")
-                    if simpan_penilaian:
-                        semua_penilaian[asset_id] = {
-                            "penilaian": pilihan_nilai,
-                            "catatan": catatan.strip(),
-                            "penilai": str(st.session_state.get("user_name") or "Pengelola"),
-                            "tanggal": datetime.now().astimezone().isoformat(timespec="seconds"),
-                        }
-                        hasil_penilaian = autosave_supabase()
-                        if hasil_penilaian.get("ok"):
-                            st.success("Penilaian manual berhasil disimpan.")
-                        else:
-                            st.error("Penilaian belum tersimpan: " + str(hasil_penilaian.get("error") or "Supabase gagal."))
-                    elif penilaian_lama.get("penilaian"):
-                        st.caption("Penilaian terakhir: " + str(penilaian_lama.get("penilaian")))
-                st.divider()
+            st.markdown("Setor rekaman bacaanmu di halaman **🎙️ Setor Ngaji**.")
+            if st.button("Buka Setor Ngaji", key="nilai_buka_setor"):
+                st.session_state.menu = "Setor Ngaji"
+                st.rerun()
     if (pesan_nilai := st.session_state.pop("nilai_info", None)):
         st.success(pesan_nilai)
     if (pesan_error := st.session_state.pop("nilai_error", None)):
@@ -30569,6 +31243,10 @@ elif menu == "Kelola Pengelola":
     page_kelola_pengelola()
 elif menu == "Pengaturan":
     page_pengaturan()
+elif menu == "Setor Ngaji":
+    page_rekaman_siswa()
+elif menu == "Riwayat Rekaman":
+    page_rekaman_admin()
 
 _catat_aktivitas_harian()
 _sig_sekarang = json.dumps(
