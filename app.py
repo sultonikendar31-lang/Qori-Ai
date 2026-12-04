@@ -1099,42 +1099,333 @@ def qori_terpilih() -> str:
 _CSS_TEMA = ""
 if tema == "Gelap":
     _CSS_TEMA = """<style>
+    /* ===== SISTEM WARNA GLOBAL: override variabel tema ke mode gelap ===== */
+    :root {
+      --text-color:#FAFAFA !important; --bg-color:#0E1117 !important;
+      --input-bg:#262730 !important; --input-text:#FAFAFA !important;
+      --panel-bg:#1A1D24 !important; --border-color:#2D3343 !important;
+      --heading-color:#FAFAFA !important; --muted-text:#9FB0CC !important;
+      --ink:#FAFAFA !important;
+      /* Variabel tema bawaan Streamlit ikut digelapkan */
+      --background-color:#0E1117 !important;
+      --secondary-background-color:#1A1D24 !important;
+      --primary-color:#1A5276 !important;
+    }
     html, body, .stApp, [data-testid="stApp"], [data-testid="stAppViewContainer"],
     [data-testid="stAppViewBlockContainer"], [data-testid="stMain"],
     [data-testid="stMainBlockContainer"], .main, .block-container {
-      background-color:#0E1117 !important; color:#FAFAFA !important;
+      background-color:var(--bg-color) !important; color:var(--text-color) !important;
     }
     html { color-scheme: dark; }
     [data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child,
     [data-testid="stSidebarContent"] { background-color:#1A1D29 !important; }
     [data-testid="stSidebar"] * { color:#FAFAFA !important; }
-    .stButton>button { background-color:#262730 !important; color:#FAFAFA !important;
-      border-color:#3A4152 !important; }
-    .stButton>button p, .stButton>button span { color:#FAFAFA !important; }
-    .stSelectbox div[data-baseweb="select"]>div, .stTextInput input,
-    .stTextArea textarea, .stNumberInput input, .stTimeInput input,
-    .stChatInput textarea, [data-testid="stChatInput"] textarea {
-      background-color:#262730 !important; color:#FAFAFA !important;
+
+    /* ===== TOMBOL GLOBAL: state NORMAL = BIRU #1A5276 + teks PUTIH bold ===== */
+    [data-testid="stApp"] [data-testid^="stBaseButton"],
+    [data-testid="stApp"] .stButton>button,
+    [data-testid="stApp"] [data-testid="stPopoverButton"],
+    [data-testid="stApp"] [data-testid="stFileUploaderDropzone"] button,
+    [data-testid="stApp"] [data-testid="stFormSubmitButton"] button,
+    [data-testid="stApp"] [data-testid="stDataFrame"] button,
+    [data-testid="stApp"] [data-testid="stDownloadButton"] button {
+      background-color:#1A5276 !important; color:#FFFFFF !important;
+      border:1px solid #2E86C1 !important; font-weight:700 !important;
+    }
+    [data-testid="stApp"] [data-testid^="stBaseButton"] p,
+    [data-testid="stApp"] [data-testid^="stBaseButton"] span,
+    [data-testid="stApp"] .stButton>button p,
+    [data-testid="stApp"] .stButton>button span,
+    [data-testid="stApp"] [data-testid="stPopoverButton"] p,
+    [data-testid="stApp"] [data-testid="stPopoverButton"] span,
+    [data-testid="stApp"] [data-testid="stFileUploaderDropzone"] button p,
+    [data-testid="stApp"] [data-testid="stFileUploaderDropzone"] button span,
+    [data-testid="stApp"] [data-testid="stDataFrame"] button span {
+      color:#FFFFFF !important; font-weight:700 !important;
+    }
+    [data-testid="stApp"] [data-testid^="stBaseButton"]:hover,
+    [data-testid="stApp"] .stButton>button:hover,
+    [data-testid="stApp"] [data-testid="stPopoverButton"]:hover,
+    [data-testid="stApp"] [data-testid="stFileUploaderDropzone"] button:hover,
+    [data-testid="stApp"] [data-testid="stFormSubmitButton"] button:hover {
+      background-color:#21618C !important; border-color:#3498DB !important;
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid^="stBaseButton"]:active,
+    [data-testid="stApp"] .stButton>button:active,
+    [data-testid="stApp"] [data-testid="stPopoverButton"]:active {
+      background-color:#16425E !important; border-color:#2E86C1 !important;
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid^="stBaseButton"]:focus-visible,
+    [data-testid="stApp"] .stButton>button:focus-visible {
+      outline:2px solid #5DADE2 !important; outline-offset:2px !important;
+    }
+    /* Sidebar: tombol tetap transparan sesuai desain asli */
+    [data-testid="stSidebar"] .stButton button {
+      background:transparent !important; color:#FFFFFF !important;
+      border:0 !important; font-weight:600 !important;
+    }
+    [data-testid="stSidebar"] .stButton button:hover { background:#1b67bd !important; }
+    [data-testid="stSidebar"] .stButton button p,
+    [data-testid="stSidebar"] .stButton button span { color:#FFFFFF !important; }
+
+    /* Tombol chip pilihan: mode belajar, fitur dashboard, pertanyaan cepat AI */
+    [data-testid="stApp"] .st-key-mode_iqro [data-testid='stButton'] button,
+    [data-testid="stApp"] .st-key-mode_tahsin [data-testid='stButton'] button,
+    [data-testid="stApp"] .st-key-mode_tahfidz [data-testid='stButton'] button,
+    [data-testid="stApp"] .st-key-fitur_btn_ai button,
+    [data-testid="stApp"] .st-key-fitur_btn_game button,
+    [data-testid="stApp"] .st-key-fitur_btn_ujian button,
+    [data-testid="stApp"] .st-key-fitur_btn_nilai button,
+    [data-testid="stApp"] .st-key-fitur_btn_quran button,
+    [data-testid="stApp"] [class*="st-key-ai_saran"] button {
+      background-color:#262730 !important; border:1px solid #3A4152 !important;
+      color:#FFFFFF !important; font-weight:600 !important;
+    }
+    [data-testid="stApp"] .st-key-mode_iqro [data-testid='stButton'] button p,
+    [data-testid="stApp"] .st-key-mode_tahsin [data-testid='stButton'] button p,
+    [data-testid="stApp"] .st-key-mode_tahfidz [data-testid='stButton'] button p,
+    [data-testid="stApp"] .st-key-fitur_btn_ai button p,
+    [data-testid="stApp"] .st-key-fitur_btn_game button p,
+    [data-testid="stApp"] .st-key-fitur_btn_ujian button p,
+    [data-testid="stApp"] .st-key-fitur_btn_nilai button p,
+    [data-testid="stApp"] .st-key-fitur_btn_quran button p,
+    [data-testid="stApp"] [class*="st-key-ai_saran"] button p {
+      color:#FFFFFF !important; font-weight:600 !important;
+    }
+    [data-testid="stApp"] [class*="st-key-ai_saran"] button:hover,
+    [data-testid="stApp"] [class*="st-key-ai_saran"] button:focus,
+    [data-testid="stApp"] [class*="st-key-ai_saran"] button:active,
+    [data-testid="stApp"] .st-key-mode_iqro [data-testid='stButton'] button:hover,
+    [data-testid="stApp"] .st-key-mode_tahsin [data-testid='stButton'] button:hover,
+    [data-testid="stApp"] .st-key-mode_tahfidz [data-testid='stButton'] button:hover {
+      background-color:#1A5276 !important; border-color:#2E86C1 !important;
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] .st-key-fitur_btn_game button p::before,
+    [data-testid="stApp"] .st-key-fitur_btn_ujian button p::before,
+    [data-testid="stApp"] .st-key-fitur_btn_nilai button p::before,
+    [data-testid="stApp"] .st-key-fitur_btn_quran button p::before,
+    [data-testid="stApp"] .st-key-fitur_btn_ai button p::before {
+      background-color:#2D3343 !important;
+    }
+
+    /* Tombol HAPUS / RESET: MERAH + teks PUTIH bold, state NORMAL */
+    [data-testid="stApp"] .st-key-kelola_hapus_btn button,
+    [data-testid="stApp"] .st-key-btn_hapus_contoh button,
+    [data-testid="stApp"] .st-key-dash_hapus_contoh button,
+    [data-testid="stApp"] .st-key-ai_hapus_semua button,
+    [data-testid="stApp"] .st-key-btn_reset_nilai button,
+    [data-testid="stApp"] .st-key-btn_reset_ya button,
+    [data-testid="stApp"] .st-key-hapus_foto_pengaturan button,
+    [data-testid="stApp"] [class*="st-key-hapus_notif"] button {
+      background-color:#C0392B !important; color:#FFFFFF !important;
+      border:1px solid #E74C3C !important; font-weight:700 !important;
+    }
+    [data-testid="stApp"] .st-key-kelola_hapus_btn button p,
+    [data-testid="stApp"] .st-key-btn_hapus_contoh button p,
+    [data-testid="stApp"] .st-key-dash_hapus_contoh button p,
+    [data-testid="stApp"] .st-key-ai_hapus_semua button p,
+    [data-testid="stApp"] .st-key-btn_reset_nilai button p,
+    [data-testid="stApp"] .st-key-btn_reset_ya button p,
+    [data-testid="stApp"] .st-key-hapus_foto_pengaturan button p,
+    [data-testid="stApp"] [class*="st-key-hapus_notif"] button p {
+      color:#FFFFFF !important; font-weight:700 !important;
+    }
+    [data-testid="stApp"] .st-key-kelola_hapus_btn button:hover,
+    [data-testid="stApp"] .st-key-btn_hapus_contoh button:hover,
+    [data-testid="stApp"] .st-key-dash_hapus_contoh button:hover,
+    [data-testid="stApp"] .st-key-ai_hapus_semua button:hover,
+    [data-testid="stApp"] .st-key-btn_reset_nilai button:hover,
+    [data-testid="stApp"] .st-key-btn_reset_ya button:hover,
+    [data-testid="stApp"] .st-key-hapus_foto_pengaturan button:hover,
+    [data-testid="stApp"] [class*="st-key-hapus_notif"] button:hover {
+      background-color:#A93226 !important; border-color:#F1948A !important;
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] .st-key-kelola_hapus_btn button:active,
+    [data-testid="stApp"] .st-key-btn_hapus_contoh button:active,
+    [data-testid="stApp"] .st-key-dash_hapus_contoh button:active,
+    [data-testid="stApp"] .st-key-ai_hapus_semua button:active,
+    [data-testid="stApp"] .st-key-btn_reset_nilai button:active,
+    [data-testid="stApp"] .st-key-btn_reset_ya button:active,
+    [data-testid="stApp"] .st-key-hapus_foto_pengaturan button:active,
+    [data-testid="stApp"] [class*="st-key-hapus_notif"] button:active {
+      background-color:#7B241C !important;
+    }
+
+    /* Radio / checkbox / toggle: gelap + teks putih, terpilih BIRU */
+    [data-testid="stApp"] [role="radio"],
+    [data-testid="stApp"] [role="checkbox"] {
+      background-color:#262730 !important; color:#FFFFFF !important;
+      border:1px solid #3A4152 !important;
+    }
+    [data-testid="stApp"] [role="radio"]:hover,
+    [data-testid="stApp"] [role="checkbox"]:hover { background-color:#2B3245 !important; }
+    [data-testid="stApp"] [role="radio"][aria-checked="true"],
+    [data-testid="stApp"] [role="checkbox"][aria-checked="true"] {
+      background-color:#1A5276 !important; border-color:#2E86C1 !important;
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [role="radio"] p,
+    [data-testid="stApp"] [role="radio"] span { color:#FFFFFF !important; }
+    [data-testid="stApp"] [role="switch"] { background-color:#3A4152 !important; }
+    [data-testid="stApp"] [role="switch"][aria-checked="true"] {
+      background-color:#1A5276 !important;
+    }
+
+    /* Alert (success/info/warning/error) + toast: gelap, teks putih */
+    [data-testid="stApp"] [data-testid="stAlertContainer"],
+    [data-testid="stApp"] [data-testid="stAlert"] {
+      background-color:#262730 !important; color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stAlertContainer"] p,
+    [data-testid="stApp"] [data-testid="stAlertContainer"] span,
+    [data-testid="stApp"] [data-testid="stAlertContainer"] b,
+    [data-testid="stApp"] [data-testid="stAlertContainer"] strong,
+    [data-testid="stApp"] [data-testid="stAlert"] p,
+    [data-testid="stApp"] [data-testid="stAlert"] span {
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stToast"],
+    [data-testid="stApp"] [data-testid="stToastContainer"] {
+      background-color:#262730 !important; color:#FFFFFF !important;
+    }
+
+    /* Input tanggal & jam: kotak gelap, teks putih, placeholder abu */
+    [data-testid="stApp"] [data-testid="stDateInput"],
+    [data-testid="stApp"] [data-testid="stDateInputField"],
+    [data-testid="stApp"] [data-testid="stTimeInput"],
+    [data-testid="stApp"] [data-testid="stTimeInputTimeDisplay"],
+    [data-testid="stApp"] [data-testid="stDateInputFieldsScroller"] {
+      background-color:#262730 !important;
+    }
+    [data-testid="stApp"] [data-testid="stTimeInput"] button,
+    [data-testid="stApp"] [data-testid="stDateInput"] button,
+    [data-testid="stApp"] [data-testid="stNumberInput"] button,
+    [data-testid="stApp"] [data-testid="stTextInputRootElement"] button {
+      background-color:transparent !important; color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stMain"] button[aria-label] {
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stDateInput"] [role="spinbutton"],
+    [data-testid="stApp"] [data-testid="stTimeInput"] [role="spinbutton"] {
+      color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-placeholder="true"] { color:#AAAAAA !important; }
+    [data-testid="stApp"] [data-testid="stNumberInputContainer"] {
+      background-color:#262730 !important;
+    }
+    [data-testid="stApp"] [data-testid="stTextAreaRootElement"] {
+      background-color:#262730 !important; border-color:#3A4152 !important;
+    }
+    [data-testid="stApp"] [data-testid="stChatInput"] > div {
+      background-color:#262730 !important; border-color:#3A4152 !important;
+    }
+    [data-testid="stApp"] [data-testid="stSlider"] input[type="range"] {
+      background-color:#3A4152 !important; accent-color:#1A5276 !important;
+    }
+    [data-testid="stApp"] [data-testid="stElementToolbarButtonContainer"] {
+      background-color:transparent !important;
+    }
+
+    /* Input & Selectbox: legacy BaseWeb + Streamlit 1.67 React Aria */
+    .stSelectbox div[data-baseweb="select"]>div,
+    [data-testid="stSelectbox"] .react-aria-ComboBox > div,
+    .stTextInput input, [data-testid="stTextInput"] input,
+    input[data-testid="stTextInputField"],
+    [data-testid="stTextInputRootElement"] input,
+    .stTextArea textarea, [data-testid="stTextArea"] textarea,
+    .stNumberInput input, [data-testid="stNumberInput"] input,
+    .stTimeInput input, [data-testid="stTimeInput"] input,
+    .stDateInput input, [data-testid="stDateInput"] input,
+    .stChatInput textarea, [data-testid="stChatInput"] textarea,
+    [data-testid="stFileUploaderDropzone"] {
+      background-color:var(--input-bg) !important; color:var(--input-text) !important;
+      border-color:#3A4152 !important;
+    }
+    [data-testid="stSelectbox"] input[role="combobox"],
+    [data-testid="stSelectbox"] [role="combobox"] {
+      color:var(--input-text) !important; background-color:transparent !important;
+    }
+    [data-testid="stSelectbox"] input[role="combobox"]::placeholder,
+    input::placeholder, textarea::placeholder { color:#AAAAAA !important; }
+    [data-testid="stTextInputRootElement"],
+    [data-testid="stNumberInputRootElement"] {
+      background-color:#262730 !important; border-color:#3A4152 !important;
+    }
+    [data-testid="stWidgetLabel"] p, [data-testid="stWidgetLabel"] span {
+      color:var(--text-color) !important;
+    }
+    [data-testid="stMetricValue"] { color:var(--text-color) !important; }
+    [data-testid="stMetricLabel"] { color:var(--muted-text) !important; }
+    [data-testid="stChatMessage"] p, [data-testid="stChatMessage"] span {
+      color:var(--text-color) !important;
     }
     [data-baseweb="popover"], [data-baseweb="popover"] div, [role="listbox"] {
-      background-color:#1A1D29 !important;
+      background-color:#1A1D24 !important;
     }
-    [role="option"] { background-color:#1A1D29 !important; color:#FAFAFA !important; }
+    [role="option"] { background-color:#1A1D24 !important; color:#FAFAFA !important; }
     [role="option"]:hover, [role="option"][aria-selected="true"] {
       background-color:#2B3245 !important;
     }
-    h1, h2, h3, h4, h5, h6, p, span, label, li, small, strong {
-      color:#FAFAFA !important;
+    [data-testid="stApp"] [data-testid="stPopoverBody"] {
+      background-color:#1A1D24 !important; color:#FFFFFF !important;
     }
+
+    /* Teks global putih + caption abu */
+    h1, h2, h3, h4, h5, h6, p, span, label, li, small, strong, b, i, em, u,
+    td, th, dt, dd, summary {
+      color:var(--text-color) !important;
+    }
+    [data-testid="stApp"] [data-testid="stCaptionContainer"] p {
+      color:#9FB0CC !important;
+    }
+
+    /* Kartu netral halaman Belajar & ayat Al-Qur'an */
+    .bl-desc, .bl-grid .cell, .bl-score .cell, .bl-tips,
+    .qori-belajar-ayat-kartu, .qori-belajar-ayat-nomor {
+      background-color:var(--panel-bg) !important; border-color:var(--border-color) !important;
+    }
+    .bl-desc .mode, .bl-grid .cell b, .bl-grid .cell p, .bl-score .cell span,
+    .bl-tips, .act-time { color:var(--muted-text) !important; }
+    .bl-score .cell b { color:var(--text-color) !important; }
+    .act-body { color:var(--text-color) !important; }
+    .qori-belajar-ayat-arab { color:#FAFAFA !important; }
+    .qori-belajar-ayat-terjemahan { color:#E6EAF2 !important; }
+    .qori-belajar-ayat-nomor { color:var(--text-color) !important; }
+    .bl-contoh, .bl-warn, .bl-ok { border-color:#3A4152 !important; }
     .panel, .quiz-card, .meta-card, .materi-box, .stat, .stChatMessage,
     .st-key-panel_board, .st-key-panel_fitur, div[data-testid="stMetric"],
     [data-testid="stExpander"] details, [data-testid="stExpander"] summary,
     [data-testid="stExpander"], .st-key-login_card {
-      background-color:#1A1D29 !important; border-color:#2D3343 !important;
+      background-color:#1A1D24 !important; border-color:#2D3343 !important;
+    }
+    [data-testid="stApp"] .st-key-panel_board,
+    [data-testid="stApp"] .st-key-panel_fitur,
+    [data-testid="stApp"] .st-key-login_card {
+      background-color:#1A1D24 !important;
     }
     .chip, .pill { background-color:#23304a !important; color:#c9dcff !important; }
     .track { background-color:#2D3343 !important; }
     .ayah, .rank, .activity, .feature { border-color:#2D3343 !important; }
+    .rank.me { background-color:#23304a !important; }
+    .rank-badge, .rank-badge.r1, .rank-badge.r2, .rank-badge.r3 {
+      background-color:#2D3343 !important; color:#FAFAFA !important;
+    }
+    .topbar p { color:#9FB0CC !important; }
+    /* Podium Leaderboard: kartu digelapkan, aksen medal tetap lewat border */
+    .lb-pcard, .lb-pcard.first, .lb-pcard.silver, .lb-pcard.bronze {
+      background:linear-gradient(180deg,#222839,#1A1D24) !important;
+      color:#FAFAFA !important;
+    }
+    .lb-pcard.first { border-color:#8a6d1f !important; }
+    .lb-pcard.silver { border-color:#6b7a92 !important; }
+    .lb-pcard.bronze { border-color:#8a5a33 !important; }
+    .lb-pava { background:#1A1D24 !important; border-color:#2D3343 !important; color:#9FB0CC !important; }
+    .lb-pbadge { background:#ffffff1a !important; color:#FAFAFA !important; }
     .hero-chip { background-color:#ffffff1a !important; }
     .hero, .hero-small, .result-hero { box-shadow:none !important; }
     .quiz-arab, .ayah-arab, .mini-kata, .mini-glyph, .mini-label,
@@ -1142,33 +1433,67 @@ if tema == "Gelap":
     .ayah-terjemah, .ayah-latin, .materi-box, .small-muted, .quiz-note,
     .activity, .rank-name, .rank-score { color:#E6EAF2 !important; }
     .mini-glyph, .mini-kata, .mini-opsi {
-      background-color:#1A1D29 !important; border-color:#2D3343 !important;
+      background-color:#1A1D24 !important; border-color:#2D3343 !important;
     }
     .ayah-no { background-color:#23304a !important; color:#bfd7ff !important; }
     .mode-btn, .icon-btn, .profile, .mini-kartu.buka {
-      background-color:#1A1D29 !important; border-color:#2D3343 !important;
+      background-color:#1A1D24 !important; border-color:#2D3343 !important;
       color:#FAFAFA !important;
     }
-    .st-key-mode_iqro [data-testid='stButton'] button,
-    .st-key-mode_tahsin [data-testid='stButton'] button,
-    .st-key-mode_tahfidz [data-testid='stButton'] button,
-    .st-key-fitur_btn_ai button {
-      background-color:#262730 !important; border-color:#3A4152 !important;
-      color:#FAFAFA !important;
+
+    /* Kotak inline bergaya terang dipaksa gelap + teks putih.
+       React menormalisasi hex inline menjadi rgb() di DOM, jadi kedua bentuk ditangkap. */
+    [style*="background:#fff"], [style*="background:#ffffff"],
+    [style*="background: #fff"], [style*="background:#fff7e6"],
+    [style*="background:#eef6ff"], [style*="background:#E0E7FF"],
+    [style*="background:#fff4cc"], [style*="background:#dcfce7"],
+    [style*="background:#fee2e2"], [style*="background:#e5e7eb"],
+    [style*="background: rgb(255, 255, 255)"],
+    [style*="background: rgb(248, 248, 247)"],
+    [style*="background: rgb(255, 247, 230)"],
+    [style*="background: rgb(238, 246, 255)"],
+    [style*="background: rgb(224, 231, 255)"],
+    [style*="background: rgb(255, 244, 204)"],
+    [style*="background: rgb(220, 252, 231)"],
+    [style*="background: rgb(254, 226, 226)"],
+    [style*="background: rgb(229, 231, 235)"],
+    [style*="color: rgb(92, 68, 0)"] {
+      background-color:#1A1D24 !important; color:#FFFFFF !important;
     }
-    .st-key-mode_iqro [data-testid='stButton'] button p,
-    .st-key-mode_tahsin [data-testid='stButton'] button p,
-    .st-key-mode_tahfidz [data-testid='stButton'] button p,
-    .st-key-fitur_btn_ai button p { color:#FAFAFA !important; }
-    [style*="background:#fff"], [style*="background:#ffffff"] {
-      background-color:#1A1D29 !important; border-color:#2D3343 !important;
+    [style*="background:#fff4cc"], [style*="background:#dcfce7"],
+    [style*="background:#fee2e2"], [style*="background:#e5e7eb"],
+    [style*="background: rgb(255, 244, 204)"],
+    [style*="background: rgb(220, 252, 231)"],
+    [style*="background: rgb(254, 226, 226)"],
+    [style*="background: rgb(229, 231, 235)"] {
+      background-color:#262730 !important;
     }
-    [data-testid="stDataFrame"], [data-testid="stTable"] {
-      background-color:#1A1D29 !important;
+
+    /* Dataframe (canvas glide grid), tabel & grafik native */
+    [data-testid="stApp"] [data-testid="stDataFrame"],
+    [data-testid="stApp"] [data-testid="stTable"] {
+      background-color:#1A1D24 !important;
     }
-    [data-testid="stAlert"] { background-color:#262730 !important; }
-    div[data-testid="stTabs"] button { color:#C9D4E6 !important; }
-    div[data-testid="stTabs"] button[aria-selected="true"] { color:#FFFFFF !important; }
+    [data-testid="stApp"] [data-testid="stDataFrame"] canvas {
+      filter: invert(0.9) hue-rotate(180deg);
+    }
+    [data-testid="stApp"] [data-testid="stTable"] th {
+      background-color:#1A5276 !important; color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stTable"] td {
+      background-color:#262730 !important; color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stNativeChart"] {
+      background-color:#1A1D24 !important; border-radius:12px !important;
+    }
+    [data-testid="stApp"] [data-testid="stNativeChart"] canvas {
+      filter: invert(0.9) hue-rotate(180deg);
+    }
+    [data-testid="stApp"] [data-testid="stNativeChart"] svg text { fill:#FFFFFF !important; }
+    [data-testid="stApp"] div[data-testid="stTabs"] button { color:#C9D4E6 !important; }
+    [data-testid="stApp"] div[data-testid="stTabs"] button[aria-selected="true"] {
+      color:#FFFFFF !important;
+    }
     </style>"""
 if BAHASA_ARAB:
     _CSS_TEMA += """<style>
@@ -1187,11 +1512,15 @@ st.markdown("""
 :root {
   --navy:#092653; --blue:#1677e8; --ink:#102448; --muted:#61718d;
   --green:#08a979; --purple:#843fe0;
+  /* ===== SISTEM WARNA GLOBAL (nilai terang; di-override saat Tema=Gelap) ===== */
+  --bg-color:#E9EDF2; --input-bg:#ffffff;
+  --input-text:#102448; --panel-bg:#ffffff; --border-color:#dbe4f0;
+  --heading-color:#102448; --muted-text:#61718d;
 }
 html, body, [class*="css"] { font-family:'Poppins',sans-serif; }
 h1, h2, h3, h4, h5, h6, .brand h1, .welcome h2, .section-title, .panel h3, .mode-card h3,
 .hero h1, .hero-small h2, .result-title, .welcome p, .activity, .rank { font-family:'Poppins',sans-serif !important; }
-.stApp { background:#E9EDF2; color:var(--ink); }
+.stApp { background:var(--bg-color); color:var(--text-color); }
 .block-container { padding-top:4.6rem; padding-bottom:2rem; max-width:1600px; }
 [data-testid="stSidebar"] { background:linear-gradient(180deg,#08234d,#10396d); }
 [data-testid="stSidebar"] * { color:#fff !important; }
@@ -1206,8 +1535,8 @@ h1, h2, h3, h4, h5, h6, .brand h1, .welcome h2, .section-title, .panel h3, .mode
 .brand p { font-size:11px; color:#d5e5ff; margin:0; }
 .side-note { margin-top:50px; padding:14px; border-radius:14px; background:#ffffff14; color:#d9e8ff; font-size:12px; }
 .welcome { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }
-.welcome h2 { margin:0; font-size:25px; font-weight:800; color:#102448; }
-.welcome p { margin:2px 0 0; color:#5d7194; font-size:13px; }
+.welcome h2 { margin:0; font-size:25px; font-weight:800; color:var(--heading-color); }
+.welcome p { margin:2px 0 0; color:var(--muted-text); font-size:13px; }
 .pill { background:#e1edff; color:#1459ae; border-radius:30px; padding:9px 15px; font-weight:600; font-size:12px; text-align:center; }
 .hero {
   border-radius:23px; padding:28px 34px; min-height:225px; color:white;
@@ -1222,7 +1551,7 @@ h1, h2, h3, h4, h5, h6, .brand h1, .welcome h2, .section-title, .panel h3, .mode
 .hero-tags { display:flex; flex-wrap:wrap; gap:9px; }
 .hero-tag { border:1px solid #b5d8ff8a; background:#ffffff12; padding:8px 14px; border-radius:30px; font-size:12px; font-weight:600; }
 .hero-art { position:absolute; right:5%; bottom:20px; font-size:100px; opacity:.95; filter:drop-shadow(0 10px 12px #0005); }
-.section-title { font-size:18px; font-weight:800; color:#102448; margin:18px 0 10px; }
+.section-title { font-size:18px; font-weight:800; color:var(--heading-color); margin:18px 0 10px; }
 .mode-card { border-radius:18px; padding:19px 20px; color:white; min-height:150px; box-shadow:0 8px 20px #153b6b20; }
 .mode-card h3 { margin:0 0 5px; font-size:20px; font-weight:800; }
 .mode-card p { font-size:12px; line-height:1.5; margin:0 0 13px; opacity:.95; }
@@ -1231,15 +1560,15 @@ h1, h2, h3, h4, h5, h6, .brand h1, .welcome h2, .section-title, .panel h3, .mode
 .tahsin { background:linear-gradient(120deg,#1677e8,#0752a8); }
 .tahfidz { background:linear-gradient(120deg,#9b4ce9,#6428c5); }
 .panel { background:#ffffffd9; border:1px solid #e4ecfa; border-radius:18px; padding:17px 18px; box-shadow:0 7px 22px #163c7010; min-height:190px; }
-.panel h3 { margin:0 0 13px; font-size:16px; font-weight:800; color:#102448; }
+.panel h3 { margin:0 0 13px; font-size:16px; font-weight:800; color:var(--heading-color); }
 .progress-row { margin:12px 0; }
 .progress-head { display:flex; justify-content:space-between; font-size:12px; font-weight:700; margin-bottom:5px; }
 .track { background:#e4ebf7; height:10px; border-radius:20px; overflow:hidden; }
 .fill { height:10px; border-radius:20px; }
 .stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:9px; }
 .stat { background:#edf5ff; border-radius:13px; padding:12px; }
-.stat strong { display:block; font-size:22px; color:#102448; }
-.stat span { font-size:11px; color:#5d7194; font-weight:600; }
+.stat strong { display:block; font-size:22px; color:var(--heading-color); }
+.stat span { font-size:11px; color:var(--muted-text); font-weight:600; }
 .rank { display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid #edf1f8; padding:7px 0; font-size:12px; font-weight:600; }
 .rank:last-child { border:0; }
 .rank .who { display:flex; gap:9px; align-items:center; }
@@ -1250,10 +1579,10 @@ h1, h2, h3, h4, h5, h6, .brand h1, .welcome h2, .section-title, .panel h3, .mode
 .feature:last-child { border:0; }
 .feature b { display:block; font-size:12px; margin-top:5px; }
 .feature span { font-size:25px; }
-.feature small { color:#7383a0; font-size:10px; }
+.feature small { color:var(--muted-text); font-size:10px; }
 .activity { font-size:11px; padding:9px 0; border-bottom:1px solid #edf1f8; color:#243b60; }
 .activity:last-child { border:0; }
-.small-muted { color:#7383a0; font-size:11px; }
+.small-muted { color:var(--muted-text); font-size:11px; }
 div[data-testid="stMetric"] { background:#f0f6ff; border-radius:13px; padding:10px; }
 div[data-testid="stMetric"] label { color:#607492; }
 .stButton button[kind="primary"] { border-radius:10px; background:linear-gradient(120deg,#1677e8,#0f5fc4); border:0; }
@@ -1266,7 +1595,7 @@ div[data-testid="stMetric"] label { color:#607492; }
 .chip.green { background:#e3f8f0; color:#067a55; }
 .chip.purple { background:#f1e9fe; color:#6a2bc0; }
 .quiz-card { background:#fff; border:1px solid #e2ebf9; border-radius:20px; padding:22px 26px; box-shadow:0 10px 26px #163c7012; margin-bottom:14px; }
-.quiz-prompt { font-size:16px; font-weight:700; color:#102448; line-height:1.6; }
+.quiz-prompt { font-size:16px; font-weight:700; color:var(--heading-color); line-height:1.6; }
 .quiz-arab { font-family:'Amiri',serif; font-size:36px; direction:rtl; text-align:right; line-height:1.95; color:#0c2d5f; margin:12px 0 2px; }
 .arab { direction:rtl; text-align:right; unicode-bidi:embed; }
 .lvl-badge { display:inline-block; border-radius:20px; padding:6px 14px; font-size:13px;
@@ -1275,7 +1604,7 @@ div[data-testid="stMetric"] label { color:#607492; }
 .lvl-2 { background:#fff6dc; color:#8a6100; border-color:#e7b32b; }
 .lvl-3 { background:#fdeaea; color:#a42328; border-color:#e5484d; }
 [class*="st-key-radio_"] label p:dir(rtl) { direction:rtl; text-align:right; }
-.quiz-note { font-size:11px; color:#7383a0; }
+.quiz-note { font-size:11px; color:var(--muted-text); }
 .result-hero { background:radial-gradient(circle at 85% 20%,#1d75b9 0,#103d75 35%,#092653 78%); border-radius:22px; padding:28px 30px; color:#fff; text-align:center; box-shadow:0 12px 28px #0b326326; }
 .result-score { font-size:62px; font-weight:800; line-height:1; margin:10px 0 4px; }
 .result-score span { font-size:22px; opacity:.7; }
@@ -1286,7 +1615,7 @@ div[data-testid="stMetric"] label { color:#607492; }
 .ayah:last-child { border:0; }
 .ayah-arab { font-family:'Amiri',serif; font-size:30px; direction:rtl; text-align:right; line-height:2; color:#0d2f5e; margin:8px 0 2px; }
 .ayah-terjemah { font-size:13px; color:#3c5170; margin:4px 0 0; }
-.ayah-latin { font-size:11px; color:#7383a0; font-style:italic; margin-top:4px; }
+.ayah-latin { font-size:11px; color:var(--muted-text); font-style:italic; margin-top:4px; }
 .ayah-no { display:inline-flex; width:28px; height:28px; border-radius:50%; background:#e6f0ff; color:#1359ae; font-size:12px; font-weight:700; align-items:center; justify-content:center; }
 .meta-card { background:#fff; border:1px solid #e4ecfa; border-radius:18px; padding:16px 18px; box-shadow:0 7px 22px #163c7010; }
 .materi-box { background:#f7faff; border:1px solid #e4ecfa; border-radius:12px; padding:12px 14px; font-size:13px; color:#31486b; }
@@ -1306,7 +1635,7 @@ st.markdown("""
 /* ===== Layout 2026 ===== */
 .block-container { padding-top:2.2rem; padding-bottom:1.6rem;
   padding-left:1rem; padding-right:1rem; max-width:100%; }
-.stApp { background:#E9EDF2; }
+.stApp { background:var(--bg-color); }
 /* Header disembunyikan isinya, tapi tetap hidup agar tombol buka sidebar tampil */
 header[data-testid="stHeader"] { display:block !important; background:transparent !important;
   height:auto !important; min-height:0 !important; pointer-events:none !important; }
@@ -1389,7 +1718,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 
 /* ---- Topbar ---- */
 .topbar { display:flex; align-items:center; justify-content:space-between; gap:18px; margin:0 2px 16px; }
-.topbar h1 { font-size:26px; font-weight:800; color:#0f2549; margin:0; line-height:1.25; }
+.topbar h1 { font-size:26px; font-weight:800; color:var(--heading-color); margin:0; line-height:1.25; }
 .topbar p { margin:3px 0 0; font-size:13px; color:#2f6fd0; font-weight:500; }
 .topbar-right { display:flex; align-items:center; gap:14px; flex:none; }
 .icon-btn { width:42px; height:42px; border-radius:50%; background:#fff; display:flex;
@@ -1404,7 +1733,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .profile .avatar { width:34px; height:34px; border-radius:50%; display:flex; align-items:center;
   justify-content:center; color:#fff; background:linear-gradient(135deg,#5aa9f5,#0b4fa8); }
 .profile .avatar svg { width:19px; height:19px; }
-.profile .chev { font-size:11px; color:#5d7194; }
+.profile .chev { font-size:11px; color:var(--muted-text); }
 
 /* ---- Hero ---- */
 .hero { position:relative; border-radius:22px; min-height:330px; padding:32px 40px;
@@ -1438,7 +1767,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .mode-card > * { position:relative; z-index:1; }
 .mode-card h3 { font-size:22px; margin:0 0 6px; font-weight:800; color:#fff; }
 .mode-card p { font-size:12.5px; line-height:1.55; margin:0 0 16px; max-width:300px; color:#eaf4ff; }
-.mode-btn { display:inline-flex; align-items:center; gap:8px; background:#fff; color:#0f3a6b;
+.mode-btn { display:inline-flex; align-items:center; gap:8px; background:#fff; color:var(--heading-color);
   font-size:12.5px; font-weight:700; padding:9px 20px; border-radius:24px;
   box-shadow:0 6px 14px #0003; }
 .mode-card:hover .mode-btn { background:#f2f8ff; }
@@ -1447,7 +1776,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .panel { background:#fff; border:1px solid #e6eefb; border-radius:16px; padding:18px 20px;
   box-shadow:0 8px 22px #163c700f; height:100%; }
 .panel-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
-.panel-head h3 { margin:0; font-size:15.5px; font-weight:800; color:#102448;
+.panel-head h3 { margin:0; font-size:15.5px; font-weight:800; color:var(--heading-color);
   display:flex; align-items:center; gap:8px; }
 .panel-link { font-size:12px; font-weight:700; color:#1677e8; text-decoration:none !important; }
 .panel-link:hover { text-decoration:underline !important; }
@@ -1458,15 +1787,15 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .p-top { display:flex; justify-content:space-between; align-items:baseline;
   font-size:12px; font-weight:700; color:#1d3557; margin-bottom:6px; }
 .p-top .lvl { font-style:normal; font-weight:600; color:#93a3bd; margin-left:8px; }
-.p-top .pct { color:#7383a0; }
+.p-top .pct { color:var(--muted-text); }
 .stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
 .stat { border-radius:14px; padding:12px 14px; border:1px solid #eef3fb;
   display:flex; flex-direction:column; gap:7px; }
 .stat-ico { width:34px; height:34px; border-radius:10px; background:#fff; display:flex;
   align-items:center; justify-content:center; font-size:16px; box-shadow:0 3px 8px #163c700f; }
-.stat span { font-size:11px; font-weight:600; color:#61718d; }
-.stat strong { font-size:22px; line-height:1; color:#102448; font-weight:800; }
-.stat strong small { font-size:11px; font-weight:600; color:#61718d; margin-left:3px; }
+.stat span { font-size:11px; font-weight:600; color:var(--muted-text); }
+.stat strong { font-size:22px; line-height:1; color:var(--heading-color); font-weight:800; }
+.stat strong small { font-size:11px; font-weight:600; color:var(--muted-text); margin-left:3px; }
 .rank { display:flex; align-items:center; gap:10px; padding:7px 8px; border-radius:12px; }
 .rank.me { background:#e8f2ff; }
 .rank-badge { width:22px; height:22px; border-radius:50%; display:flex; align-items:center;
@@ -1479,7 +1808,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
   justify-content:center; font-size:10.5px; font-weight:700; color:#fff; flex:none; }
 .rank-name { flex:1; font-size:12.5px; font-weight:600; color:#1d3557;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.rank-score { font-size:12.5px; font-weight:800; color:#0f2549; }
+.rank-score { font-size:12.5px; font-weight:800; color:var(--heading-color); }
 
 /* ---- Features & activities ---- */
 .feature-grid { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; }
@@ -1488,8 +1817,8 @@ button[data-testid="collapsedControl"] { display:flex !important;
   width:1px; background:#e8eef9; }
 .f-ico { width:46px; height:46px; border-radius:50%; display:flex; align-items:center;
   justify-content:center; margin:0 auto 8px; font-size:21px; }
-.feature b { display:block; font-size:12px; color:#102448; }
-.feature small { display:block; font-size:10px; color:#7383a0; margin-top:2px; line-height:1.35; }
+.feature b { display:block; font-size:12px; color:var(--heading-color); }
+.feature small { display:block; font-size:10px; color:var(--muted-text); margin-top:2px; line-height:1.35; }
 
 /* ---- Feature cards as real buttons ---- */
 .st-key-panel_fitur { background:#fff; border:1px solid #e6eefb; border-radius:16px;
@@ -1510,7 +1839,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .st-key-fitur_btn_game button p, .st-key-fitur_btn_ujian button p,
 .st-key-fitur_btn_nilai button p, .st-key-fitur_btn_quran button p,
 .st-key-fitur_btn_ai button p { display:flex; flex-direction:column; align-items:center;
-  font-size:12px !important; font-weight:700 !important; color:#102448 !important;
+  font-size:12px !important; font-weight:700 !important; color:var(--heading-color) !important;
   line-height:1.3; margin:0; }
 .st-key-fitur_btn_game button p::before, .st-key-fitur_btn_ujian button p::before,
 .st-key-fitur_btn_nilai button p::before, .st-key-fitur_btn_quran button p::before,
@@ -1518,7 +1847,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
   display:flex; align-items:center; justify-content:center; font-size:19px; margin:0 auto 7px; }
 .st-key-fitur_btn_game button p::after, .st-key-fitur_btn_ujian button p::after,
 .st-key-fitur_btn_nilai button p::after, .st-key-fitur_btn_quran button p::after,
-.st-key-fitur_btn_ai button p::after { font-size:10px; font-weight:500; color:#7383a0;
+.st-key-fitur_btn_ai button p::after { font-size:10px; font-weight:500; color:var(--muted-text);
   margin-top:2px; }
 .st-key-fitur_btn_game button p::before { content:"🎮"; background:#e9f2ff; }
 .st-key-fitur_btn_game button p::after { content:"Iqro', Tahsin, Tahfidz"; }
@@ -1539,7 +1868,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .st-key-btn_reset_ya button { background:#e5484d !important; border:1px solid #e5484d !important; }
 .st-key-btn_reset_ya button:hover { background:#cf3a3f !important; border-color:#cf3a3f !important; }
 .st-key-btn_reset_ya button p { color:#fff !important; font-weight:700; }
-.nilai-meta { font-size:11px; color:#7383a0; }
+.nilai-meta { font-size:11px; color:var(--muted-text); }
 .nilai-sep { height:1px; background:#eef2f9; margin:6px 0 10px; }
 .act { display:flex; align-items:flex-start; gap:10px; padding:9px 0;
   border-bottom:1px solid #eef2f9; }
@@ -1932,8 +2261,8 @@ def load_all_data():
     st.session_state.notif_dihapus = {}
     st.session_state.notif_seq = 0
     st.session_state.login_pertama = set()
-    st.session_state.nilai_mode = "contoh"
-    st.session_state.mode_pengelola = "Contoh"
+    st.session_state.nilai_mode = "asli"
+    st.session_state.mode_pengelola = "Asli"
     st.session_state.login_baru = []
     st.session_state.peringkat_terakhir = {}
     st.session_state.terakhir_simpan = ""
@@ -2036,7 +2365,7 @@ def kartu_terkunci(mode: str, key: str):
     <div style="max-width:640px;margin:26px auto;background:#fff;border:1px solid #e3ebf7;
          border-radius:20px;padding:38px 34px;text-align:center;box-shadow:0 14px 34px #163c7014">
       <div style="font-size:52px;line-height:1">🔒</div>
-      <h2 style="margin:12px 0 8px;color:#0f2549;font-size:24px">{T("Akses Terkunci", "Access Locked", "الوصول مقفل")}</h2>
+      <h2 style="margin:12px 0 8px;color:var(--heading-color);font-size:24px">{T("Akses Terkunci", "Access Locked", "الوصول مقفل")}</h2>
       <p style="color:#4a5b78;font-size:14px;line-height:1.7;margin:0 auto;max-width:470px">
         {T("Kamu terdaftar di", "You are enrolled in", "أنت مسجل في")}
         <b>{T("Kelas", "Class", "الفصل")} {opsi_aman(kelas)}</b>.
@@ -2221,7 +2550,7 @@ def _state_default() -> dict:
         "permissions": [],
         "curriculum": {"selesai": [], "dipelajari": [], "custom": []},
         "communications": {"pengumuman": [], "notifications": [], "read": [], "deleted": []},
-        "ui": {"mode_pengelola": "Contoh", "nilai_mode": "contoh", "menu": "Dashboard"},
+        "ui": {"mode_pengelola": "Asli", "nilai_mode": "asli", "menu": "Dashboard"},
         "ai": {"conversations": [], "active": "", "deleted": [],
                "kuis": None, "kuis_hasil": None, "legacy_hidden": False},
         "sessions": {"quiz": None, "mini": None, "ujian": None, "ujian_ai": {}},
@@ -2414,9 +2743,9 @@ def _kumpulkan_state() -> dict:
     ui = state.get("ui") if isinstance(state.get("ui"), dict) else {}
     state["ui"] = {
         "mode_pengelola": (st.session_state.get("mode_pengelola")
-                           or ui.get("mode_pengelola") or "Contoh"),
+                           or ui.get("mode_pengelola") or "Asli"),
         "nilai_mode": (st.session_state.get("nilai_mode")
-                       or ui.get("nilai_mode") or "contoh"),
+                       or ui.get("nilai_mode") or "asli"),
         "menu": st.session_state.get("menu") or ui.get("menu") or "Dashboard",
     }
     state["streak"] = {
@@ -2576,9 +2905,9 @@ def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
         ]
     ui = state.get("ui") or {}
     if ui.get("mode_pengelola") in ("Contoh", "Asli"):
-        st.session_state["mode_pengelola"] = ui["mode_pengelola"]
+        st.session_state["mode_pengelola"] = "Asli"
     if ui.get("nilai_mode") in ("contoh", "asli"):
-        st.session_state["nilai_mode"] = ui["nilai_mode"]
+        st.session_state["nilai_mode"] = "asli"
     menu_valid = {
         "Dashboard", "Belajar Ngaji", "Ujian", "Nilai & Hasil", "Leaderboard",
         "Materi", "Al-Qur'an (Juz 30)", "AI Assistant", "Data Siswa",
@@ -5724,24 +6053,24 @@ def render_login():
         "padding:44px 44px 34px;border:1px solid #ffffffb0;"
         "box-shadow:0 34px 80px #0211268c,0 1px 0 #ffffff66 inset}"
         ".st-key-login_card [data-testid='stForm']{border:none;padding:0;background:transparent}"
-        ".login-head h2{margin:0;font-size:38px;font-weight:800;color:#0c1c3a;"
+        ".login-head h2{margin:0;font-size:38px;font-weight:800;color:var(--heading-color);"
         "text-align:center;letter-spacing:-.4px}"
         ".login-head p{margin:12px 0 30px;font-size:15px;line-height:1.6;color:#42557a;"
         "text-align:center}"
         ".login-mini{display:flex;align-items:center;justify-content:center;gap:11px;"
         "margin:-6px 0 16px}"
         ".login-mini svg{width:50px;height:auto;filter:drop-shadow(0 5px 14px #0c1c3a33)}"
-        ".login-mini b{font-size:14.5px;font-weight:700;color:#0c1c3a;letter-spacing:.4px}"
+        ".login-mini b{font-size:14.5px;font-weight:700;color:var(--heading-color);letter-spacing:.4px}"
         ".st-key-login_card [data-testid='InputInstructions']{display:none !important}"
         ".st-key-login_card [data-testid='stTextInput'] button{color:#1466d8 !important;"
         "opacity:1 !important;font-size:19px}"
         ".st-key-login_card label p{font-size:14.5px !important;font-weight:700 !important;"
-        "color:#102448 !important;display:flex;align-items:center;gap:7px}"
+        "color:var(--heading-color) !important;display:flex;align-items:center;gap:7px}"
         ".st-key-login_card [data-testid='stWidgetLabel'] p>span[role='img']{"
-        "color:#102448 !important;font-size:21px !important;margin-right:5px;"
+        "color:var(--heading-color) !important;font-size:21px !important;margin-right:5px;"
         "vertical-align:middle}"
         ".st-key-login_card [data-testid='stTextInput'] input{height:52px;border-radius:11px;"
-        "border:1.5px solid #cdd9ea;font-size:15px;color:#102448;background:#fbfdff;"
+        "border:1.5px solid #cdd9ea;font-size:15px;color:var(--heading-color);background:#fbfdff;"
         "padding-left:14px}"
         ".st-key-login_card [data-testid='stTextInput'] input:focus{border-color:#2b7fe8;"
         "box-shadow:0 0 0 3px #2b7fe822}"
@@ -5759,7 +6088,7 @@ def render_login():
         "font-size:21px !important;color:#fff !important}"
         ".st-key-login_card [data-testid='stAlert']{border-radius:10px;margin-top:6px}"
         ".login-hint{display:flex;align-items:center;gap:10px;background:#d9f5f9;border-radius:11px;"
-        "padding:13px 16px;margin-top:26px;font-size:14px;font-weight:600;color:#124457}"
+        "padding:13px 16px;margin-top:26px;font-size:14px;font-weight:600;color:var(--text-color)}"
         ".login-hint .pin{width:22px;height:22px;border-radius:50%;background:#18a8d8;color:#fff;"
         "display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:800;"
         "flex:none;font-style:italic}"
@@ -6991,10 +7320,10 @@ st.markdown(
     "margin:0 0 11px}"
     ".st-key-mode_iqro [data-testid='stButton'] button,.st-key-mode_tahsin [data-testid='stButton'] button,"
     ".st-key-mode_tahfidz [data-testid='stButton'] button{background:#fff !important;border:0;"
-    "border-radius:24px;color:#0f3a6b !important;font-size:12.5px;font-weight:700;padding:7px 20px;"
+    "border-radius:24px;color:var(--heading-color) !important;font-size:12.5px;font-weight:700;padding:7px 20px;"
     "box-shadow:0 6px 14px #0003;width:auto;min-height:0}"
     ".st-key-mode_iqro [data-testid='stButton'] button p,.st-key-mode_tahsin [data-testid='stButton'] button p,"
-    ".st-key-mode_tahfidz [data-testid='stButton'] button p{color:#0f3a6b !important;font-weight:700}"
+    ".st-key-mode_tahfidz [data-testid='stButton'] button p{color:var(--heading-color) !important;font-weight:700}"
     ".st-key-panel_board{background:#fff;border:1px solid #e6eefb;border-radius:16px;"
     "padding:18px 20px;box-shadow:0 8px 22px #163c700f;min-height:252px;height:100%}"
     ".panel{min-height:252px}"
@@ -7272,7 +7601,7 @@ st.markdown(
     ".st-key-notif_bell [data-testid='stPopover'] button:hover{border-color:#cfe3ff;}"
     ".st-key-notif_bell [data-testid='stPopover'] button p{font-size:18px !important;"
     "line-height:1;}"
-    ".notif-title{font-size:15px;font-weight:800;color:#0f2549;margin:2px 0 8px;}"
+    ".notif-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;}"
     ".notif-item{display:flex;gap:8px;padding:7px 9px;border-radius:10px;font-size:12.5px;"
     "line-height:1.45;color:#22314d;background:#f7faff;border:1px solid #e8f0fb;"
     "margin-bottom:6px;}"
@@ -7297,10 +7626,10 @@ st.markdown(
     ".st-key-user_chip [data-testid='stPopover'] button p{font-size:18px !important;"
     "line-height:1;color:#fff !important;}"
     ".st-key-topbar_kanan [data-testid='stMarkdownContainer']{margin-bottom:0 !important;}"
-    ".chip-role{font-size:14px;font-weight:600;color:#173a6b;white-space:nowrap;"
+    ".chip-role{font-size:14px;font-weight:600;color:var(--heading-color);white-space:nowrap;"
     "margin:0;line-height:40px;display:flex;align-items:center;height:40px;}"
-    ".chip-role .chev{font-size:11px;color:#5d7194;margin-left:6px;}"
-    ".foto-menu-title{font-size:15px;font-weight:700;color:#0f2549;margin-bottom:4px;}"
+    ".chip-role .chev{font-size:11px;color:var(--muted-text);margin-left:6px;}"
+    ".foto-menu-title{font-size:15px;font-weight:700;color:var(--heading-color);margin-bottom:4px;}"
     ".dash-greet{display:flex;align-items:center;gap:12px;}"
     "/* Header di HP: lonceng & profil pindah ke atas, sapaan ke bawah (tidak numpuk) */"
     "@media (max-width:768px){"
@@ -7334,18 +7663,18 @@ if foto_aktif:
 # CSS paksa (menimpa gaya bawaan Streamlit): background abu-abu muda & tanpa jarak putih.
 st.markdown(
     "<style>"
-    "[data-testid='stAppViewContainer']{background-color:#E9EDF2 !important;}"
-    "[data-testid='stAppViewBlockContainer']{background-color:#E9EDF2 !important;}"
+    "[data-testid='stAppViewContainer']{background-color:var(--bg-color) !important;}"
+    "[data-testid='stAppViewBlockContainer']{background-color:var(--bg-color) !important;}"
     "header[data-testid='stHeader']{background:transparent !important;height:auto !important;"
     "pointer-events:none !important;}"
     "[data-testid='stToolbar']{background:transparent !important;pointer-events:none !important;}"
-    ".main{background-color:#E9EDF2 !important;}"
+    ".main{background-color:var(--bg-color) !important;}"
     ".block-container,[data-testid='stMainBlockContainer']{"
     "padding-top:14px !important;padding-bottom:0 !important;"
     "padding-left:1.2rem !important;padding-right:1.2rem !important;"
-    "max-width:100% !important;margin-top:0 !important;background-color:#E9EDF2 !important;}"
+    "max-width:100% !important;margin-top:0 !important;background-color:var(--bg-color) !important;}"
     "div[data-testid='stVerticalBlock'] > div{background-color:transparent;}"
-    "html,body,[data-testid='stApp'],[data-testid='stMain']{background:#E9EDF2 !important;}"
+    "html,body,[data-testid='stApp'],[data-testid='stMain']{background:var(--bg-color) !important;}"
     "[data-testid='stElementContainer']:has(style){display:none !important;"
     "height:0 !important;min-height:0 !important;padding:0 !important;margin:0 !important;}"
     ".topbar h1{margin-top:0 !important;padding-top:0 !important;}"
@@ -7492,25 +7821,15 @@ def _dash_progress_kelas():
     return {m: max(0, min(MAX_LEVEL, lv)) for m, lv in level.items()}
 
 
-def _dash_top_contoh(jumlah=3):
-    return sorted(LB_SISWA, key=lambda d: -int(d.get("xp") or 0))[:jumlah]
-
-
 def page_dashboard():
     data = st.session_state.data
     if (pesan := st.session_state.pop("dash_info", None)):
         st.success(pesan)
     pengelola = st.session_state.get("user_role") == "Pengelola"
-    contoh_mode = _contoh_aktif()
-    mode_teks = (T("Contoh", "Sample", "تجريبي") if contoh_mode
-                 else T("Asli", "Real", "حقيقي"))
-    banner_mode = (T(" · Mode: ", " · Mode: ", " · الوضع: ") + mode_teks
-                   if pengelola else "")
     st.markdown(
         '<div style="border-radius:12px;padding:10px 16px;margin:0 0 12px;font-weight:800;'
         'font-size:13.5px;background:rgba(22,119,232,.10);border:1px solid rgba(22,119,232,.28);">'
-        '📍 ' + T("Kelas 11 · 20 Siswa", "Class 11 · 20 Students",
-                  "الفصل 11 · 20 طالبًا") + banner_mode + "</div>",
+        '📍 MA AL-BAROKAH Kelas 11 - Siswa 20' + "</div>",
         unsafe_allow_html=True)
 
     if pengelola and not aku_super_admin():
@@ -7670,27 +7989,22 @@ def page_dashboard():
             "linear-gradient(135deg,#f687b3,#b83280)",
         ]
         rows = []
-        if contoh_mode:
-            daftar_board = [(d["nama"], None) for d in _dash_top_contoh(3)]
-        else:
-            nama_kelas = _dash_nama_kelas()
-            skor_game = {}
-            for h in hasil_kelas:
-                if str(h.get("tipe")) != "game":
-                    continue
-                nama_h = str(h.get("siswa") or "").strip()
-                if rapikan_nama(nama_h).casefold() not in nama_kelas:
-                    continue
-                skor_game[nama_h] = max(skor_game.get(nama_h, 0), int(h.get("skor") or 0))
-            daftar_board = sorted(skor_game.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        nama_kelas = _dash_nama_kelas()
+        skor_game = {}
+        for h in hasil_kelas:
+            if str(h.get("tipe")) != "game":
+                continue
+            nama_h = str(h.get("siswa") or "").strip()
+            if rapikan_nama(nama_h).casefold() not in nama_kelas:
+                continue
+            skor_game[nama_h] = max(skor_game.get(nama_h, 0), int(h.get("skor") or 0))
+        daftar_board = sorted(skor_game.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
         for i, (nama, skor) in enumerate(daftar_board):
             cls = " me" if nama == profil["nama"] else ""
             inisial = "".join(w[0] for w in nama.split()[:2]).upper()
             ava_html = (f'<span class="rank-ava" '
                         f'style="background:{ava[i % len(ava)]}">{inisial}</span>')
-            nilai_kanan = (f'<span class="rank-score">{skor}</span>' if skor is not None
-                           else '<span class="rank-score" style="font-size:10.5px;color:#9aa7b8">'
-                                + T("Contoh", "Sample", "عينة") + '</span>')
+            nilai_kanan = f'<span class="rank-score">{skor}</span>'
             rows.append(
                 f'<div class="rank{cls}"><span class="rank-badge r{i + 1}">{i + 1}</span>'
                 f'{ava_html}'
@@ -7717,25 +8031,7 @@ def page_dashboard():
                              key="lihat_semua"):
                     st.session_state.menu = "Leaderboard"
                     st.rerun()
-            if pengelola:
-                t1, t2 = st.columns(2)
-                if t1.button(T("Mode Contoh", "Sample Mode", "الوضع التجريبي"),
-                             key="dash_mode_contoh", use_container_width=True,
-                             type="primary" if contoh_mode else "secondary",
-                             disabled=contoh_mode or not _boleh_ubah()):
-                    if _simpan_mode_pengelola("contoh"):
-                        st.rerun()
-                if t2.button(T("Mode Asli", "Real Mode", "الوضع الحقيقي"),
-                             key="dash_mode_asli", use_container_width=True,
-                             type="primary" if not contoh_mode else "secondary",
-                             disabled=not contoh_mode or not _boleh_ubah()):
-                    if _simpan_mode_pengelola("asli"):
-                        st.rerun()
             st.markdown(rows_html, unsafe_allow_html=True)
-            if contoh_mode:
-                st.caption(T("DATA CONTOH - Klik Mode Asli untuk melihat data asli (kosong).",
-                             "SAMPLE DATA - Click Real Mode to see real data (empty).",
-                             "بيانات تجريبية - اضغط الوضع الحقيقي لعرض البيانات الحقيقية (فارغة)."))
 
     f1, f2 = st.columns([1.75, 1], gap="small")
     with f1, st.container(key="panel_fitur"):
@@ -7794,23 +8090,6 @@ def page_dashboard():
             )
         if terbaru:
             isi_akt = "".join(aktivitas)
-        elif contoh_mode:
-            contoh_rows = []
-            for d in _dash_top_contoh(3):
-                contoh_rows.append(
-                    '<div class="act"><span class="act-check">✓</span>'
-                    f'<div class="act-body"><b>{opsi_aman(d["nama"])}</b> · '
-                    + T("Selesai Game", "Finished Game", "أكمل لعبة") + f' {opsi_aman(d["kategori"])}'
-                    + T(" – Nilai", " – Score", " – الدرجة") + f' {int(d["nilai"])}</div>'
-                    '<span class="act-time">' + T("Contoh", "Sample", "عينة") + '</span></div>'
-                )
-            isi_akt = ('<div style="font-size:12px;color:#8a6d1c;background:#fff4cc;'
-                       'border:1px solid #f0d488;border-radius:10px;padding:8px 10px;'
-                       'margin-bottom:8px;line-height:1.5">'
-                       + T("Belum ada aktivitas asli. 3 aktivitas terakhir dalam Mode Contoh:",
-                           "No real activity yet. The last 3 activities in Sample Mode:",
-                           "لا يوجد نشاط حقيقي بعد. آخر 3 أنشطة في الوضع التجريبي:")
-                       + '</div>') + "".join(contoh_rows)
         else:
             isi_akt = ('<div class="act">'
                        + T("Belum ada aktivitas asli - Mulai belajar dulu.",
@@ -7823,17 +8102,7 @@ def page_dashboard():
             + '</h3></div>' + isi_akt + '</div>',
             unsafe_allow_html=True,
         )
-        if not terbaru and contoh_mode:
-            if aku_super_admin() and st.button("🗑️ " + T("Hapus Data Contoh", "Delete Sample Data",
-                                    "حذف البيانات التجريبية"),
-                         key="dash_hapus_contoh", use_container_width=True):
-                _hapus_data_contoh()
-                st.session_state["dash_info"] = T(
-                    "Data contoh sudah dihapus. Dashboard sekarang memakai Mode Asli.",
-                    "Sample data deleted. The Dashboard now uses Real Mode.",
-                    "تم حذف البيانات التجريبية. تستخدم لوحة التحكم الآن الوضع الحقيقي.")
-                st.rerun()
-        elif not terbaru:
+        if not terbaru:
             if st.button("▶ " + T("Mulai Belajar", "Start Learning", "ابدأ التعلم"),
                          key="dash_mulai_belajar", use_container_width=True, type="primary"):
                 mode_awal = (kelas_siswa() or st.session_state.get("mode", MODE_LIST[0]))
@@ -7849,17 +8118,17 @@ def page_dashboard():
 # ---------------------------------------------------------------------------
 MINI_CSS = """<style>
 .mini-glyph{font-size:96px;text-align:right;direction:rtl;background:#e9f5ff;border:1px solid #d8e9fb;
-  border-radius:20px;padding:10px 18px;color:#0f3a6b;margin:4px 0 10px;line-height:1.3}
+  border-radius:20px;padding:10px 18px;color:var(--heading-color);margin:4px 0 10px;line-height:1.3}
 .mini-kata{font-size:32px;text-align:right;direction:rtl;background:#f6f9ff;border:1px solid #e1ebfa;
-  border-radius:16px;padding:16px 20px;color:#102448;margin:4px 0 6px;line-height:1.8}
-.mini-label{font-size:13px;font-weight:800;color:#0f2549;margin:10px 0 6px;text-align:right}
+  border-radius:16px;padding:16px 20px;color:var(--heading-color);margin:4px 0 6px;line-height:1.8}
+.mini-label{font-size:13px;font-weight:800;color:var(--heading-color);margin:10px 0 6px;text-align:right}
 .mini-opsi{border-radius:12px;padding:12px 8px;text-align:center;font-weight:700;
-  border:1px solid #e1ebfa;background:#f6f9ff;color:#102448;line-height:1.6}
+  border:1px solid #e1ebfa;background:#f6f9ff;color:var(--heading-color);line-height:1.6}
 .mini-opsi.arab{text-align:right;direction:rtl}
 .mini-opsi.benar{background:#e3f8ec;border-color:#08a979;color:#07734f}
 .mini-opsi.salah{background:#fdeaea;border-color:#e5484d;color:#a42328}
 .mini-kartu{background:#eef4fd;border:1px solid #dbe7f7;border-radius:12px;padding:14px 6px;
-  text-align:center;font-weight:700;color:#102448;line-height:1.5;min-height:58px}
+  text-align:center;font-weight:700;color:var(--heading-color);line-height:1.5;min-height:58px}
 .mini-kartu.arab{text-align:right;direction:rtl;padding:14px 12px}
 .mini-kartu.buka{background:#fff;border-color:#bcd4f5}
 .mini-kartu.cocok{background:#e3f8ec;border-color:#08a979;color:#07734f}
@@ -25162,7 +25431,7 @@ def _css_kartu_ayat_belajar():
         color:#555; text-align:left; direction:ltr; margin:2px 0 0;
     }
     .qori-belajar-ayat-latin {
-        font-size:14px; color:#7383a0; font-style:italic;
+        font-size:14px; color:var(--muted-text); font-style:italic;
         text-align:left; direction:ltr; margin:2px 0 6px;
     }
     .qori-belajar-ayat-tersembunyi { min-height:24px; }
@@ -25545,15 +25814,28 @@ def _ujian_selesaikan(auto=False):
     if u["mode"] == "asli" and not u.get("tersimpan"):
         data = st.session_state.data
         tanggal = str(u.get("_tanggal_remote") or datetime.now().strftime("%Y-%m-%d %H:%M"))
+        nama_tepercaya = u["siswa"]
+        if role == "Siswa":
+            # Identitas tepercaya hanya dari akun login; u["siswa"] dapat
+            # dimanipulasi lewat state sesi sehingga tidak boleh dipakai.
+            nama_tepercaya = str(
+                data.get("profil", {}).get("nama")
+                or st.session_state.get("user_name") or "").strip()
+            if not nama_tepercaya:
+                u["gagal_simpan"] = (
+                    "Identitas akun tidak ditemukan. Silakan hubungi pengelola.")
+                u.update(selesai=True, auto=auto)
+                st.rerun(scope="app")
+                return
         username = (st.session_state.get("user_username")
-                    or _username_siswa(u["siswa"]))
+                    or _username_siswa(nama_tepercaya))
         if not u.get("_hasil_remote_tersimpan"):
             kirim = simpan_hasil_ujian(
-                u["siswa"], u["kategori"], u["materi"],
+                nama_tepercaya, u["kategori"], u["materi"],
                 [{"soal": q.get("prompt", ""), "jawaban": p}
                  for q, p in zip(u["soal"], jawaban)],
                 skor, "Lulus" if skor >= BATAS_TUNTAS else "Belum lulus",
-                kelas=_kelas_dari_nama(u["siswa"]), username=username,
+                kelas=_kelas_dari_nama(nama_tepercaya), username=username,
                 is_tes=is_tes, level=str(u["materi"]), created_at=tanggal,
                 autosave_key=hashlib.sha256(
                     f"{username}|{u.get('id')}|{u.get('mulai')}".encode("utf-8")
@@ -25581,7 +25863,7 @@ def _ujian_selesaikan(auto=False):
                               if isinstance(u.get("mulai"), datetime)
                               else str(u.get("mulai") or tanggal))
                 data.setdefault("hasil", []).append({
-                    "siswa": u["siswa"], "tipe": "ujian", "mode": u["kategori"],
+                    "siswa": nama_tepercaya, "tipe": "ujian", "mode": u["kategori"],
                     "level": u["materi"], "benar": benar, "total": total,
                     "skor": skor, "tanggal": tanggal,
                     "seed": u.get("seed") or "", "mulai": mulai_teks,
@@ -25589,15 +25871,15 @@ def _ujian_selesaikan(auto=False):
                 })
                 u["_state_lokal_dibuat"] = True
             for s in data.get("siswa", []) or []:
-                if rapikan_nama(str(s.get("nama") or "")).casefold() == u["siswa"].casefold():
+                if rapikan_nama(str(s.get("nama") or "")).casefold() == nama_tepercaya.casefold():
                     ok, err = update_student_score_supabase(
-                        u["siswa"], u["kategori"], skor)
+                        nama_tepercaya, u["kategori"], skor)
                     if not ok:
                         st.error("Nilai ujian tersimpan, tetapi Data Siswa gagal "
                                  f"diperbarui: {err}")
                     break
             papan = data.setdefault("papan", {})
-            papan[u["siswa"]] = max(int(papan.get(u["siswa"]) or 0), skor)
+            papan[nama_tepercaya] = max(int(papan.get(nama_tepercaya) or 0), skor)
         hasil_simpan = autosave_supabase()
         if not hasil_simpan.get("ok"):
             u["gagal_simpan"] = (
@@ -25928,9 +26210,11 @@ def page_ujian():
 
     nama_saya = str(st.session_state.get("user_name") or "")
     siswa_terkunci = None
-    if st.session_state.user_role == "Siswa" and nama_saya:
-        siswa_terkunci = next((d["nama"] for d in LB_SISWA
-                               if d["nama"].lower() == nama_saya.lower()), None)
+    if st.session_state.user_role == "Siswa":
+        # Identitas ujian selalu dikunci ke akun login; Siswa tidak memilih nama bebas.
+        siswa_terkunci = str(
+            st.session_state.data.get("profil", {}).get("nama")
+            or nama_saya or "").strip()
 
     kiri, kanan = st.columns([1.4, 1])
     with kiri:
@@ -25938,6 +26222,13 @@ def page_ujian():
             st.text_input(T("Siswa", "Student", "الطالب"), siswa_terkunci,
                           disabled=True)
             siswa_pilih = siswa_terkunci
+        elif st.session_state.user_role == "Siswa":
+            st.info(T("Identitas siswa tidak ditemukan pada akun ini. "
+                      "Silakan hubungi pengelola.",
+                      "Student identity was not found on this account. "
+                      "Please contact the manager.",
+                      "لم يتم العثور على هوية الطالب في هذا الحساب. يرجى الاتصال بالمدير."))
+            return
         else:
             kosong = "— " + T("Pilih siswa", "Select student", "اختر الطالب") + " —"
             pilihan_siswa = st.selectbox(
@@ -26033,59 +26324,6 @@ def _nilai_hasil_nama(nama):
             if str(h.get("siswa") or "").strip().lower() == kunci]
 
 
-def _contoh_aktif():
-    """Mode Contoh hanya berlaku untuk Pengelola; Siswa selalu Mode Asli."""
-    if st.session_state.get("user_role") != "Pengelola":
-        return False
-    return str(st.session_state.get("mode_pengelola") or "Contoh").lower() != "asli"
-
-
-def _simpan_mode_pengelola(mode: str) -> bool:
-    st.session_state["mode_pengelola"] = "Asli" if mode == "asli" else "Contoh"
-    st.session_state["nilai_mode"] = mode
-    hasil = autosave_supabase()
-    if not hasil.get("ok"):
-        st.error("Gagal Tersimpan: "
-                 + str(hasil.get("error") or "Supabase tidak tersedia."))
-        return False
-    return True
-
-
-def _hapus_data_contoh():
-    data = st.session_state.data
-    perubahan = []
-    for s in data.get("siswa", []) or []:
-        nama_s = rapikan_nama(str(s.get("nama") or ""))
-        riw = _nilai_hasil_nama(nama_s)
-        ada_tahfidz = any(str(h.get("tipe")) == "manual"
-                          and str(h.get("mode")) == "Tahfidz" for h in riw)
-        ada_tahsin = any(str(h.get("tipe")) == "manual"
-                         and str(h.get("mode")) in ("Tahsin", "Iqro'") for h in riw)
-        if not ada_tahfidz:
-            s["nilai_tahfidz"] = 0
-            perubahan.append((nama_s, "Tahfidz", 0))
-        if not ada_tahsin:
-            s["nilai_tahsin"] = 0
-            perubahan.append((nama_s, "Tahsin", 0))
-        s.pop("nilai_iqro", None)
-    gagal = None
-    for nama, mode, nilai in perubahan:
-        ok, err = update_student_score_supabase(nama, mode, nilai)
-        if not ok and gagal is None:
-            gagal = err
-    if gagal:
-        st.session_state["_siswa_warn"] = (
-            "Sebagian nilai contoh gagal direset di Data Siswa: " + str(gagal))
-    st.session_state["nilai_mode"] = "asli"
-    st.session_state["mode_pengelola"] = "Asli"
-    hasil = autosave_supabase()
-    if not hasil.get("ok"):
-        st.error("Gagal Tersimpan: "
-                 + str(hasil.get("error") or "Supabase tidak tersedia."))
-        return False
-    return not gagal
-
-
 def _nilai_urut_waktu(h):
     return _lb_parse_tanggal(h.get("tanggal")) or datetime.min
 
@@ -26135,9 +26373,7 @@ def _waktu_sesi_teks(h):
     return f"{mulai[:16]} - {selesai[:16] or '-'}"
 
 
-def _nilai_rows_20(contoh=None):
-    if contoh is None:
-        contoh = _contoh_aktif()
+def _nilai_rows_20():
     rows = []
     for d in LB_SISWA:
         iqro = _nilai_mode(d["nama"], "Iqro'")
@@ -26146,14 +26382,6 @@ def _nilai_rows_20(contoh=None):
         riwayat = sorted(_nilai_hasil_nama(d["nama"]), key=_nilai_urut_waktu)
         terakhir = riwayat[-1] if riwayat else None
         sumber = _nilai_sumber(terakhir)
-        if not riwayat and contoh:
-            if d["kategori"] == "Iqro' Dasar":
-                iqro = d["nilai"]
-            elif d["kategori"] == "Tahfidz":
-                tahfidz = d["nilai"]
-            else:
-                tahsin = d["nilai"]
-            sumber = T("Contoh", "Sample", "عينة")
         ada = [v for v in (iqro, tahsin, tahfidz) if v is not None]
         rata = round(sum(ada) / len(ada)) if ada else None
         rows.append({
@@ -26164,7 +26392,7 @@ def _nilai_rows_20(contoh=None):
             "sumber": sumber,
             "seed": str((terakhir or {}).get("seed") or "").strip() or "-",
             "waktu": _waktu_sesi_teks(terakhir),
-            "sampel": bool(not riwayat and contoh),
+            "sampel": False,
             "rata": rata, "predikat": _nilai_predikat(rata),
             "lulus": _nilai_status(rata),
             "riwayat": riwayat,
@@ -26261,168 +26489,26 @@ def _nilai_render_detail(row, terbuka=False):
         k2.markdown("**🤖 " + T("Saran Perbaikan dari AI", "AI Improvement Tips",
                                 "نصائح التحسين من الذكاء الاصطناعي") + "**")
         k2.info(saran)
-        if row.get("sampel"):
-            k2.caption(T("Catatan: angka ini masih DATA CONTOH, bukan nilai ujian asli.",
-                         "Note: these numbers are SAMPLE DATA, not real exam scores.",
-                         "ملاحظة: هذه الأرقام بيانات تجريبية وليست درجات اختبار حقيقية."))
         if st.button("🏆 " + T("Lihat di Leaderboard", "View on Leaderboard", "عرض في لوحة المتصدرين"),
                      key="d_lb_" + _slug_nama(row["nama"])):
             st.session_state.menu = "Leaderboard"
             st.rerun()
 
 
-_KOMPONEN_REKAM_HTML = r"""
-<style>
-  body{margin:0;font-family:'Segoe UI',Arial,sans-serif;background:transparent;color:#0f2549}
-  .wrap{padding:4px 2px}
-  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
-  button{border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:700;cursor:pointer}
-  #btnMulai{background:#1677e8;color:#fff}
-  #btnStop{background:#d93025;color:#fff}
-  #btnPlay{background:#16a34a;color:#fff}
-  #btnUlang{background:#e8a412;color:#fff}
-  #btnKirim{background:#7c3aed;color:#fff}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  .timer{font-family:Consolas,monospace;font-size:26px;font-weight:700;letter-spacing:2px;min-width:76px}
-  .dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#d93025;animation:blink 1s infinite}
-  @keyframes blink{50%{opacity:.15}}
-  .pesan{color:#b45309;font-weight:700;margin-top:4px;min-height:20px}
-  .pesan.ok{color:#15803d}
-  .status{color:#6b7280;font-size:13px;font-weight:600}
-  canvas{width:100%;height:56px;background:#eef4ff;border-radius:10px}
-</style>
-<div class="wrap">
-  <div class="row">
-    <button id="btnMulai">🎙️ MULAI REKAM</button>
-    <button id="btnStop" disabled>⏹ STOP</button>
-    <span class="dot" id="titik" style="display:none"></span>
-    <span class="timer" id="timer">00:00</span>
-  </div>
-  <div class="pesan" id="pesan"></div>
-  <canvas id="wave" height="56"></canvas>
-  <div class="row" id="rowHasil" style="display:none">
-    <button id="btnPlay">▶️ PLAY</button>
-    <button id="btnUlang">🔁 REKAM ULANG</button>
-    <button id="btnKirim">📤 KIRIM KE GURU</button>
-    <span class="status" id="durasi"></span>
-  </div>
-</div>
-<script>
-(function(){
-  var btnMulai=document.getElementById('btnMulai');
-  var btnStop=document.getElementById('btnStop');
-  var btnPlay=document.getElementById('btnPlay');
-  var btnUlang=document.getElementById('btnUlang');
-  var btnKirim=document.getElementById('btnKirim');
-  var pesan=document.getElementById('pesan');
-  var timerEl=document.getElementById('timer');
-  var titik=document.getElementById('titik');
-  var durasiEl=document.getElementById('durasi');
-  var rowHasil=document.getElementById('rowHasil');
-  var cv=document.getElementById('wave');
-  var mediaRecorder=null,chunks=[],mulai=0,timerId=null,durasiDetik=0,blob=null,audioUrl=null;
-  var audioEl=null,stream=null,rafId=null,analyser=null,ctx=null;
-  function kirim(v){window.parent.postMessage({type:'streamlit:setComponentValue',value:v},'*');}
-  function setPesan(t,ok){pesan.textContent=t;pesan.className='pesan'+(ok?' ok':'');}
-  function fmt(d){var m=Math.floor(d/60),s=Math.floor(d%60);return (m<10?'0':'')+m+':'+(s<10?'0':'')+s;}
-  function berhentiWave(){if(rafId){cancelAnimationFrame(rafId);rafId=null;}if(ctx){ctx.close();ctx=null;}analyser=null;}
-  function mulaiRekam(){
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
-      setPesan('Izinkan microphone di browser');kirim({type:'rekam_izin'});return;
-    }
-    navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
-      stream=s;
-      var mime='';
-      var kandidat=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'];
-      if(window.MediaRecorder){for(var i=0;i<kandidat.length;i++){if(MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(kandidat[i])){mime=kandidat[i];break;}}}
-      try{mediaRecorder=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:24000}:{audioBitsPerSecond:24000});}
-      catch(e){mediaRecorder=new MediaRecorder(stream);}
-      chunks=[];durasiDetik=0;blob=null;
-      mediaRecorder.ondataavailable=function(ev){if(ev.data&&ev.data.size>0)chunks.push(ev.data);};
-      mediaRecorder.onstop=selesai;
-      mediaRecorder.start(250);
-      mulai=Date.now();
-      timerId=setInterval(function(){
-        durasiDetik=(Date.now()-mulai)/1000;
-        timerEl.textContent=fmt(durasiDetik);
-        if(durasiDetik>=600){btnStop.click();}
-      },250);
-      try{
-        cv.width=cv.clientWidth||300;
-        ctx=new (window.AudioContext||window.webkitAudioContext)();
-        var src=ctx.createMediaStreamSource(stream);
-        analyser=ctx.createAnalyser();analyser.fftSize=256;
-        src.connect(analyser);
-        var buf=new Uint8Array(analyser.fftSize);var cx=cv.getContext('2d');
-        (function gambar(){
-          if(!mediaRecorder||mediaRecorder.state==='inactive'){return;}
-          analyser.getByteTimeDomainData(buf);
-          cx.clearRect(0,0,cv.width,cv.height);
-          cx.fillStyle='#eef4ff';cx.fillRect(0,0,cv.width,cv.height);
-          cx.beginPath();cx.strokeStyle='#1677e8';cx.lineWidth=2;
-          var lebar=cv.width/256;
-          for(var j=0;j<256;j++){
-            var v=buf[j]/128-1;var y=cv.height/2+v*cv.height*0.9;
-            if(j===0){cx.moveTo(j*lebar,y);}else{cx.lineTo(j*lebar,y);}
-          }
-          cx.stroke();
-          rafId=requestAnimationFrame(gambar);
-        })();
-      }catch(e){}
-      btnMulai.disabled=true;btnStop.disabled=false;
-      titik.style.display='inline-block';
-      rowHasil.style.display='none';
-      setPesan('');
-    }).catch(function(){
-      setPesan('Izinkan microphone di browser');kirim({type:'rekam_izin'});
-    });
-  }
-  function selesai(){
-    clearInterval(timerId);
-    berhentiWave();
-    if(stream){stream.getTracks().forEach(function(t){t.stop();});stream=null;}
-    btnMulai.disabled=false;btnStop.disabled=true;
-    titik.style.display='none';
-    if(!chunks.length){setPesan('Rekaman kosong, coba lagi.');return;}
-    blob=new Blob(chunks,{type:(mediaRecorder&&mediaRecorder.mimeType)||'audio/webm'});
-    if(audioUrl){URL.revokeObjectURL(audioUrl);}
-    audioUrl=URL.createObjectURL(blob);
-    durasiEl.textContent='Durasi: '+fmt(durasiDetik);
-    rowHasil.style.display='flex';
-    setPesan('Rekaman selesai. Dengarkan dulu, lalu kirim ke guru.',true);
-  }
-  btnMulai.addEventListener('click',mulaiRekam);
-  btnStop.addEventListener('click',function(){if(mediaRecorder&&mediaRecorder.state!=='inactive')mediaRecorder.stop();});
-  btnPlay.addEventListener('click',function(){if(!audioUrl)return;if(!audioEl){audioEl=new Audio(audioUrl);}audioEl.play();});
-  btnUlang.addEventListener('click',function(){
-    if(audioUrl){URL.revokeObjectURL(audioUrl);audioUrl=null;}
-    if(audioEl){audioEl.pause();audioEl=null;}
-    chunks=[];blob=null;durasiDetik=0;
-    timerEl.textContent='00:00';
-    rowHasil.style.display='none';durasiEl.textContent='';
-    setPesan('');btnMulai.disabled=false;
-  });
-  btnKirim.addEventListener('click',function(){
-    if(!blob){return;}
-    btnKirim.disabled=true;btnKirim.textContent='Mengirim...';
-    var reader=new FileReader();
-    reader.onload=function(){
-      var hasil=String(reader.result||'');
-      var koma=hasil.indexOf(',');
-      kirim({type:'rekam_kirim',mime:blob.type||'audio/webm',base64:koma>=0?hasil.slice(koma+1):hasil,durasi:Math.round(durasiDetik),size:blob.size});
-      btnKirim.textContent='📤 KIRIM KE GURU';btnKirim.disabled=false;
-      setPesan('Terkirim! Guru akan segera menilai.',true);
-    };
-    reader.onerror=function(){btnKirim.disabled=false;btnKirim.textContent='📤 KIRIM KE GURU';setPesan('Gagal mengirim, coba lagi.');};
-    reader.readAsDataURL(blob);
-  });
-})();
-</script>
-"""
+_KOMPONEN_REKAM_NAMA = "qori_rekam_ngaji"
+_KOMPONEN_REKAM = None
 
 
 def _komponen_rekam_suara(key: str = "komponen_rekam_ngaji"):
-    return st.components.v1.html(_KOMPONEN_REKAM_HTML, height=430, key=key)
+    # Frontend MediaRecorder ada di assets/qori_rekam_component/index.html
+    # (declared component). Nilainya dikirim balik via
+    # streamlit:setComponentValue dan diproses _proses_komponen_rekaman.
+    global _KOMPONEN_REKAM
+    if _KOMPONEN_REKAM is None:
+        _KOMPONEN_REKAM = components.declare_component(
+            _KOMPONEN_REKAM_NAMA,
+            path=str(ASSETS / "qori_rekam_component"))
+    return _KOMPONEN_REKAM(key=key, default=None)
 
 
 def _proses_komponen_rekaman(nilai, kategori: str, materi: str):
@@ -26513,8 +26599,13 @@ def page_rekaman_siswa():
             materi = f"Surah {nama} · Target {target} Ayat"
 
     tanda_materi = f"{kategori}|{materi}"
-    if st.session_state.get("_setor_tanda") != tanda_materi:
+    # Callback on_click berjalan sebelum body skrip, jadi materi yang baru
+    # di-set tidak boleh langsung di-pop; pop hanya saat tanda berubah dari
+    # pilihan yang sudah tersimpan sebelumnya.
+    tanda_lama = st.session_state.get("_setor_tanda")
+    if tanda_lama is not None and tanda_lama != tanda_materi:
         st.session_state.pop("_setor_materi", None)
+        st.session_state.pop("_setor_tanda", None)
     st.button("✅ Pilih Materi Ini", key="setor_pilih_materi", type="primary",
               on_click=lambda: st.session_state.__setitem__("_setor_materi", materi))
     materi_aktif = st.session_state.get("_setor_materi") or ""
@@ -26696,7 +26787,6 @@ def page_nilai():
     data = st.session_state.data
     pengelola = st.session_state.user_role == "Pengelola"
     guru = st.session_state.user_role in ("Pengelola", "Guru")
-    contoh_mode = _contoh_aktif()
     pengelola_nilai = st.session_state.user_role == "Pengelola"
     boleh_ubah = _boleh_ubah()
 
@@ -26758,70 +26848,16 @@ def page_nilai():
             kat_avg[k] = round(sum(nilai_k) / len(nilai_k)) if nilai_k else 0
         if any(r["rata"] is not None for r in rows):
             st.bar_chart(pd.Series(kat_avg), height=250, color="#1677e8")
-            if contoh_mode:
-                st.caption(T("⚠️ Grafik memakai data contoh/simulasi, bukan nilai asli.",
-                             "⚠️ Chart uses sample/simulated data, not real scores.",
-                             "⚠️ يستخدم المخطط بيانات تجريبية وليست درجات حقيقية."))
         else:
             st.info(T("Belum ada nilai asli. Silakan mulai Ujian / Kuis dulu.",
                       "No real scores yet. Start an Exam / Quiz first.",
                       "لا توجد درجات حقيقية بعد. ابدأ اختبارًا / مسابقة أولًا."))
-
-    if pengelola_nilai and contoh_mode:
-        st.markdown(
-            '<div style="border-radius:14px;padding:14px 18px;margin:4px 0 10px;'
-            'background:#fff4cc;border:2px solid #f0b400;color:#5c4400;font-weight:700;'
-            'font-size:14.5px;line-height:1.55;">⚠️ '
-            + T('DATA CONTOH / SIMULASI - Anak-anak belum uji coba. Nilai ini hanya untuk '
-                'contoh tampilan. Klik tombol "Hapus Data Contoh & Mulai Dari Nol" untuk '
-                'mengosongkan.',
-                'SAMPLE / SIMULATED DATA - Students have not taken the tests yet. These scores '
-                'are for display only. Click "Delete Sample Data & Start From Zero" to clear them.',
-                'بيانات تجريبية / محاكاة - لم يخضع الطلاب للاختبارات بعد. هذه الدرجات للعرض '
-                'فقط. اضغط زر الحذف لتفريغها.')
-            + '</div>', unsafe_allow_html=True)
-    elif pengelola_nilai:
-        st.markdown(
-            '<div style="border-radius:14px;padding:12px 18px;margin:4px 0 10px;'
-            'background:rgba(8,169,121,.10);border:1px solid rgba(8,169,121,.35);'
-            'font-weight:700;font-size:14px;">✅ '
-            + T("Mode Asli: tabel hanya berisi nilai dari Kuis/Ujian siswa atau Input Nilai "
-                "Manual (Guru). Tidak ada nilai contoh.",
-                "Real mode: the table only shows scores from student Quizzes/Exams or Manual "
-                "Entry (Teacher). No sample scores.",
-                "الوضع الحقيقي: يعرض الجدول فقط درجات الاختبارات أو الإدخال اليدوي. لا درجات تجريبية.")
-            + '</div>', unsafe_allow_html=True)
 
     if pengelola_nilai and not aku_super_admin():
         if not _izin_aktif():
             st.warning(PESAN_AKSES_DITOLAK)
         form_minta_izin("nilai")
 
-    if pengelola_nilai:
-        b_hapus, b_mode = st.columns([2.4, 1.4])
-        if b_hapus.button("🗑️ " + T("Hapus Data Contoh & Mulai Dari Nol",
-                                     "Delete Sample Data & Start From Zero",
-                                     "حذف البيانات التجريبية والبدء من الصفر"),
-                          key="btn_hapus_contoh", use_container_width=True,
-                          disabled=not boleh_ubah):
-            if _hapus_data_contoh():
-                st.session_state["nilai_info"] = T(
-                    "Data contoh sudah dihapus. Tabel sekarang hanya menampilkan nilai asli; "
-                    "nilai akan terisi otomatis setelah siswa mengerjakan ujian.",
-                    "Sample data deleted. The table now only shows real scores; scores fill in "
-                    "automatically after students take an exam.",
-                    "تم حذف البيانات التجريبية. يعرض الجدول الآن الدرجات الحقيقية فقط.")
-                st.rerun()
-        if b_mode.button("🔄 " + T("Mode: Contoh / Asli", "Mode: Sample / Real",
-                                   "الوضع: تجريبي / حقيقي"),
-                         key="btn_mode_nilai", use_container_width=True,
-                         disabled=not boleh_ubah):
-            barumu = "asli" if contoh_mode else "contoh"
-            if _simpan_mode_pengelola(barumu):
-                st.rerun()
-        st.caption(T("Mode aktif: ", "Active mode: ", "الوضع النشط: ")
-                   + (T("Contoh (simulasi)", "Sample (simulated)", "تجريبي (محاكاة)")
-                      if contoh_mode else T("Asli", "Real", "حقيقي")))
     if not hasil_semua:
         st.info(T("Belum ada nilai asli. Silakan mulai Ujian / Kuis dulu.",
                   "No real scores yet. Start an Exam / Quiz first.",
@@ -27188,7 +27224,7 @@ def _lb_adalah_pengelola(row):
     return "pengelola" in identitas.casefold()
 
 
-def _lb_rows(state, mulai=None, sampai=None, demo=True):
+def _lb_rows(state, mulai=None, sampai=None):
     def gagal(pesan):
         if not state.get("contract_error_shown"):
             st.error(pesan)
@@ -27387,29 +27423,6 @@ def page_leaderboard():
             st.rerun()
         st.stop()
     pengelola_lb = st.session_state.get("user_role") == "Pengelola"
-    demo_lb = _contoh_aktif()
-    if pengelola_lb:
-        mc1, mc2, _mc = st.columns([1, 1, 2])
-        if mc1.button(T("Mode Contoh", "Sample Mode", "الوضع التجريبي"),
-                      key="lb_mode_contoh", use_container_width=True,
-                      type="primary" if demo_lb else "secondary",
-                      disabled=demo_lb or not _boleh_ubah()):
-            st.session_state["mode_pengelola"] = "Contoh"
-            st.session_state["nilai_mode"] = "contoh"
-            save_all_data()
-            st.rerun()
-        if mc2.button(T("Mode Asli", "Real Mode", "الوضع الحقيقي"),
-                      key="lb_mode_asli", use_container_width=True,
-                      type="primary" if not demo_lb else "secondary",
-                      disabled=not demo_lb or not _boleh_ubah()):
-            st.session_state["mode_pengelola"] = "Asli"
-            st.session_state["nilai_mode"] = "asli"
-            save_all_data()
-            st.rerun()
-        if demo_lb:
-            st.caption(T("DATA CONTOH - Klik Mode Asli untuk melihat data asli (kosong).",
-                         "SAMPLE DATA - Click Real Mode to see real data (empty).",
-                         "بيانات تجريبية - اضغط الوضع الحقيقي لعرض البيانات الحقيقية (فارغة)."))
     reset_dt = _lb_parse_tanggal(state.get("reset_at"))
     label_periode = {k: T(*v) for k, v in LB_PERIODE.items()}
     f1, f2, f3 = st.columns(3)
@@ -27436,7 +27449,7 @@ def page_leaderboard():
         mulai = None
     if reset_dt and mulai is not None and reset_dt > mulai:
         mulai = reset_dt
-    rows = _lb_rows(state, mulai, demo=demo_lb)
+    rows = _lb_rows(state, mulai)
     if state.get("contract_error_shown"):
         st.warning(T("Leaderboard tidak ditampilkan karena format RPC belum sesuai kontrak agregat.",
                      "Leaderboard is hidden because the RPC format does not match the aggregate contract.",
@@ -27457,7 +27470,7 @@ def page_leaderboard():
     if m2 is not None:
         if reset_dt and reset_dt > m2:
             m2 = reset_dt
-        rows_lalu = _lb_rows(state, m2, s2, demo=demo_lb) if s2 > m2 else []
+        rows_lalu = _lb_rows(state, m2, s2) if s2 > m2 else []
     else:
         rows_lalu = []
 
@@ -27562,7 +27575,7 @@ def page_leaderboard():
                          "إعادة تعيين الموسم تؤرشف أفضل 3 في قاعة المشاهير وتبدأ حساب نقاط جديد."))
             k1, k2, _ = st.columns([1, 1, 3])
             if k1.button(T("Ya", "Yes", "نعم"), key="lb_reset_ya"):
-                rows_now = _lb_rows(state, demo=demo_lb)
+                rows_now = _lb_rows(state)
                 if not rows_now or not any(r["xp"] > 0 for r in rows_now):
                     st.error(T("Belum ada aktivitas baru untuk diarsipkan.",
                                "There is no new activity to archive yet.",
@@ -28220,7 +28233,7 @@ def page_quran():
     nama, jumlah, arti = SURAH_INFO[nomor]
     st.markdown(f"""
     <div class="meta-card">
-      <b style="font-size:18px;color:#102448">{nama}</b>
+      <b style="font-size:18px;color:var(--heading-color)">{nama}</b>
       <span class="small-muted"> · {arti} · {jumlah} ayat · Juz 30</span>
     </div>
     """, unsafe_allow_html=True)
@@ -28719,6 +28732,72 @@ def _render_isian_siswa(prefix: str, rec: dict, nis_dapat_diubah=True) -> dict:
     }
 
 
+def _halaman_profil_siswa_sendiri():
+    """Role Siswa hanya melihat profil dirinya sendiri (privasi)."""
+    supa_rows, sb_error = load_students_supabase()
+    if sb_error is not None:
+        st.warning(sb_error)
+        st.info(T("Data profil tidak dapat dimuat saat ini. Silakan hubungi pengelola.",
+                  "Profile data cannot be loaded right now. Please contact the manager.",
+                  "لا يمكن تحميل بيانات الملف الشخصي حاليًا. يرجى الاتصال بالمدير."))
+        return
+    nama_login = str(st.session_state.get("user_name") or "").strip()
+    baris_sendiri = None
+    if nama_login:
+        for s in supa_rows or []:
+            if str(s.get("nama") or "").strip().lower() == nama_login.lower():
+                baris_sendiri = s
+                break
+    if baris_sendiri is None:
+        st.info(T("Profil siswa Anda tidak ditemukan di data sekolah. "
+                  "Silakan hubungi pengelola.",
+                  "Your student profile was not found in the school data. "
+                  "Please contact the manager.",
+                  "لم يتم العثور على ملفك الشخصي في بيانات المدرسة. يرجى الاتصال بالمدير."))
+        return
+    s = baris_sendiri
+    st.markdown('<div class="section-title">🪪 '
+                + T("Profil Saya", "My Profile", "ملفي الشخصي") + '</div>',
+                unsafe_allow_html=True)
+    d1, d2 = st.columns([1, 3])
+    with d1:
+        uri = _foto_siswa_uri(s.get("foto"))
+        if uri:
+            st.image(uri, width=150,
+                     caption=T("Foto Siswa", "Student Photo", "صورة الطالب"))
+        else:
+            st.markdown(
+                "<div style='width:150px;height:150px;background:#E0E7FF;"
+                "border-radius:16px;display:flex;align-items:center;"
+                "justify-content:center;font-size:48px;'>👨‍🎓</div>",
+                unsafe_allow_html=True)
+    with d2:
+        st.markdown(f"### {opsi_aman(str(s.get('nama') or ''))}")
+        i1, i2 = st.columns(2)
+        i1.write(f"**NIS / NISN:** {s.get('nis') or '-'}")
+        i1.write(f"**Kelas:** {s.get('kelas') or '-'}")
+        i1.write(f"**Program:** {s.get('program') or '-'}")
+        i1.write(f"**Jenis Kelamin:** {jenis_kelamin_tampil(s)}")
+        i1.write(f"**Status Santri:** {s.get('status_santri') or '-'}")
+        i1.write(f"**Level Iqro':** {s.get('level_iqro') or '-'}")
+        i2.write(f"**Tanggal Lahir:** {s.get('tanggal_lahir') or '-'}")
+        i2.write(f"**No. HP Orang Tua:** {s.get('no_hp_ortu') or '-'}")
+        i2.write(f"**Alamat:** {s.get('alamat') or '-'}")
+        i2.write(f"**Surah Terakhir:** {s.get('surah_terakhir') or '-'}")
+        i2.write(f"**Jumlah Hafalan:** {s.get('jumlah_hafalan') or '-'}")
+        i2.write(f"**Guru Pembimbing:** {s.get('guru_pembimbing') or '-'}")
+    grafik = pd.DataFrame(
+        {"Nilai": [int(s.get("nilai_tahsin") or 0), int(s.get("nilai_tahfidz") or 0)]},
+        index=["Tahsin", "Tahfidz"])
+    st.markdown(f"**📈 {T('Grafik Progress', 'Progress Chart', 'مخطط التقدم')}**")
+    st.bar_chart(grafik, height=240)
+    st.write(f"**{T('Kehadiran', 'Attendance', 'الحضور')}:** "
+             f"{T('Hadir', 'Present', 'حاضر')} {int(s.get('hadir') or 0)}x / "
+             f"{T('Izin', 'Excused', 'إذن')} {int(s.get('izin') or 0)}x / "
+             f"{T('Alpa', 'Absent', 'غائب')} {int(s.get('alpa') or 0)}x")
+    st.write(f"**{T('Status', 'Status', 'الحالة')}:** {s.get('status_siswa') or 'Aktif'}")
+
+
 def page_siswa():
     st.markdown(f"""
     <div class="hero-small">
@@ -28740,6 +28819,11 @@ def page_siswa():
     if pengelola and not boleh_ubah:
         st.warning(PESAN_AKSES_DITOLAK)
         form_minta_izin("siswa")
+    if not pengelola:
+        # Role Siswa hanya melihat profil dirinya sendiri; data siswa lain
+        # tidak dimuat ke halaman.
+        _halaman_profil_siswa_sendiri()
+        return
     supa_rows, sb_error = load_students_supabase()
     if sb_error is None:
         st.session_state.data["siswa"] = supa_rows
@@ -29285,7 +29369,7 @@ def page_kelola_pengelola():
             f'<div style="border-radius:12px;padding:10px 14px;margin-bottom:8px;'
             f'background:{warna};border:1px solid {garis};font-size:14px;">'
             f'<b>{opsi_aman(rapikan_nama(uname))}</b><br>'
-            f'<span style="font-size:12px;color:#5d7194;">{label} · '
+            f'<span style="font-size:12px;color:var(--muted-text);">{label} · '
             + T("Password: •••••• (bisa diubah di bawah)", "Password: •••••• (change below)",
                 "كلمة المرور: •••••• (تُغيَّر أدناه)")
             + '</span></div>', unsafe_allow_html=True)
@@ -29324,12 +29408,12 @@ def page_kelola_pengelola():
                 f'<div style="border-radius:12px;padding:12px 14px;margin-bottom:10px;'
                 f'background:#fff;border:1px solid #e3ebf7;">'
                 f'<b>{opsi_aman(str(p.get("nama") or p.get("username") or "-"))}</b> · '
-                f'<span style="font-size:11.5px;color:#5d7194;">'
+                f'<span style="font-size:11.5px;color:var(--muted-text);">'
                 f'{opsi_aman(str(p.get("waktu") or "-"))}</span><br>'
                 f'<span style="font-size:13px;">'
                 + T("Mau ubah: ", "Wants to change: ", "يريد تغيير: ")
                 + f'<b>{opsi_aman(str(p.get("aksi") or "-"))}</b></span><br>'
-                f'<span style="font-size:12.5px;color:#5d7194;">'
+                f'<span style="font-size:12.5px;color:var(--muted-text);">'
                 + T("Alasan: ", "Reason: ", "السبب: ")
                 + f'{opsi_aman(str(p.get("alasan") or "-"))}</span><br>'
                 f'<span style="display:inline-block;margin-top:6px;padding:3px 9px;'
