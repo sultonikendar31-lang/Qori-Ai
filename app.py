@@ -52,6 +52,26 @@ BASE_DIR = Path(__file__).resolve().parent
 if load_dotenv is not None:
     load_dotenv(dotenv_path=BASE_DIR / ".env", override=False)
 
+_CADANGAN_ENV: dict | None = None
+
+
+def _cadangan_env(nama: str) -> str:
+    # Streamlit >= 1.67 mem-promote st.secrets ke os.environ, sehingga kunci dengan
+    # nilai kosong di .streamlit/secrets.toml menimpa nilai benar dari .env.
+    global _CADANGAN_ENV
+    if _CADANGAN_ENV is None:
+        _CADANGAN_ENV = {}
+        try:
+            for baris in (BASE_DIR / ".env").read_text(encoding="utf-8").splitlines():
+                baris = baris.strip()
+                if not baris or baris.startswith("#") or "=" not in baris:
+                    continue
+                kunci, nilai = baris.split("=", 1)
+                _CADANGAN_ENV[kunci.strip()] = nilai.strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return str(_CADANGAN_ENV.get(nama) or "")
+
 
 def kredensial(nama: str) -> str:
     try:
@@ -60,6 +80,8 @@ def kredensial(nama: str) -> str:
         nilai = None
     if nilai is None or not str(nilai).strip():
         nilai = os.getenv(nama, "")
+    if nilai is None or not str(nilai).strip():
+        nilai = _cadangan_env(nama)
     return str(nilai or "").strip()
 
 
@@ -70,6 +92,327 @@ FOTO_DIR = ASSETS / "profile_pics"
 MATERI_FILE = DATA_DIR / "materi.json"
 SOAL_FILE = DATA_DIR / "soal.json"
 MATERI_ASSET_DIR = ASSETS / "materi"
+
+# ============================================================
+# PENGAMAN SIMULASI LOKAL
+# ------------------------------------------------------------
+# Bawaan HIDUP di semua instance (localhost maupun Streamlit Cloud).
+# Setiap RPC yang MENGUBAH data ditahan sebelum menyentuh jaringan, dicatat ke
+# folder lokal khusus simulasi (data_simulasi/), lalu dijawab dengan balasan
+# sintetis yang bentuknya sama seperti PostgREST supaya alur aplikasi tetap
+# jalan tanpa menulis ke produksi. Operasi BACA tetap diizinkan.
+# Matikan: QORI_SIMULASI_LOKAL=0 di .env / Streamlit Secrets, atau penewel
+# "Simulasi Lokal" di halaman Pengaturan (khusus Pengelola, hanya sesi itu).
+# ============================================================
+SIMULASI_DIR = BASE_DIR / "data_simulasi"
+SIMULASI_ENV = "QORI_SIMULASI_LOKAL"
+SIMULASI_MATI = ("0", "false", "off", "mati", "no", "tidak")
+
+# Daftar putih: nama RPC yang terbukti hanya membaca. Apa pun di luar daftar ini
+# ditahan (fail-closed) supaya RPC baru tidak lolos tanpa pemeriksaan.
+# KECUALIAN SADAR: qori_users_login. Tanpa token sesi tidak ada satu pun bacaan
+# yang bisa jalan. Fungsi ini SECURITY DEFINER dan menulis satu hal saja, yaitu
+# hash token sesi milik akun yang sedang login (supabase_migrasi_users.sql baris
+# 309-360: `update public.profiles set session_token_hash = ..., updated_at =
+# now()`). Ia tidak menyentuh nilai, profil siswa, hasil ujian, atau rekaman.
+SIMULASI_BACA = frozenset({
+    "qori_users_login", "qori_users_profile", "qori_users_has_profiles",
+    "qori_users_list", "qori_siswa_list",
+    "qori_settings_load", "qori_progress_load", "qori_progress_metadata_load",
+    "qori_riwayat_load", "qori_leaderboard_load", "qori_leaderboard_meta_load",
+    "qori_materi_load", "qori_bank_soal_load", "qori_assets_load",
+    "qori_shared_assets_load", "qori_profile_photo_load", "qori_pengumuman_load",
+    "qori_notifikasi_load", "qori_ai_history_load", "qori_hasil_ujian_label_load",
+    "qori_rekaman_ngaji_load", "qori_online_load",
+})
+# Akun dan data siswa adalah objek produksi: operasi ini tidak pernah
+# disintesis berhasil, selalu ditolak dengan pesan yang jujur.
+SIMULASI_DITOLAK = frozenset({
+    "qori_users_register", "qori_users_set_password", "qori_users_delete",
+})
+
+_SIMULASI_HITUNG = 0
+# Riwayat dimuat paralel per username, jadi jurnal/penyimpanan simulasi bisa
+# dipanggil dari beberapa thread sekaligus: tanpa kunci, baris jsonl bisa
+# tersisip sebagian dan hasil bisa hilang saat read-modify-write.
+_SIMULASI_LOCK = threading.RLock()
+
+
+def _simulasi_bawaan_aktif() -> bool:
+    return kredensial(SIMULASI_ENV).strip().lower() not in SIMULASI_MATI
+
+
+def _simulasi_lokal_aktif() -> bool:
+    try:
+        pilihan = st.session_state.get("simulasi_lokal")
+    except Exception:
+        pilihan = None
+    if isinstance(pilihan, bool):
+        return pilihan
+    return _simulasi_bawaan_aktif()
+
+
+def _simulasi_nomor(kata="sim") -> str:
+    global _SIMULASI_HITUNG
+    with _SIMULASI_LOCK:
+        _SIMULASI_HITUNG += 1
+        return f"{kata}-{int(time.time())}-{_SIMULASI_HITUNG:04d}"
+
+
+def _simulasi_waktu() -> str:
+    return datetime.utcnow().isoformat(timespec="seconds") + "+00:00"
+
+
+def _simulasi_baca_json(nama_file, bawaan):
+    try:
+        return json.loads((SIMULASI_DIR / nama_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return bawaan
+
+
+def _simulasi_tulis_json(nama_file, data):
+    try:
+        with _SIMULASI_LOCK:
+            SIMULASI_DIR.mkdir(parents=True, exist_ok=True)
+            (SIMULASI_DIR / nama_file).write_text(
+                json.dumps(data, ensure_ascii=False, indent=1, default=str),
+                encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _simulasi_galat_tulis(nama) -> str:
+    return (f"SIMULASI LOKAL aktif: {nama} diblokir agar data produksi Supabase "
+            "tidak berubah. Set QORI_SIMULASI_LOKAL=0 bila memang mau menulis.")
+
+
+def _simulasi_hasil_row(nama, p):
+    """Bentuk baris hasil seperti balasan Supabase, dipakai ulang saat baca."""
+    if nama == "qori_hasil_ujian_save":
+        return {
+            "id": _simulasi_nomor("sim-uji"),
+            "username": str(p.get("p_username") or ""),
+            "nama_siswa": str(p.get("p_nama_siswa") or ""),
+            "kelas": str(p.get("p_kelas") or ""),
+            "materi": str(p.get("p_materi") or ""),
+            "level": p.get("p_level"),
+            "skor": int(p.get("p_skor") or 0),
+            "jawaban": p.get("p_jawaban") or [],
+            "is_tes": bool(p.get("p_is_tes")),
+            "tipe": "ujian",
+            "autosave_key": str(p.get("p_autosave_key") or ""),
+            "created_at": str(p.get("p_created_at") or "") or _simulasi_waktu(),
+        }
+    return {
+        "id": _simulasi_nomor("sim-game"),
+        "username": str(p.get("p_username") or ""),
+        "nama_siswa": str(p.get("p_nama") or ""),
+        "mode": str(p.get("p_mode") or ""),
+        "materi": str(p.get("p_mode") or ""),
+        "level": p.get("p_level"),
+        "benar": int(p.get("p_benar") or 0),
+        "salah": int(p.get("p_salah") or 0),
+        "total_soal": int(p.get("p_total_soal") or 0),
+        "skor": int(p.get("p_poin") or 0),
+        "is_tes": bool(p.get("p_is_tes")),
+        "tipe": str(p.get("p_tipe") or "game"),
+        "autosave_key": str(p.get("p_autosave_key") or ""),
+        "created_at": str(p.get("p_created_at") or "") or _simulasi_waktu(),
+        "ok": True,
+    }
+
+
+def _simulasi_catat(nama, payload):
+    """Jurnal tulisan yang ditahan: bukti audit, tanpa token/password/base64."""
+    try:
+        st.session_state["_simulasi_ditahan"] = int(
+            st.session_state.get("_simulasi_ditahan") or 0) + 1
+    except Exception:
+        pass
+    ringkas = {}
+    for kunci, nilai in (payload or {}).items():
+        if kunci in ("p_token", "p_password", "p_new_password"):
+            continue
+        teks = str(nilai or "")
+        if kunci.endswith("base64") or kunci == "p_foto":
+            ringkas[kunci] = f"<{len(teks)} karakter>"
+        elif isinstance(nilai, (dict, list)):
+            ringkas[kunci] = json.dumps(nilai, ensure_ascii=False, default=str)[:4000]
+        else:
+            ringkas[kunci] = nilai
+    try:
+        with _SIMULASI_LOCK:
+            SIMULASI_DIR.mkdir(parents=True, exist_ok=True)
+            with open(SIMULASI_DIR / "tulis.jsonl", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"waktu": datetime.now().isoformat(timespec="seconds"),
+                                     "rpc": nama, "payload": ringkas},
+                                    ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        pass
+
+
+def _simulasi_balasan(nama, p):
+    """Balasan sintetis yang bentuknya sama dengan yang diharapkan pemanggil."""
+    waktu = _simulasi_waktu()
+    akun = str(st.session_state.get("user_username") or "")
+    if nama == "qori_settings_save":
+        _simulasi_simpan_settings(p)
+        echoed = copy.deepcopy(p.get("p_settings") or {})
+        # Antrean dianggap sudah jalan (sama seperti balasan server) supaya aksi
+        # tidak diulang terus-menerus saat state dipulihkan.
+        echoed["_qori_pending_actions"] = []
+        return [{"settings": echoed, "updated_at": waktu, "created_at": waktu}], None
+    if nama == "qori_users_update_profile":
+        return [{"username": akun or str(p.get("p_nama") or ""),
+                 "nama": p.get("p_nama"), "email": p.get("p_email"),
+                 "target": p.get("p_target"), "ok": True}], None
+    if nama == "qori_progress_save":
+        return [{"ok": True}], None
+    if nama in RESET_RPC_NAMES:
+        return [{"ok": True, "action_id": str(p.get("p_action_id") or ""),
+                 "username": akun, "clear_state": bool(p.get("p_clear_state")),
+                 "reset_siswa": bool(p.get("p_reset_siswa")),
+                 "categories": p.get("p_categories") or [], "created_at": waktu}], None
+    if nama in ("qori_hasil_ujian_save", "qori_hasil_game_save"):
+        baris = _simulasi_hasil_row(nama, p)
+        with _SIMULASI_LOCK:
+            db = _simulasi_baca_json("hasil.json", [])
+            if isinstance(db, list) and baris.get("autosave_key"):
+                db = [r for r in db
+                      if not (isinstance(r, dict)
+                              and r.get("autosave_key") == baris["autosave_key"])]
+                db.append(baris)
+                _simulasi_tulis_json("hasil.json", db)
+        return [baris], None
+    if nama == "qori_hasil_ujian_label_save":
+        with _SIMULASI_LOCK:
+            peta = _simulasi_baca_json("label.json", {})
+            peta = peta if isinstance(peta, dict) else {}
+            kunci = str(p.get("p_autosave_key") or "")
+            if kunci:
+                peta[kunci] = str(p.get("p_jenis") or "Biasa")
+                _simulasi_tulis_json("label.json", peta)
+        return [{"id": _simulasi_nomor("sim-label"), "autosave_key": kunci,
+                 "jenis_ujian": str(p.get("p_jenis") or "Biasa"), "created_at": waktu}], None
+    if nama in ("qori_notifikasi_state_save", "qori_shared_asset_delete"):
+        return True, None
+    if nama == "qori_profile_photo_delete":
+        return True, None
+    if nama == "qori_profile_photo_save":
+        return [{"id": _simulasi_nomor("sim-foto"), "ok": True}], None
+    if nama == "qori_leaderboard_meta_save":
+        return [{"ok": True, "updated_at": waktu}], None
+    if nama == "qori_siswa_upsert":
+        data = copy.deepcopy(p.get("p_data") or {})
+        if isinstance(data, dict):
+            data.setdefault("id", _simulasi_nomor("sim-siswa"))
+            data["updated_at"] = waktu
+            with _SIMULASI_LOCK:
+                db = _simulasi_baca_json("siswa.json", [])
+                if isinstance(db, list):
+                    db = [r for r in db if not (isinstance(r, dict) and str(r.get("id")) ==
+                                                str(data.get("id")))]
+                    db.append(data)
+                    _simulasi_tulis_json("siswa.json", db)
+        return [data], None
+    if nama == "qori_siswa_update_nilai":
+        return [{"id": str(p.get("p_nama") or ""), "nama": str(p.get("p_nama") or ""),
+                 "username": " ".join(str(p.get("p_nama") or "").lower().split()),
+                 f"nilai_{str(p.get('p_mode') or '').lower()}": p.get("p_nilai"),
+                 "ok": True}], None
+    if nama == "qori_siswa_deactivate":
+        return True, None
+    if nama == "qori_rekaman_ngaji_save":
+        return [{"rekaman_id": str(p.get("p_rekaman_id") or ""), "ok": True}], None
+    if nama == "qori_rekaman_ngaji_nilai":
+        return [{"rekaman_id": str(p.get("p_rekaman_id") or ""), "ok": True,
+                 "status": str(p.get("p_status") or ""),
+                 "skor": int(p.get("p_skor") or 0),
+                 "catatan_guru": str(p.get("p_catatan") or ""),
+                 "dinilai_oleh": akun, "dinilai_pada": waktu}], None
+    if nama in ("qori_online_touch_save", "qori_online_leave_save"):
+        return {"ok": True, "simulasi": True}, None
+    if nama in ("qori_pengumuman_save", "qori_notifikasi_send",
+                "qori_shared_asset_save"):
+        return [{"id": _simulasi_nomor("sim-aset"), "ok": True}], None
+    # Nama tidak dikenal: jangan pura-pura berhasil.
+    return None, _simulasi_galat_tulis(nama)
+
+
+def _simulasi_tahan_rpc(nama, payload):
+    """(True, (data, error)) bila operasi tulis harus dicegah dari Supabase."""
+    if not _simulasi_lokal_aktif() or nama in SIMULASI_BACA:
+        return False, (None, None)
+    _simulasi_catat(nama, payload)
+    if nama in SIMULASI_DITOLAK:
+        return True, (None, _simulasi_galat_tulis(nama))
+    return True, _simulasi_balasan(nama, payload or {})
+
+
+def _simulasi_tera_baca(nama, payload, data, error):
+    """Tempel hasil simulasi lokal ke hasil baca Supabase agar persisten.
+
+    Mengembalikan pasangan (data, error) seperti _rpc_konten.
+    """
+    if not _simulasi_lokal_aktif():
+        return data, error
+    # qori_hasil_ujian_label_load bisa gagal di produksi (RPC-nya belum dibuat),
+    # tetapi label yang sudah ditulis ke arsip simulasi tetap harus terbaca.
+    if error and nama != "qori_hasil_ujian_label_load":
+        return data, error
+    p = payload or {}
+    if nama == "qori_settings_load":
+        lokal = _simulasi_baca_json("settings.json", None)
+        if isinstance(lokal, dict) and isinstance(lokal.get("settings"), dict):
+            return [lokal], error
+        return data, error
+    if nama == "qori_riwayat_load":
+        milik = [r for r in _simulasi_baca_json("hasil.json", [])
+                 if isinstance(r, dict)
+                 and str(r.get("username") or "") == str(p.get("p_username") or "")]
+        if not milik:
+            return data, error
+        rows = list(data) if isinstance(data, list) else ([] if data is None else [data])
+        dikenal = {str(r.get("autosave_key") or "") for r in rows if isinstance(r, dict)}
+        for row in milik:
+            if str(row.get("autosave_key") or "") in dikenal:
+                continue
+            rows.append(row)
+        return rows, error
+    if nama == "qori_hasil_ujian_label_load":
+        peta = _simulasi_baca_json("label.json", {})
+        if not isinstance(peta, dict) or not peta:
+            return data, error
+        rows = list(data) if isinstance(data, list) else ([] if data is None else [data])
+        rows = [r for r in rows if isinstance(r, dict)]
+        dikenal = {str(r.get("autosave_key") or "") for r in rows}
+        for kunci, jenis in peta.items():
+            if kunci in dikenal or not jenis or jenis == "Biasa":
+                continue
+            rows.append({"autosave_key": kunci, "jenis_ujian": jenis,
+                         "nama_siswa": "", "created_at": ""})
+        return rows, error
+    return data, error
+
+
+def _simulasi_simpan_settings(payload):
+    """Simpan blob settings yang ditahan supaya state tetap ada setelah reload."""
+    data = (payload or {}).get("p_settings")
+    if isinstance(data, dict):
+        data = copy.deepcopy(data)
+        data["_qori_pending_actions"] = []
+        _simulasi_tulis_json("settings.json", {
+            "settings": data, "updated_at": _simulasi_waktu(),
+            "created_at": _simulasi_waktu()})
+
+
+def _simulasi_badge() -> str:
+    if not _simulasi_lokal_aktif():
+        return ""
+    return ('<span class="sb-simulasi" title="Tulisan ke Supabase diblokir. '
+            'Data produksi aman; hasil simulasi disimpan di data_simulasi/.">'
+            '🧪 SIMULASI LOKAL</span>')
 
 
 def asset_b64(nama: str) -> str:
@@ -430,15 +773,32 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
             + f'<div class="online-meta">{baris_dua}</div></div></div>',
             unsafe_allow_html=True,
         )
-    st.caption(T("Daftar dibaca dari penyimpanan bersama (Supabase) sehingga lintas "
-                 "perangkat: localhost dan situs streamlit.app saling terlihat. Sesi "
-                 "hilang otomatis setelah 5 menit tidak aktif atau saat logout.",
-                 "This list is read from the shared store (Supabase), so devices on "
-                 "localhost and streamlit.app see each other. A session drops after 5 "
-                 "minutes of inactivity or on logout.",
-                 "تُقرأ هذه القائمة من التخزين المشترك (Supabase) فأصبح localhost و"
-                 "streamlit.app يرى بعضهما. تختفي الجلسة بعد ٥ دقائق من عدم النشاط "
-                 "أو عند تسجيل الخروج."))
+    if _simulasi_lokal_aktif():
+        st.caption(T("Mode SIMULASI LOKAL aktif: kehadiran sesi ini HANYA tercatat di "
+                     "proses ini dan tidak dikirim ke penyimpanan bersama (Supabase), "
+                     "jadi perangkat/instance lain tidak bisa melihat Anda. Operasi baca "
+                     "tetap jalan, sehingga baris lama dari perangkat lain masih bisa "
+                     "muncul. Sesi hilang otomatis setelah 5 menit tidak aktif atau saat "
+                     "logout.",
+                     "SIMULASI LOKAL mode is on: this session's presence is recorded in "
+                     "this process only and is never sent to the shared store (Supabase), "
+                     "so other devices/instances cannot see you. Reads still run, so older "
+                     "rows from other devices may still appear. A session drops after 5 "
+                     "minutes of inactivity or on logout.",
+                     "وضع المحاكاة المحلية مفعّل: حضور هذه الجلسة يُسجَّل في هذه العملية "
+                     "فقط ولا يُرسل إلى التخزين المشترك (Supabase)، لذا لا ترى الأجهزة "
+                     "الأخرى وجودك. تبقى عمليات القراءة تعمل، فقد تظهر بيانات قديمة من "
+                     "أجهزة أخرى. تختفي الجلسة بعد ٥ دقائق من عدم النشاط أو عند الخروج."))
+    else:
+        st.caption(T("Daftar dibaca dari penyimpanan bersama (Supabase) sehingga lintas "
+                     "perangkat: localhost dan situs streamlit.app saling terlihat. Sesi "
+                     "hilang otomatis setelah 5 menit tidak aktif atau saat logout.",
+                     "This list is read from the shared store (Supabase), so devices on "
+                     "localhost and streamlit.app see each other. A session drops after 5 "
+                     "minutes of inactivity or on logout.",
+                     "تُقرأ هذه القائمة من التخزين المشترك (Supabase) فأصبح localhost و"
+                     "streamlit.app يرى بعضهما. تختفي الجلسة بعد ٥ دقائق من عدم النشاط "
+                     "أو عند تسجيل الخروج."))
 
 
 MENU_SLUGS = {
@@ -1991,6 +2351,9 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .sb-user .sb-nama { font-size:12.5px; font-weight:700; color:#fff; line-height:1.25; }
 .sb-user .sb-peran { font-size:10.5px; color:#c9dcff; margin-top:1px; line-height:1.35;
   white-space:normal; }
+.sb-simulasi { display:inline-block; margin:0 6px 10px; padding:3px 9px; border-radius:999px;
+  font-size:10.5px; font-weight:700; letter-spacing:.4px; color:#ffd699;
+  background:#f59e0b22; border:1px solid #f59e0b66; }
 .sb-nav { display:flex; flex-direction:column; gap:2px; margin-top:4px; }
 .nav-item { display:flex; align-items:center; gap:12px; padding:10px 13px; border-radius:11px;
   color:#d6e5ff !important; text-decoration:none !important; font-size:14px; font-weight:600;
@@ -2605,6 +2968,11 @@ def _hash_password_bcrypt(password: str) -> str:
 
 def daftar_akun_profiles_supabase(username: str, nama: str, password: str, role: str):
     """Insert langsung ke public.profiles memakai service key (tanpa RPC)."""
+    if _simulasi_lokal_aktif():
+        # Jalur ini tidak melewati _rpc_konten, jadi ditahan di sini.
+        _simulasi_catat("insert public.profiles", {"username": username, "nama": nama,
+                                                  "role": role})
+        return False, _simulasi_galat_tulis("insert public.profiles")
     client, error = get_supabase_service_client()
     if error or client is None:
         return False, error or "Klien Supabase service tidak tersedia."
@@ -2630,6 +2998,10 @@ def daftar_akun_profiles_supabase(username: str, nama: str, password: str, role:
 
 def daftar_siswa_from_profiles_supabase(profile_row: dict, isian: dict):
     """Insert langsung ke public.siswa memakai service key (tanpa RPC)."""
+    if _simulasi_lokal_aktif():
+        _simulasi_catat("insert public.siswa", {"nama": isian.get("nama"),
+                                                "kelas": isian.get("kelas")})
+        return False, _simulasi_galat_tulis("insert public.siswa")
     client, error = get_supabase_service_client()
     if error or client is None:
         return False, error or "Klien Supabase service tidak tersedia."
@@ -2682,6 +3054,14 @@ def _galat_supabase_aman(pesan, payload: dict | None = None) -> str:
 
 
 def _rpc_konten(nama: str, payload: dict, timeout: int = 30):
+    """Satu-satunya pintu keluar HTTP ke Supabase: pengaman simulasi berlaku di sini."""
+    ditahan, balasan = _simulasi_tahan_rpc(nama, payload)
+    if ditahan:
+        return balasan
+    return _simulasi_tera_baca(nama, payload, *_rpc_jaringan(nama, payload, timeout))
+
+
+def _rpc_jaringan(nama: str, payload: dict, timeout: int = 30):
     url = kredensial("SUPABASE_URL")
     key = kredensial("SUPABASE_KEY") or kredensial("SUPABASE_ANON_KEY")
     if not url or not key:
@@ -6727,7 +7107,7 @@ def _ujian_label_semua():
     if isinstance(tersimpan, dict):
         return tersimpan
     token = str(st.session_state.get("supabase_session_token") or "")
-    if not token or _ujian_label_rpc_404_aktif():
+    if not token or (_ujian_label_rpc_404_aktif() and not _simulasi_lokal_aktif()):
         return {}
     result, error = _rpc_konten("qori_hasil_ujian_label_load", {"p_token": token})
     if error:
@@ -6735,7 +7115,8 @@ def _ujian_label_semua():
         if "HTTP 404" in teks or "PGRST202" in teks \
                 or "Could not find the function" in teks:
             st.session_state["_ujian_label_rpc_404"] = True
-        return {}
+        if not _simulasi_lokal_aktif():
+            return {}
     peta = {}
     for row in _daftar_rpc_konten(result):
         if not isinstance(row, dict):
@@ -7390,6 +7771,8 @@ with st.sidebar:
         _sb_peran = (f"🛡️ {T('Pengelola 2 - Admin', 'Manager 2 - Admin', 'المدير 2 - مسؤول')} | {_sb_nama} | "
                      + T("Akses Penuh", "Full Access", "وصول كامل"))
     _sb_foto = (st.session_state.get("foto_profil") or {}).get(_sb_nama)
+    if _simulasi_lokal_aktif():
+        st.markdown(_simulasi_badge(), unsafe_allow_html=True)
     if _sb_foto and _sb_foto.get("data"):
         if _sb_foto.get("path"):
             st.session_state["foto_profil_path"] = _sb_foto["path"]
@@ -9138,7 +9521,16 @@ REKAMAN_KRITERIA_SKOR = ("Kelancaran Huruf", "Makhraj", "Tajwid",
 
 
 def _rekaman_arsip_path():
+    if _simulasi_lokal_aktif():
+        # Arsip khusus simulasi: data/rekaman_ngaji.json produksi tidak disentuh.
+        SIMULASI_DIR.mkdir(parents=True, exist_ok=True)
+        return SIMULASI_DIR / "rekaman_ngaji.json"
     return DATA_DIR / "rekaman_ngaji.json"
+
+
+def _rekaman_arsip_teks() -> str:
+    """Nama folder/berkas arsip yang SEDANG dipakai, supaya pesan UI tidak bohong."""
+    return f"{_rekaman_arsip_path().parent.name}/rekaman_ngaji.json"
 
 
 def _rekaman_normal(rec) -> dict:
@@ -9245,8 +9637,8 @@ def _rekaman_banner_simpan():
     if galat:
         st.warning("🟠 " + opsi_aman(str(galat)))
     elif st.session_state.get("_rekaman_lokal_hanya"):
-        st.warning("🟠 Rekaman dibaca dari ARSIP LOKAL (data/rekaman_ngaji.json), "
-                   "bukan dari Supabase.")
+        st.warning("🟠 Rekaman dibaca dari ARSIP LOKAL (" + _rekaman_arsip_teks()
+                   + "), bukan dari Supabase.")
     elif st.session_state.get("_rekaman_supabase_ok"):
         st.caption("🟢 Rekaman dibaca dari Supabase; arsip lokal tetap jadi cadangan.")
 
@@ -9267,7 +9659,7 @@ def _rekaman_remote_muat() -> list:
         st.session_state.setdefault(
             "_rekaman_galat",
             "RPC qori_rekaman_ngaji_load belum ada di Supabase, jadi daftar ini "
-            "hanya berisi arsip lokal (data/rekaman_ngaji.json).")
+            "hanya berisi arsip lokal (" + _rekaman_arsip_teks() + ").")
         return []
     rows, error = _rpc_konten("qori_rekaman_ngaji_load", {"p_token": token},
                               timeout=25)
@@ -9278,7 +9670,7 @@ def _rekaman_remote_muat() -> list:
             st.session_state.setdefault(
                 "_rekaman_galat",
                 "RPC qori_rekaman_ngaji_load belum terpasang di Supabase (HTTP 404). "
-                "Rekaman hanya tersimpan di arsip lokal data/rekaman_ngaji.json.")
+                "Rekaman hanya tersimpan di arsip lokal " + _rekaman_arsip_teks() + ".")
         else:
             st.session_state.setdefault("_rekaman_galat", error)
         return []
@@ -9317,6 +9709,26 @@ def _rekaman_durasi_teks(detik) -> str:
 
 def _rekaman_status_teks(status) -> str:
     return REKAMAN_STATUS_SISWA.get(str(status or ""), str(status or "Terkirim"))
+
+
+def _rekaman_penilai_teks(rec) -> str:
+    """Siapa yang menilai sebuah rekaman: nama/username + waktunya bila ada."""
+    if not isinstance(rec, dict):
+        return ""
+    oleh = str(rec.get("dinilai_oleh") or "").strip()
+    nama = str(rec.get("dinilai_oleh_nama") or "").strip()
+    waktu = str(rec.get("dinilai_pada") or "").strip().replace("T", " ")[:16]
+    if oleh and oleh.casefold() == str(
+            st.session_state.get("user_username") or "").strip().casefold():
+        nama = str(st.session_state.get("user_name") or "").strip() or nama
+    tampil = nama or oleh
+    if not tampil:
+        return ""
+    if oleh and nama and oleh.casefold() != nama.casefold():
+        tampil = f"{nama} (@{oleh})"
+    elif oleh and not nama:
+        tampil = f"@{oleh}"
+    return tampil + (f" · {waktu}" if waktu else "")
 
 
 def _kelas_siswa_aktif() -> str:
@@ -9413,8 +9825,8 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         if not ok_lokal:
             return False, galat_lokal or "Rekaman gagal disimpan ke arsip lokal.", None
         rec["_lokasi"] = "lokal"
-        return True, ("hanya tersimpan di ARSIP LOKAL (data/rekaman_ngaji.json), "
-                      "belum masuk Supabase."), rec
+        return True, ("hanya tersimpan di ARSIP LOKAL (" + _rekaman_arsip_teks()
+                      + "), belum masuk Supabase."), rec
     result, error = _rpc_konten("qori_rekaman_ngaji_save", {
         "p_token": token,
         "p_rekaman_id": rec["rekaman_id"],
@@ -9438,7 +9850,20 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         rec["_lokasi"] = "lokal"
         return True, ("TIDAK tersimpan ke Supabase (" + pesan
                       + "). Yang tersimpan hanya salinan di arsip lokal "
-                      "data/rekaman_ngaji.json."), rec
+                      + _rekaman_arsip_teks() + "."), rec
+    if _simulasi_lokal_aktif():
+        # Balasan di atas sintetis (penulisan diblokir pengaman): arsip lokal
+        # satu-satunya tempat rekaman ini berada, jadi jangan klaim masuk Supabase.
+        _rekaman_batalkan_cache()
+        st.session_state["_rekaman_supabase_ok"] = False
+        st.session_state["_rekaman_lokal_hanya"] = True
+        if not ok_lokal:
+            return False, ("Rekaman ditahan pengaman SIMULASI LOKAL dan arsip lokal "
+                           "gagal ditulis: " + str(galat_lokal)), None
+        rec["_lokasi"] = "lokal"
+        return True, ("belum masuk Supabase karena pengaman SIMULASI LOKAL aktif; "
+                      f"rekaman hanya tersimpan di arsip lokal "
+                      f"{SIMULASI_DIR.name}/rekaman_ngaji.json."), rec
     rows = _daftar_rpc_konten(result)
     if rows and isinstance(rows[0], dict) and rows[0].get("rekaman_id"):
         rec = _rekaman_normal(rows[0])
@@ -9456,7 +9881,13 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
                           catatan: str, skor: int):
     if not rec_id or not status:
         return False, "Data penilaian tidak lengkap."
-    dinilai_oleh = str(st.session_state.get("user_name") or "").strip()
+    dinilai_username = str(st.session_state.get("user_username") or "").strip()
+    dinilai_nama = str(st.session_state.get("user_name") or "").strip()
+    # Kolom dinilai_oleh di Supabase diisi SERVER dari p_token (lihat
+    # supabase_rekaman_ngaji_2026-12-02.sql: dinilai_oleh = v_username), jadi
+    # tidak ada parameter penilai yang boleh dikirim dari klien.
+    dinilai_oleh = dinilai_username or dinilai_nama
+    dinilai_pada = datetime.now().strftime("%Y-%m-%d %H:%M")
     # Arsip lokal ditulis lebih dulu supaya penilaian tidak hilang saat Supabase
     # gagal. Rekaman yang cuma ada di Supabase tetap boleh dinilai.
     daftar = _rekaman_lokal_muat()
@@ -9469,6 +9900,8 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
             rec["catatan_guru"] = str(catatan or "")
             rec["skor"] = int(skor or 0)
             rec["dinilai_oleh"] = dinilai_oleh
+            rec["dinilai_oleh_nama"] = dinilai_nama or dinilai_username
+            rec["dinilai_pada"] = dinilai_pada
             ditemukan = True
             break
     galat_lokal = ""
@@ -9484,7 +9917,7 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
             return False, (galat_lokal or "Rekaman tidak ada di arsip lokal dan "
                                           "Supabase tidak aktif.")
         return True, ("penilaian hanya tersimpan di arsip lokal "
-                      "(data/rekaman_ngaji.json), belum masuk Supabase.")
+                      "(" + _rekaman_arsip_teks() + "), belum masuk Supabase.")
     result, error = _rpc_konten("qori_rekaman_ngaji_nilai", {
         "p_token": token,
         "p_rekaman_id": rec_id,
@@ -9503,8 +9936,35 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
                           + _galat_supabase_aman(str(error))
                           + "); yang tersimpan hanya arsip lokal.")
         return False, error
+    if _simulasi_lokal_aktif():
+        # Balasan di atas sintetis: tidak ada satu pun baris yang berubah di
+        # Supabase, jadi identitas penilai cukup dilaporkan tersimpan di arsip lokal.
+        st.session_state["_rekaman_supabase_ok"] = False
+        st.session_state["_rekaman_lokal_hanya"] = True
+        if not ditemukan:
+            return False, ("penilaian ditahan pengaman SIMULASI LOKAL dan rekaman ini "
+                           "tidak ada di arsip lokal.")
+        return True, ("penilaian TIDAK masuk Supabase (pengaman SIMULASI LOKAL aktif); "
+                      f"yang tersimpan hanya arsip lokal {SIMULASI_DIR.name}/.")
     st.session_state["_rekaman_supabase_ok"] = True
     st.session_state["_rekaman_lokal_hanya"] = not ditemukan
+    if ditemukan:
+        # Salinan identitas penilai dari server (kolom dinilai_oleh/dinilai_pada)
+        # supaya arsip lokal tidak menyimpan nilai yang berbeda.
+        balasan = _daftar_rpc_konten(result)
+        baris = balasan[0] if balasan and isinstance(balasan[0], dict) else {}
+        ubah = False
+        for rec in daftar:
+            if str(rec.get("rekaman_id") or "") != str(rec_id):
+                continue
+            for kunci in ("dinilai_oleh", "dinilai_pada"):
+                nilai = str(baris.get(kunci) or "").strip()
+                if nilai and str(rec.get(kunci) or "") != nilai:
+                    rec[kunci] = nilai
+                    ubah = True
+            break
+        if ubah:
+            _rekaman_lokal_simpan(daftar)
     if not ditemukan:
         return True, ("nilai masuk Supabase, tetapi rekaman ini tidak ada di arsip "
                       "lokal, jadi cadangan lokalnya kosong.")
@@ -26203,7 +26663,7 @@ def _ujian_label_pasang(autosave_key, jenis):
                        "hasil ujian ini tidak ada.")
     peta[str(autosave_key)] = jenis
     token = str(st.session_state.get("supabase_session_token") or "")
-    if not token or _ujian_label_rpc_404_aktif():
+    if not token or (_ujian_label_rpc_404_aktif() and not _simulasi_lokal_aktif()):
         return False, ("Label " + jenis + " baru tersimpan di state lokal. RPC "
                        "qori_hasil_ujian_label_save belum terpasang di Supabase, "
                        "sehingga label hilang saat riwayat dibaca ulang dari server.")
@@ -26217,6 +26677,12 @@ def _ujian_label_pasang(autosave_key, jenis):
             st.session_state["_ujian_label_rpc_404"] = True
         return False, ("Gagal memasang label " + jenis + " di Supabase: "
                        + _galat_supabase_aman(str(error)))
+    if _simulasi_lokal_aktif():
+        # Balasan RPC di atas sintetis (penulisan label ditahan pengaman): jangan
+        # mengklaim label sudah terpasang di Supabase.
+        return False, ("Label " + jenis + " hanya tersimpan di arsip lokal "
+                       + f"{SIMULASI_DIR.name}/label.json karena pengaman SIMULASI "
+                       "LOKAL aktif — belum masuk Supabase.")
     rows = _daftar_rpc_konten(result)
     if not rows:
         return False, ("Label " + jenis + " dikirim, tetapi Supabase tidak "
@@ -26245,6 +26711,9 @@ def _ujian_mulai(siswa, kategori, materi, jumlah, menit, mode,
         "skor": 0, "benar": 0, "waktu": 0, "jawaban": [None] * int(jumlah),
     }
     _tutup_sesi("ujian_ai")
+    # Jenis Tes tidak boleh mewarisi pilihan sesi berikutnya: radio dikembalikan ke
+    # "Biasa" supaya label PRE/POST selalu dipilih sadar untuk tiap attempts.
+    st.session_state.pop("ujian_jenis_pilih", None)
     st.rerun()
 
 
@@ -26591,8 +27060,8 @@ def _ujian_render_hasil(u):
             st.warning("🟠 " + str(u["_label_catatan"]))
         elif _jenis_tes_normal(u.get("jenis_tes")) != "Biasa":
             st.caption("🔖 " + str(_jenis_tes_normal(u.get("jenis_tes")))
-                       + " " + T("terpasang di Supabase.", "labelled in Supabase.",
-                                 "في قاعدة البيانات."))
+                       + ("tersimpan di arsip lokal (SIMULASI LOKAL)."
+                          if _simulasi_lokal_aktif() else "terpasang di Supabase."))
     elif u["mode"] == "latihan":
         st.warning("🟡 Mode Latihan - Nilai tidak disimpan")
 
@@ -27053,7 +27522,8 @@ def _proses_komponen_rekaman(nilai, kategori: str, materi: str):
 def _rekaman_ingatkan_siswa():
     teks = ("📢 Assalamu'alaikum anak-anak! Ayo segera setor rekaman ngaji di "
             "halaman 🎙️ Setor Ngaji: pilih Iqro' / Tahsin / Tahfidz, pilih materi, "
-            "rekam bacaanmu, lalu tekan KIRIM KE GURU. Terima kasih 🙏")
+            "rekam bacaanmu, lalu tekan tombol “Kirim Setoran ke Admin”. "
+            "Terima kasih 🙏")
     item = {"id": f"r{int(datetime.now().timestamp() * 1000)}", "teks": teks}
     st.session_state.setdefault("pengumuman", []).insert(0, item)
     _antre_autosave_bersama({
@@ -27145,6 +27615,10 @@ def page_rekaman_siswa():
         if catatan:
             st.warning("⚠️ Rekaman tersimpan, tetapi " + catatan
                        + " Status: Terkirim - Menunggu Dinilai.")
+        elif _simulasi_lokal_aktif():
+            st.warning("🟠 Rekaman tersimpan di ARSIP LOKAL "
+                       + _rekaman_arsip_teks() + " (pengaman SIMULASI LOKAL aktif, "
+                       "belum masuk Supabase). Status: Terkirim - Menunggu Dinilai.")
         else:
             st.success("✅ Rekaman terkirim dan tersimpan di Supabase. "
                        "Status: Terkirim - Menunggu Dinilai.")
@@ -27167,6 +27641,9 @@ def page_rekaman_siswa():
             uri = _rekaman_uri(rec)
             if uri:
                 st.audio(uri)
+            penilai = _rekaman_penilai_teks(rec)
+            if penilai:
+                st.caption("👤 Dinilai oleh: " + opsi_aman(penilai))
             if rec.get("catatan_guru"):
                 st.markdown("📝 **Catatan Guru:** " + opsi_aman(rec.get("catatan_guru")))
 
@@ -27191,6 +27668,10 @@ def page_rekaman_admin():
         if catatan:
             st.warning("⚠️ Penilaian '" + str(sukses.get("status") or "")
                        + "' tersimpan, tetapi " + catatan)
+        elif _simulasi_lokal_aktif():
+            st.warning("🟠 Penilaian '" + str(sukses.get("status") or "")
+                       + "' tersimpan di ARSIP LOKAL " + _rekaman_arsip_teks()
+                       + " (pengaman SIMULASI LOKAL aktif, belum masuk Supabase).")
         else:
             st.success("✅ Penilaian '" + str(sukses.get("status") or "")
                        + "' tersimpan di Supabase.")
@@ -27245,6 +27726,9 @@ def page_rekaman_admin():
                         f"{opsi_aman(rec.get('materi') or '')}")
             k2.caption(f"Tanggal: {opsi_aman(rec.get('tanggal') or '')}")
             k2.caption(f"Durasi: {_rekaman_durasi_teks(rec.get('durasi'))}")
+            penilai = _rekaman_penilai_teks(rec)
+            k2.caption("👤 " + ("Dinilai oleh: " + opsi_aman(penilai) if penilai
+                               else "Belum dinilai"))
             k3.markdown(f"Status: **{opsi_aman(_rekaman_status_teks(rec.get('status')))}**")
             uri = _rekaman_uri(rec)
             if uri:
@@ -27291,9 +27775,14 @@ def page_rekaman_admin():
                 st.caption("Nilai AI → " + opsi_aman(nilai_teks))
 
 
+def _rekap_jendela_terisi(rentang):
+    return bool(rentang and len(rentang) == 2
+                and rentang[0] is not None and rentang[1] is not None)
+
+
 def _rekap_windows_filter(rows, rentang):
     """Saring baris hasil berdasarkan jendela tanggal (rentang = (mulai, selesai))."""
-    if not rentang or len(rentang) != 2 or rentang[0] is None or rentang[1] is None:
+    if not _rekap_jendela_terisi(rentang):
         return list(rows)
     awal = datetime.combine(rentang[0], datetime.min.time())
     akhir = datetime.combine(rentang[1], datetime.max.time())
@@ -27305,11 +27794,15 @@ def _rekap_windows_filter(rows, rentang):
     return out
 
 
-def _rekap_nilai_satu(rows, nama, jenis, rentang, cadangan_jendela=False):
+def _rekap_nilai_satu(rows, nama, jenis, rentang):
     """Ambil satu nilai PRE/POST terakhir untuk satu siswa.
 
-    cadangan_jendela=True dipakai bila belum ada label jenis_tes: semua nilai
-    ujian/manual di dalam jendela tanggal dianggap sebagai kelompok tes itu.
+    Hanya baris yang BERLABEL jenis tes yang dihitung; tanggal tidak pernah
+    dipakai untuk menebak jenis tes. Jendela tanggal hanya membatasi baris.
+    Karena satu baris hanya bisa punya satu label, nilai yang sama tidak mungkin
+    dipakai sebagai PRE sekaligus POST.
+
+    Return: (nilai, jumlah_baris, identitas_baris_terpilih).
     """
     kandidat = []
     for h in rows:
@@ -27319,16 +27812,17 @@ def _rekap_nilai_satu(rows, nama, jenis, rentang, cadangan_jendela=False):
             continue
         if h.get("skor") is None and not int(h.get("total") or 0):
             continue
-        berlabel = _jenis_tes_normal(h.get("jenis_tes"))
-        if berlabel == jenis:
-            kandidat.append(h)
-        elif berlabel == "Biasa" and cadangan_jendela:
-            kandidat.append(h)
-    kandidat = _rekap_windows_filter(kandidat, rentang)
+        if _jenis_tes_normal(h.get("jenis_tes")) != jenis:
+            continue
+        kandidat.append(h)
+    lolos = {_identitas_hasil(h)
+             for h in _rekap_windows_filter(kandidat, rentang)}
+    kandidat = [h for h in kandidat if _identitas_hasil(h) in lolos]
     if not kandidat:
-        return None, 0
+        return None, 0, None
     kandidat.sort(key=_nilai_urut_waktu)
-    return _nilai_dari_h(kandidat[-1]), len(kandidat)
+    terpilih = kandidat[-1]
+    return _nilai_dari_h(terpilih), len(kandidat), _identitas_hasil(terpilih)
 
 
 def _rekap_penelitian(hasil_semua):
@@ -27338,51 +27832,79 @@ def _rekap_penelitian(hasil_semua):
                                "ملخص البحث — القبلية والبعدية"),
                      expanded=False):
         st.caption(T(
-            "Nilai diambil dari data Nilai & Hasil milik 20 siswa Kelas XI. Tandai "
-            "ujian dengan Jenis Tes PRE-TEST / POST-TEST di halaman Ujian agar "
-            "terpisah. Jendela tanggal opsional.",
-            "Scores come from Scores & Results for the 20 Class XI students. Mark an "
-            "exam as PRE-TEST / POST-TEST on the Exam page to keep them separate. "
-            "Date windows are optional.",
-            "الدرجات من سجل الدرجات. وسّم الاختبار كنوعي قبلي/بعدي في صفحة الاختبار."))
+            "Nilai diambil dari data Nilai & Hasil milik 20 siswa Kelas XI. Label "
+            "Jenis Tes PRE-TEST / POST-TEST di halaman Ujian adalah SATU-SATUNYA "
+            "penentu jenis tes; jendela tanggal hanya memfilter tanggal dan tidak "
+            "pernah menggantikan label.",
+            "Scores come from Scores & Results for the 20 Class XI students. The "
+            "PRE-TEST / POST-TEST exam label is the ONLY determinant of test type; "
+            "date windows merely filter dates and never replace a label.",
+            "وسم نوع الاختبار هو المحدد الوحيد؛ الفترة مجرد فلتر تاريخ."))
         w1, w2 = st.columns(2)
         jendela_pre = w1.date_input(T("Jendela Tanggal PRE-TEST", "Pre-test window",
                                       "الفترة الزمنية للقبلية"),
                                     value=(), key="rekap_jendela_pre",
-                                    help=T("Kosongkan bila tidak membatasi tanggal.",
-                                           "Leave empty to ignore dates.",
-                                           "اتركه فارغًا لتجاهل التاريخ."))
+                                    help=T("Kosong = semua tanggal. Jendela hanya "
+                                           "memfilter tanggal; jenis tes selalu dari "
+                                           "label PRE-TEST/POST-TEST.",
+                                           "Empty = all dates. The window only filters "
+                                           "dates; the test type always comes from the "
+                                           "PRE/POST label.",
+                                           "الفترة للفلترة فقط؛ النوع من الوسم دائمًا."))
         jendela_post = w2.date_input(T("Jendela Tanggal POST-TEST", "Post-test window",
                                        "الفترة الزمنية للبعدية"),
                                      value=(), key="rekap_jendela_post")
 
         ada_label = any(_jenis_tes_normal(h.get("jenis_tes")) != "Biasa"
                         for h in hasil_semua)
-        if not ada_label:
+        punya_nilai = [h for h in hasil_semua
+                       if h.get("tipe") in ("ujian", "manual")
+                       and (h.get("skor") is not None or int(h.get("total") or 0))]
+        tanpa_label = [h for h in punya_nilai
+                       if _jenis_tes_normal(h.get("jenis_tes")) == "Biasa"]
+        if tanpa_label:
+            st.warning("⚠️ " + T(
+                f"{len(tanpa_label)} hasil belum berlabel PRE-TEST/POST-TEST sehingga "
+                "TIDAK dihitung di rekap. Jendela tanggal hanya memfilter tanggal, "
+                "bukan pengganti label — tandai Jenis Tes di halaman Ujian agar "
+                "nilainya masuk.",
+                f"{len(tanpa_label)} results have no PRE/POST label and are NOT counted "
+                "in the recap. Date windows only filter dates, they never replace a "
+                "label — set the exam type on the Exam page.",
+                "بدون وسم لا تُحسب النتيجة في الملخص؛ الفترة مجرد مرشّح تاريخ."))
+        elif not ada_label:
             st.info("💡 " + T(
-                "Belum ada nilai yang berlabel PRE-TEST/POST-TEST. Tanpa label, rekap "
-                "ini memakai semua nilai ujian/manual di dalam jendela tanggal sebagai "
-                "perkiraan — tandai nilai dengan label agar akurat.",
-                "No PRE/POST labels yet. Without labels this recap falls back to any "
-                "exam/manual score inside the date window — label scores for accuracy.",
-                "لا توجد وسوم بعد؛ بدونها يُستخدم أي درجة ضمن الفترة كتقدير."))
+                "Belum ada nilai yang berlabel PRE-TEST/POST-TEST, jadi rekap kosong. "
+                "Tandai Jenis Tes pada dua ujian berbeda per siswa di halaman Ujian.",
+                "No PRE/POST labels yet, so the recap is empty. Label two separate "
+                "exams per student on the Exam page.",
+                "لا توجد وسوم بعد؛ وسم اختبارين مختلفين لكل طالب."))
 
         tabel = []
+        pasangan_ditolak = []
         for no, d in enumerate(LB_SISWA, 1):
             nama = str(d.get("nama") or "").strip()
             if not nama:
                 continue
-            pre, n_pre = _rekap_nilai_satu(hasil_semua, nama, "PRE-TEST",
-                                           jendela_pre, cadangan_jendela=True)
-            post, n_post = _rekap_nilai_satu(hasil_semua, nama, "POST-TEST",
-                                             jendela_post, cadangan_jendela=True)
-            selisih = (post - pre) if (pre is not None and post is not None) else None
+            pre, n_pre, kunci_pre = _rekap_nilai_satu(
+                hasil_semua, nama, "PRE-TEST", jendela_pre)
+            post, n_post, kunci_post = _rekap_nilai_satu(
+                hasil_semua, nama, "POST-TEST", jendela_post)
+            # Satu baris nilai tidak boleh menjadi PRE sekaligus POST.
+            baris_sama = bool(pre is not None and post is not None
+                              and kunci_pre == kunci_post)
+            if baris_sama:
+                pasangan_ditolak.append(nama)
+            selisih = (post - pre) if (pre is not None and post is not None
+                                       and not baris_sama) else None
+            sumber = "Label" if (pre is not None or post is not None) else "-"
             tabel.append({
                 "No": no, "Nama": nama,
                 "Kelas": _kelas_dari_nama(nama) or "Kelas XI",
                 "PRE": pre, "POST": post, "Selisih": selisih,
                 "Tuntas KKM 75": ("Ya" if (post is not None and post >= BATAS_TUNTAS)
                                   else ("Belum" if post is not None else "-")),
+                "Sumber": sumber,
                 "Jml PRE": n_pre, "Jml POST": n_post,
             })
 
@@ -27435,27 +27957,41 @@ def _rekap_penelitian(hasil_semua):
         except Exception as galat:  # noqa: BLE001 - unduhan tidak boleh menghentikan halaman
             e1.error("CSV gagal dibuat: " + str(galat))
         try:
-            buf = io.BytesIO()
-            with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-                df.to_excel(xw, index=False, sheet_name="Rekap Penelitian")
-                ringkas = pd.DataFrame([
-                    {"Item": "Siswa berpasangan PRE+POST",
-                     "Nilai": f"{len(pairs)} / {len(tabel)}"},
-                    {"Item": "KKM", "Nilai": BATAS_TUNTAS},
-                    {"Item": "Rata-rata PRE", "Nilai": rata_pre},
-                    {"Item": "Rata-rata POST", "Nilai": rata_post},
-                    {"Item": "Rata-rata Selisih", "Nilai": rata_selisih},
-                    {"Item": f"Tuntas PRE (>= {BATAS_TUNTAS})", "Nilai": tuntas_pre},
-                    {"Item": f"Tuntas POST (>= {BATAS_TUNTAS})", "Nilai": tuntas_post},
-                ])
-                ringkas.to_excel(xw, index=False, sheet_name="Ringkasan")
+            # `_xlsx_bytes` tidak butuh openpyxl, jadi Excel tetap jalan di
+            # Streamlit Cloud (requirements.txt tidak memuat openpyxl).
+            kolom_x = list(df.columns)
+
+            def _isi_baris(vals):
+                vals = list(vals)
+                baris = vals + [""] * (len(kolom_x) - len(vals))
+                return baris[:len(kolom_x)]
+
+            ringkas = [
+                ("Siswa berpasangan PRE+POST", f"{len(pairs)} / {len(tabel)}"),
+                ("KKM", BATAS_TUNTAS),
+                ("Rata-rata PRE", rata_pre),
+                ("Rata-rata POST", rata_post),
+                ("Rata-rata Selisih", rata_selisih),
+                (f"Tuntas PRE (>= {BATAS_TUNTAS})", tuntas_pre),
+                (f"Tuntas POST (>= {BATAS_TUNTAS})", tuntas_post),
+                ("Sumber: hasil berlabel",
+                 sum(1 for r in tabel if r["Sumber"] == "Label")),
+                ("Hasil tanpa label PRE/POST (tidak dihitung)",
+                 len(tanpa_label)),
+                ("Pasangan ditolak (baris sama)", len(pasangan_ditolak)),
+            ]
+            baris_x = [_isi_baris(r.get(k) for k in kolom_x) for r in tabel]
+            baris_x += [_isi_baris([""]),
+                        _isi_baris(["RINGKASAN"]),
+                        _isi_baris(["Item", "Nilai"])]
+            baris_x += [_isi_baris([item, nilai]) for item, nilai in ringkas]
             e2.download_button(
                 "📊 " + T("Unduh Rekap (Excel)", "Download recap (Excel)", "تنزيل Excel"),
-                data=buf.getvalue(),
+                data=_xlsx_bytes(kolom_x, baris_x),
                 file_name=f"rekap_penelitian_qori_{datetime.now():%Y%m%d_%H%M}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument."
                      "spreadsheetml.sheet", use_container_width=True)
-        except Exception as galat:  # noqa: BLE001 - openpyxl bisa tidak terpasang
+        except Exception as galat:  # noqa: BLE001 - unduhan tidak boleh menghentikan halaman
             e2.caption("📎 Excel tidak tersedia: " + str(galat)
                        + " — gunakan unduhan CSV.")
 
@@ -27468,6 +28004,23 @@ def _rekap_penelitian(hasil_semua):
                 f"{len(tidak_lengkap)} طلاب تنقصهم درجة قبلية أو بعدية: ")
                 + ", ".join(tidak_lengkap[:10])
                 + ("…" if len(tidak_lengkap) > 10 else ""))
+
+        if pasangan_ditolak:
+            st.error("🚫 " + T(
+                "PRE dan POST siswa berikut berasal dari baris nilai yang sama, "
+                "sehingga peningkatan TIDAK dihitung: ",
+                "PRE and POST for these students come from the same score row, so the "
+                "gain is NOT computed: ",
+                "لم يُحسب الفرق للطلاب التاليين لأن المصدر واحد: ")
+                + ", ".join(pasangan_ditolak[:10])
+                + ("…" if len(pasangan_ditolak) > 10 else ""))
+        if not pairs:
+            st.info("ℹ️ " + T(
+                "Belum ada pasangan PRE + POST yang sah, jadi rekap peningkatan kosong. "
+                "Pasang label PRE-TEST dan POST-TEST pada dua ujian berbeda per siswa.",
+                "No valid PRE + POST pair yet, so the improvement recap is empty. Label "
+                "two different exams as PRE-TEST and POST-TEST per student.",
+                "لا يوجد زوج صالح بعد."))
 
 
 def page_nilai():
@@ -27568,6 +28121,15 @@ def page_nilai():
                        .reset_index().sort_values("Minggu"))
             df_tren["Minggu"] = df_tren["Minggu"].dt.strftime("%d/%m")
             st.line_chart(df_tren.set_index("Minggu")["Nilai"], height=250, color="#08a979")
+            if any(_jenis_tes_normal(h.get("jenis_tes")) != "Biasa" for h in hasil_semua):
+                st.caption("📉 " + T(
+                    "Grafik ini merata-rata SEMUA nilai per minggu (termasuk PRE-TEST, "
+                    "POST-TEST, dan setoran). Angka PRE vs POST yang terpisah dan tidak "
+                    "digabung ada di Rekap Penelitian.",
+                    "This chart averages ALL scores per week (including PRE/POST and "
+                    "setoran). The separate PRE vs POST figures are in the Research Recap.",
+                    "هذا الرسم يجمع كل الدرجات أسبوعيًا؛ أرقام القبلية والبعدية المنفصلة "
+                    "في ملخص البحث."))
         else:
             st.info(T("Belum ada nilai asli. Silakan mulai Ujian / Kuis dulu.",
                       "No real scores yet. Start an Exam / Quiz first.",
@@ -30409,6 +30971,50 @@ def page_pengaturan():
         unsafe_allow_html=True,
     )
     st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
+
+    with st.expander("🧪 " + T("Simulasi Lokal — pengaman tulis Supabase",
+                               "Local simulation — Supabase write guard",
+                               "محاكاة محلية — حماية الكتابة"),
+                     expanded=_simulasi_lokal_aktif()):
+        st.markdown(T(
+            "Selama mode simulasi aktif, semua perintah UBAH (autosave, hasil ujian, "
+            "game, progress, rekaman, penilaian, notifikasi, pengaturan, presence) "
+            "ditahan sebelum masuk ke Supabase dan disimpan ke folder lokal "
+            f"`{SIMULASI_DIR.name}/`. Operasi baca tetap jalan; data produksi tidak "
+            "berubah.",
+            "While simulation is on, every write (autosave, exam results, games, "
+            "progress, recordings, grading, notifications, settings, presence) is "
+            f"blocked before it reaches Supabase and stored locally in `{SIMULASI_DIR.name}/`. "
+            "Reads still work and production data stays untouched.",
+            "أثناء المحاكاة تُمنع كل عمليات الكتابة وتُحفظ محليًا."))
+        ukur, ket = st.columns([1, 2])
+        ukur.metric(T("Status", "Status", "الحالة"),
+                    "🧪 ON" if _simulasi_lokal_aktif() else "✍️ OFF")
+        ket.caption(T(
+            f"Tulisan yang ditahan sesi ini: {int(st.session_state.get('_simulasi_ditahan') or 0)}. "
+            f"Jurnal: {SIMULASI_DIR / 'tulis.jsonl'}",
+            f"Writes blocked this session: {int(st.session_state.get('_simulasi_ditahan') or 0)}. "
+            f"Journal: {SIMULASI_DIR / 'tulis.jsonl'}",
+            f"الكتابات الممنوعة في هذه الجلسة: {int(st.session_state.get('_simulasi_ditahan') or 0)}."))
+        if aku_pengelola():
+            st.checkbox(
+                T("Mode Simulasi Lokal (blokir semua tulis ke Supabase)",
+                  "Local simulation mode (block all Supabase writes)",
+                  "وضع المحاكاة المحلي"),
+                key="simulasi_lokal",
+                value=_simulasi_bawaan_aktif() if "simulasi_lokal" not in st.session_state
+                else bool(st.session_state.get("simulasi_lokal")),
+                help=T("Bawaan HIDUP di semua instance. Untuk mematikan permanen, isi "
+                       "QORI_SIMULASI_LOKAL=0 pada .env atau Streamlit Secrets. Perubahan "
+                       "di sini hanya berlaku untuk sesi browser ini.",
+                       "Default ON everywhere. To disable permanently set "
+                       "QORI_SIMULASI_LOKAL=0 in .env or Streamlit Secrets. This switch "
+                       "only affects the current browser session.",
+                       "الإيقاف الدائم بـ QORI_SIMULASI_LOKAL=0."))
+        else:
+            st.caption(T("Pengaturan mode simulasi hanya untuk Pengelola.",
+                         "Only Managers can change the simulation mode.",
+                         "الإعداد للمدير فقط."))
 
     simpan_cfg = st.session_state.setdefault("pengaturan_tersimpan", {})
     defaults = {
