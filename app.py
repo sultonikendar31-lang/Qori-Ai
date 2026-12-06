@@ -153,19 +153,58 @@ def _pesan_riset_terkunci() -> str:
 
 # ---------------------------------------------------------------------------
 # Presence "Siapa yang Online"
-# Registry hidup di satu proses server Streamlit lewat st.cache_resource, sehingga
-# bertahan antar-rerun dan terlihat oleh semua sesi browser di server yang sama.
-# Fitur ini sengaja TANPA Supabase/SQL.
+# Tier 1: registry in-process (st.cache_resource) -> selalu hidup, jadi fitur
+#         tetap jalan walau penyimpanan bersama belum dipasang.
+# Tier 2: tabel public.qori_online_users di Supabase -> daftar ini terbaca
+#         LINTAS perangkat/instance (localhost dan streamlit.app sekaligus).
+# Fungsi publik sesuai permintaan: update_online() dan get_online_users().
 # ---------------------------------------------------------------------------
 ONLINE_TTL_DETIK = 300
+# Tulis ke Supabase maximal sekali per 20 detik selama menu tidak berubah,
+# supaya tidak ada jeda jaringan di setiap klik dan kuota API aman.
+ONLINE_JEDA_TULIS_DETIK = 20
+ONLINE_JEDA_BACA_DETIK = 6
+ONLINE_JEDA_ULANG_DETIK = 60
 
 
 @st.cache_resource(show_spinner=False)
 def _online_store():
-    return {"kunci": threading.Lock(), "sesi": {}}
+    return {"kunci": threading.Lock(), "sesi": {},
+            "srv": {"waktu": 0.0, "coba": 0.0, "baris": []}}
 
 
-def _catat_online(nama: str, peran: str, menu: str):
+def _kunci_online(row: dict) -> str:
+    username = " ".join(str(row.get("username") or "").lower().split())
+    if username:
+        return "u:" + username
+    nama = " ".join(str(row.get("nama") or "").lower().split())
+    return ("n:" + nama) if nama else ""
+
+
+def _label_perangkat() -> str:
+    try:
+        kepala = dict(st.context.headers or {})
+    except Exception:
+        kepala = {}
+    ua = str(kepala.get("User-Agent") or "")
+    peramban = ""
+    for penanda, label in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"),
+                           ("Chrome/", "Chrome"), ("Safari/", "Safari")):
+        if penanda in ua:
+            peramban = label
+            break
+    sistem = ""
+    for penanda, label in (("Android", "Android"), ("iPhone", "iPhone"), ("iPad", "iPad"),
+                           ("Windows", "Windows"), ("Mac OS X", "macOS"), ("Linux", "Linux")):
+        if penanda in ua:
+            sistem = label
+            break
+    nama = " · ".join(x for x in (peramban, sistem) if x) or T("peramban", "browser", "متصفح")
+    host = str(kepala.get("host") or kepala.get("x-forwarded-host") or "").strip()
+    return (f"{nama} ({host})" if host else nama)[:120]
+
+
+def _catat_online(nama: str, peran: str, menu: str, username: str = ""):
     if not str(nama or "").strip():
         return
     id_sesi = st.session_state.get("_online_sesi_id")
@@ -177,7 +216,9 @@ def _catat_online(nama: str, peran: str, menu: str):
     with simpan["kunci"]:
         simpan["sesi"][id_sesi] = {
             "nama": str(nama).strip(), "peran": str(peran or "").strip(),
-            "menu": str(menu or "").strip(), "waktu": sekarang}
+            "menu": str(menu or "").strip(), "waktu": sekarang,
+            "username": " ".join(str(username or "").lower().split()),
+            "perangkat": _label_perangkat(), "sumber": "lokal"}
         for basi in [k for k, v in simpan["sesi"].items()
                      if sekarang - float(v.get("waktu") or 0) > ONLINE_TTL_DETIK]:
             simpan["sesi"].pop(basi, None)
@@ -185,30 +226,146 @@ def _catat_online(nama: str, peran: str, menu: str):
 
 def _lupa_online():
     id_sesi = st.session_state.pop("_online_sesi_id", None)
+    simpan = _online_store()
     if id_sesi:
-        simpan = _online_store()
         with simpan["kunci"]:
             simpan["sesi"].pop(id_sesi, None)
+    token = str(st.session_state.get("supabase_session_token") or "")
+    if token:
+        try:
+            _rpc_konten("qori_online_leave_save", {"p_token": token}, timeout=6)
+        except Exception:
+            pass
+    with simpan["kunci"]:
+        simpan["srv"] = {"waktu": 0.0, "coba": 0.0, "baris": []}
 
 
-def _daftar_online(nama_saya: str = "") -> list[dict]:
+def _tulis_online_supabase(username: str, nama: str, peran: str, menu: str) -> bool:
+    token = str(st.session_state.get("supabase_session_token") or "")
+    if not token:
+        return False
+    sekarang = time.time()
+    lalu = float(st.session_state.get("_online_tulis_pada") or 0)
+    menu_lama = str(st.session_state.get("_online_tulis_menu") or "")
+    gagal = float(st.session_state.get("_online_gagal_pada") or 0)
+    if lalu and menu_lama == str(menu or "") and sekarang - lalu < ONLINE_JEDA_TULIS_DETIK:
+        return False
+    if gagal and sekarang - gagal < ONLINE_JEDA_ULANG_DETIK:
+        return False
+    data, galat = _rpc_konten(
+        "qori_online_touch_save",
+        {"p_token": token, "p_nama": nama, "p_role": peran, "p_menu": menu,
+         "p_device": _label_perangkat(), "p_ttl_detik": ONLINE_TTL_DETIK}, timeout=6)
+    if galat:
+        st.session_state["_online_gagal_pada"] = sekarang
+        st.session_state["_online_supabase_galat"] = _galat_supabase_aman(
+            galat, {"p_token": token})[:200]
+        return False
+    st.session_state["_online_tulis_pada"] = sekarang
+    st.session_state["_online_tulis_menu"] = str(menu or "")
+    st.session_state.pop("_online_gagal_pada", None)
+    st.session_state.pop("_online_supabase_galat", None)
+    return bool(data)
+
+
+def update_online(username: str, nama: str, role: str, menu: str) -> bool:
+    """Catat kehadiran: selalu ke registry proses ini, lalu (throttled) ke Supabase."""
+    _catat_online(nama, role, menu, username)
+    return _tulis_online_supabase(username, nama, role, menu)
+
+
+def _baris_online_rpc(data) -> list[dict]:
+    if isinstance(data, dict):
+        isi = data.get("pengguna")
+        baris = isi if isinstance(isi, list) else [data]
+    elif isinstance(data, list):
+        baris = data
+    else:
+        baris = []
+    out = []
+    for row in baris:
+        if not isinstance(row, dict):
+            continue
+        try:
+            detik = int(float(row.get("detik_aktif")))
+        except (TypeError, ValueError):
+            try:
+                lalu = datetime.strptime(str(row.get("terakhir_aktif") or "")[:19],
+                                         "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                detik = int((datetime.now(timezone.utc) - lalu).total_seconds())
+            except (TypeError, ValueError):
+                continue
+        if detik < 0 or detik > ONLINE_TTL_DETIK:
+            continue
+        out.append({
+            "username": " ".join(str(row.get("username") or "").lower().split()),
+            "nama": str(row.get("nama_lengkap") or row.get("nama") or "").strip(),
+            "peran": str(row.get("role") or "").strip(),
+            "menu": str(row.get("menu_terbuka") or "").strip(),
+            "perangkat": str(row.get("device") or "").strip(),
+            "waktu": time.time() - detik, "sumber": "supabase"})
+    return out
+
+
+def _baca_online_supabase() -> list[dict]:
+    token = str(st.session_state.get("supabase_session_token") or "")
+    if not token or not aku_super_admin():
+        return []
+    sekarang = time.time()
+    simpan = _online_store()
+    with simpan["kunci"]:
+        payung = dict(simpan.get("srv") or {})
+    if sekarang - float(payung.get("waktu") or 0) < ONLINE_JEDA_BACA_DETIK:
+        return [dict(r) for r in (payung.get("baris") or [])]
+    if sekarang - float(payung.get("coba") or 0) < ONLINE_JEDA_ULANG_DETIK:
+        return []
+    with simpan["kunci"]:
+        simpan.setdefault("srv", {})["coba"] = sekarang
+    data, galat = _rpc_konten("qori_online_load",
+                              {"p_token": token, "p_ttl_detik": ONLINE_TTL_DETIK},
+                              timeout=6)
+    baris = [] if galat else _baris_online_rpc(data)
+    with simpan["kunci"]:
+        simpan["srv"] = {"waktu": sekarang if not galat else 0.0,
+                         "coba": sekarang, "baris": baris}
+    if galat:
+        st.session_state["_online_supabase_galat"] = _galat_supabase_aman(
+            galat, {"p_token": token})[:200]
+    else:
+        st.session_state.pop("_online_supabase_galat", None)
+    return [dict(r) for r in baris]
+
+
+def _registry_online() -> list[dict]:
     batas = time.time() - ONLINE_TTL_DETIK
     simpan = _online_store()
     with simpan["kunci"]:
-        baris = [dict(v) for v in simpan["sesi"].values()
-                 if float(v.get("waktu") or 0) >= batas]
+        return [dict(v) for v in simpan["sesi"].values()
+                if float(v.get("waktu") or 0) >= batas]
+
+
+def get_online_users() -> list[dict]:
+    """Semua sesi yang masih online (<= 5 menit) dari registry lokal + Supabase."""
+    baris = _registry_online()
+    baris.extend(_baca_online_supabase())
     per_orang: dict[str, dict] = {}
     for r in baris:
-        kunci = rapikan_nama(str(r.get("nama") or "")).casefold()
+        kunci = _kunci_online(r)
         if not kunci:
             continue
         lama = per_orang.get(kunci)
         if lama is None or float(r.get("waktu") or 0) > float(lama.get("waktu") or 0):
             per_orang[kunci] = r
-    hasil = sorted(per_orang.values(), key=lambda r: -float(r.get("waktu") or 0))
-    saya = rapikan_nama(str(nama_saya or "")).casefold()
+    return sorted(per_orang.values(), key=lambda r: -float(r.get("waktu") or 0))
+
+
+def _daftar_online(nama_saya: str = "", username_saya: str = "") -> list[dict]:
+    hasil = get_online_users()
+    kunci_saya = {_kunci_online({"nama": nama_saya}),
+                  _kunci_online({"username": username_saya})}
+    kunci_saya.discard("")
     for r in hasil:
-        r["saya"] = rapikan_nama(str(r.get("nama") or "")).casefold() == saya
+        r["saya"] = _kunci_online(r) in kunci_saya
     return hasil
 
 
@@ -229,14 +386,15 @@ def _tera_aktif_online(ts: float) -> str:
 def _label_peran_online(row: dict) -> str:
     peran = str(row.get("peran") or "")
     if peran == "Pengelola":
-        if level_pengelola(str(row.get("nama") or "")) == "super_admin":
+        identitas = str(row.get("username") or "") or str(row.get("nama") or "")
+        if level_pengelola(identitas) == "super_admin":
             return T("Pengelola 1", "Manager 1", "المدير 1")
         return T("Pengelola 2", "Manager 2", "المدير 2")
     return peran or T("-", "-", "-")
 
 
-def render_panel_online(nama_saya: str):
-    rows = _daftar_online(nama_saya)
+def render_panel_online(nama_saya: str, username_saya: str = ""):
+    rows = _daftar_online(nama_saya, username_saya)
     orang_lain = [r for r in rows if not r.get("saya")]
     judul = (T("Sedang Online", "Currently Online", "متصل الآن")
              + f": {len(rows)} " + T("orang", "people", "شخص"))
@@ -263,6 +421,8 @@ def render_panel_online(nama_saya: str):
             + T("Terakhir aktif", "Last active", "آخر نشاط") + ": "
             + opsi_aman(_tera_aktif_online(r.get("waktu"))) + " | 🟢 "
             + T("Online", "Online", "متصل"))
+        if r.get("perangkat"):
+            baris_dua += " · 💻 " + opsi_aman(r["perangkat"])
         st.markdown(
             f'<div class="online-item">{avatar}<div>'
             f'<b>{opsi_aman(nama)}</b> - {opsi_aman(_label_peran_online(r))}'
@@ -270,11 +430,15 @@ def render_panel_online(nama_saya: str):
             + f'<div class="online-meta">{baris_dua}</div></div></div>',
             unsafe_allow_html=True,
         )
-    st.caption(T("Daftar ini menghitung perangkat yang terhubung ke server QORI AI "
-                 "yang sama dalam 5 menit terakhir.",
-                 "This list counts devices connected to the same QORI AI server within "
-                 "the last 5 minutes.",
-                 "تُحسب الأجهزة المتصلة بنفس خادم QORI AI خلال ٥ دقائق الماضية."))
+    st.caption(T("Daftar dibaca dari penyimpanan bersama (Supabase) sehingga lintas "
+                 "perangkat: localhost dan situs streamlit.app saling terlihat. Sesi "
+                 "hilang otomatis setelah 5 menit tidak aktif atau saat logout.",
+                 "This list is read from the shared store (Supabase), so devices on "
+                 "localhost and streamlit.app see each other. A session drops after 5 "
+                 "minutes of inactivity or on logout.",
+                 "تُقرأ هذه القائمة من التخزين المشترك (Supabase) فأصبح localhost و"
+                 "streamlit.app يرى بعضهما. تختفي الجلسة بعد ٥ دقائق من عدم النشاط "
+                 "أو عند تسجيل الخروج."))
 
 
 MENU_SLUGS = {
@@ -6331,6 +6495,8 @@ def render_login():
                         st.stop()
                     _muat_tahap9_supabase()
                     _catat_aktivitas_harian()
+                    # Presence: langsung tulis begitu login berhasil (tanpa menunggu rerun).
+                    update_online(username, nama, peran, "Dashboard")
                     hasil_simpan = save_all_data()
                     if not hasil_simpan.get("ok"):
                         st.error("Gagal Tersimpan: "
@@ -7313,13 +7479,14 @@ with st.sidebar:
                            "تم تأجيل الخروج لأن البيانات لم تُحفظ: ")
                          + str(hasil_logout.get("error") or "Supabase gagal."))
                 st.stop()
+        # Presence dibersihkan SELAMA token masih ada supaya baris Supabase-nya ikut terhapus.
+        _lupa_online()
         st.session_state.user_name = ""
         st.session_state.user_role = ""
         st.session_state.pop("user_username", None)
         st.session_state.pop("supabase_session_token", None)
         st.session_state.pop("supabase_users_error", None)
         st.session_state.pop("pengelola_level", None)
-        _lupa_online()
         for _kunci_sesi in ("quiz", "mini", "ujian", "ujian_ai", "chat_ai"):
             st.session_state.pop(_kunci_sesi, None)
         for _kunci in list(st.session_state.keys()):
@@ -7861,11 +8028,15 @@ if notif_belum:
 
 menu = st.session_state.menu
 
-# Presence: setiap aktivitas (rerun) memperbarui cap waktu sesi browser ini.
+# Presence: setiap aktivitas (login, pindah menu, klik tombol, refresh) memperbarui
+# cap waktu sesi ini di registry lokal DAN di penyimpanan bersama (Supabase), sehingga
+# Perangkat lain — termasuk instance streamlit.app — ikut terlihat.
 # Semua peran dicatat; hanya Pengelola 1 / Super Admin yang boleh melihat daftar.
-_catat_online(nama_tampil, peran_tampil, menu)
+online_username = (str(st.session_state.get("user_username") or "").strip()
+                   or " ".join(str(nama_tampil or "").lower().split()))
+update_online(online_username, nama_tampil, peran_tampil, menu)
 if online_lihat:
-    online_baris = _daftar_online(nama_tampil)
+    online_baris = _daftar_online(nama_tampil, online_username)
     online_lain = sum(1 for r in online_baris if not r.get("saya"))
     if menu == "Dashboard":
         _angka = str(len(online_baris)) if len(online_baris) < 10 else "9+"
@@ -7913,7 +8084,7 @@ if menu == "Dashboard":
         if online_lihat:
             with st.container(key="online_btn"):
                 with st.popover("👥"):
-                    render_panel_online(nama_tampil)
+                    render_panel_online(nama_tampil, online_username)
         with st.container(key="user_chip"):
             with st.popover("👤"):
                 st.markdown('<div class="foto-menu-title">👤 Foto Profil</div>',
