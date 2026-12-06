@@ -9704,6 +9704,8 @@ def _rekaman_ngaji_semua(segar: bool = False) -> list:
 
 def _rekaman_durasi_teks(detik) -> str:
     detik = max(0, _int_aman(detik, 0))
+    if not detik:
+        return "belum terukur"
     return f"{detik // 60:02d}:{detik % 60:02d}"
 
 
@@ -9806,7 +9808,7 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         "kategori": kategori,
         "materi": materi,
         "mime": mime,
-        "durasi": max(1, int(round(float(durasi or 0))) or 1),
+        "durasi": max(0, int(round(float(durasi or 0)))),
         "nilai_ai": _nilai_ai_rekaman(raw, kategori, durasi),
         "status": "Terkirim",
         "catatan_guru": "",
@@ -27475,48 +27477,86 @@ def _nilai_render_detail(row, terbuka=False):
             st.rerun()
 
 
-_KOMPONEN_REKAM_NAMA = "qori_rekam_ngaji"
-_KOMPONEN_REKAM = None
+def _rekaman_durasi_dari_wav(raw: bytes) -> float:
+    """Detik dari berkas WAV (hasil st.audio_input). 0.0 bila tidak terukur."""
+    if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return 0.0
+    i, fmt, ukuran_data = 12, None, None
+    while i + 8 <= len(raw):
+        cid = raw[i:i + 4]
+        clen = int.from_bytes(raw[i + 4:i + 8], "little")
+        if cid == b"fmt ":
+            fmt = raw[i + 8:i + 8 + clen]
+        elif cid == b"data":
+            ukuran_data = clen
+            break
+        if clen <= 0:
+            break
+        i += 8 + clen + (clen % 2)
+    if not fmt or ukuran_data is None or len(fmt) < 16:
+        return 0.0
+    kanal = int.from_bytes(fmt[2:4], "little") or 1
+    laju = int.from_bytes(fmt[4:8], "little") or 0
+    bit = int.from_bytes(fmt[14:16], "little") or 16
+    per_denik = laju * kanal * max(1, bit // 8)
+    if not laju or per_denik <= 0:
+        return 0.0
+    return round(min(ukuran_data, len(raw)) / per_denik, 1)
 
 
-def _komponen_rekam_suara(key: str = "komponen_rekam_ngaji"):
-    # Frontend MediaRecorder ada di assets/qori_rekam_component/index.html
-    # (declared component). Nilainya dikirim balik via
-    # streamlit:setComponentValue dan diproses _proses_komponen_rekaman.
-    global _KOMPONEN_REKAM
-    if _KOMPONEN_REKAM is None:
-        _KOMPONEN_REKAM = components.declare_component(
-            _KOMPONEN_REKAM_NAMA,
-            path=str(ASSETS / "qori_rekam_component"))
-    return _KOMPONEN_REKAM(key=key, default=None)
+def _rekam_suara_siswa(kategori: str, materi: str):
+    """Kotak rekam 100% bawaan Streamlit (st.audio_input) - tanpa komponen custom.
 
-
-def _proses_komponen_rekaman(nilai, kategori: str, materi: str):
-    if not isinstance(nilai, dict):
+    st.audio_input memakai MediaRecorder di browser lalu mengirim berkas WAV,
+    jadi tidak ada berkas aset yang harus ada di server (penyebab crash
+    'No such component' di Streamlit Cloud).
+    """
+    rekam = st.audio_input(
+        T("Rekam bacaan kamu", "Record your reading", "سجّل تلاوتك"),
+        key="setor_rekam_suara")
+    if rekam is None:
+        st.info("Tekan tombol mikrofon, baca materinya sampai selesai, lalu tekan "
+                "stop. Setelah ada rekamannya, tombol “Kirim Setoran ke Admin” aktif.")
+        st.button("📤 Kirim Setoran ke Admin", key="setor_kirim_terkunci",
+                  disabled=True, use_container_width=True)
         return
-    if nilai.get("type") != "rekam_kirim":
-        return
-    b64 = str(nilai.get("base64") or "")
-    sidik = f"{str(nilai.get('size') or '')}|{b64[-64:]}"
-    if st.session_state.get("_rekam_proses_terakhir") == sidik:
-        return
-    st.session_state["_rekam_proses_terakhir"] = sidik
     try:
-        raw = base64.b64decode(b64, validate=True)
-    except (ValueError, TypeError):
-        st.error("Rekaman tidak valid. Silakan rekam ulang.")
+        raw = rekam.getvalue() or b""
+    except Exception:  # noqa: BLE001 - berkas tidak terbaca: minta rekam ulang
+        raw = b""
+    if not raw:
+        st.warning("Rekaman kosong. Tekan tombol mikrofon dan rekam lagi.")
         return
-    ok, catatan, rec = _rekaman_simpan(
-        raw, str(nilai.get("mime") or "audio/webm"),
-        float(nilai.get("durasi") or 0), kategori, materi)
-    if ok:
-        st.session_state["_rekam_terkirim"] = {
-            "catatan": str(catatan or ""),
-            "nama": str((rec or {}).get("nama_siswa") or ""),
-        }
-        st.rerun()
-    st.error("Rekaman BELUM tersimpan di mana pun: "
-             + str(catatan or "Supabase dan arsip lokal sama-sama gagal."))
+    mime = str(getattr(rekam, "type", "") or "").lower() or "audio/wav"
+    if mime not in REKAMAN_MIME_OK:
+        mime = "audio/wav"
+    durasi = _rekaman_durasi_dari_wav(raw) if mime in ("audio/wav", "audio/x-wav") else 0.0
+    cap = hashlib.md5(raw).hexdigest()
+    k1, k2 = st.columns([2.6, 1.4])
+    k1.audio(raw, format=mime)
+    k2.metric("Durasi rekaman", _rekaman_durasi_teks(durasi))
+    k2.caption(f"Format: {mime} · Ukuran: {len(raw) / 1024:.0f} KB · "
+               "Dengarkan dulu sebelum dikirim.")
+    if durasi <= 0:
+        st.caption("Durasi tidak terukur dari berkas audio ini - guru melihat "
+                   "'belum terukur', bukan angka palsu.")
+    if st.session_state.get("_rekam_proses_terakhir") == cap:
+        st.info("Setoran dengan rekaman yang sama sudah dikirim. "
+                "Rekam ulang kalau mau mengirim lagi.")
+        return
+    if st.button("📤 Kirim Setoran ke Admin", key="setor_kirim", type="primary",
+                 use_container_width=True):
+        st.session_state["_rekam_proses_terakhir"] = cap
+        ok, catatan, rec = _rekaman_simpan(raw, mime, durasi, kategori, materi)
+        if ok:
+            st.session_state["_rekam_terkirim"] = {
+                "catatan": str(catatan or ""),
+                "nama": str((rec or {}).get("nama_siswa") or ""),
+            }
+            st.rerun()
+        st.session_state.pop("_rekam_proses_terakhir", None)
+        st.error("Rekaman BELUM tersimpan di mana pun: "
+                 + str(catatan or "Supabase dan arsip lokal sama-sama gagal."))
 
 
 def _rekaman_ingatkan_siswa():
@@ -27595,17 +27635,14 @@ def page_rekaman_siswa():
               on_click=lambda: st.session_state.__setitem__("_setor_materi", materi))
     materi_aktif = st.session_state.get("_setor_materi") or ""
     if not materi_aktif:
-        st.info("Pilih materi dulu, baru tombol rekam aktif.")
-        st.button("🎙️ MULAI REKAM", key="setor_rekam_terkunci", disabled=True,
+        st.info("Pilih materi dulu, baru kotak rekam aktif.")
+        st.button("📤 Kirim Setoran ke Admin", key="setor_kirim_terkunci", disabled=True,
                   use_container_width=True)
     else:
         st.session_state["_setor_tanda"] = tanda_materi
         st.success(f"Materi dipilih: **{opsi_aman(materi_aktif)}** · "
                    f"Kategori: **{kategori}**")
-        nilai_komponen = _komponen_rekam_suara("setor_rekam")
-        if isinstance(nilai_komponen, dict) and nilai_komponen.get("type") == "rekam_izin":
-            st.warning("Izinkan microphone di browser untuk merekam suara.")
-        _proses_komponen_rekaman(nilai_komponen, kategori, materi_aktif)
+        _rekam_suara_siswa(kategori, materi_aktif)
 
     terkirim = st.session_state.pop("_rekam_terkirim", None)
     if isinstance(terkirim, bool):
