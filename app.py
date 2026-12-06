@@ -13,7 +13,9 @@ import os
 import random
 import re
 import secrets
+import threading
 import time
+import uuid
 import zipfile
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -40,6 +42,11 @@ try:
     from openai import OpenAI
 except ImportError:
     OpenAI = None
+
+try:
+    import bcrypt
+except ImportError:
+    bcrypt = None
 
 BASE_DIR = Path(__file__).resolve().parent
 if load_dotenv is not None:
@@ -108,7 +115,7 @@ def foto_data_uri(foto) -> str:
 
 BATAS_TUNTAS = 75
 MAX_LEVEL = 6
-AUTOSAVE_RPC_TIMEOUT = 2
+AUTOSAVE_RPC_TIMEOUT = 20
 XP_PER_LEVEL = 200
 MODE_LIST = ["Iqro'", "Tahsin", "Tahfidz"]
 RESET_KATEGORI_VALID = frozenset({
@@ -132,9 +139,144 @@ PENGELOLA = {}
 SUPER_ADMIN = {"kendar sultoni"}
 PENGELOLA_2 = {"syamsul hadi", "muhamad sidiq asyhari",
                "muhamad rais", "ade romli"}
-PESAN_AKSES_DITOLAK = ("⚠️ Akses Ditolak. Menu ini hanya untuk Pengelola 1 "
-                       "(Kendar Sultoni). Silakan minta izin ke Pengelola 1 "
-                       "terlebih dahulu.")
+def _pesan_akses_ditolak() -> str:
+    return T("⚠️ Halaman ini hanya untuk Pengelola.",
+             "⚠️ This page is for Managers only.",
+             "⚠️ هذه الصفحة للمسؤولين فقط.")
+
+
+def _pesan_riset_terkunci() -> str:
+    return T("🔒 Halaman ini hanya untuk Pengelola 1.",
+             "🔒 This page is for Manager 1 only.",
+             "🔒 هذه الصفحة للمدير 1 فقط.")
+
+
+# ---------------------------------------------------------------------------
+# Presence "Siapa yang Online"
+# Registry hidup di satu proses server Streamlit lewat st.cache_resource, sehingga
+# bertahan antar-rerun dan terlihat oleh semua sesi browser di server yang sama.
+# Fitur ini sengaja TANPA Supabase/SQL.
+# ---------------------------------------------------------------------------
+ONLINE_TTL_DETIK = 300
+
+
+@st.cache_resource(show_spinner=False)
+def _online_store():
+    return {"kunci": threading.Lock(), "sesi": {}}
+
+
+def _catat_online(nama: str, peran: str, menu: str):
+    if not str(nama or "").strip():
+        return
+    id_sesi = st.session_state.get("_online_sesi_id")
+    if not id_sesi:
+        id_sesi = uuid.uuid4().hex
+        st.session_state["_online_sesi_id"] = id_sesi
+    sekarang = time.time()
+    simpan = _online_store()
+    with simpan["kunci"]:
+        simpan["sesi"][id_sesi] = {
+            "nama": str(nama).strip(), "peran": str(peran or "").strip(),
+            "menu": str(menu or "").strip(), "waktu": sekarang}
+        for basi in [k for k, v in simpan["sesi"].items()
+                     if sekarang - float(v.get("waktu") or 0) > ONLINE_TTL_DETIK]:
+            simpan["sesi"].pop(basi, None)
+
+
+def _lupa_online():
+    id_sesi = st.session_state.pop("_online_sesi_id", None)
+    if id_sesi:
+        simpan = _online_store()
+        with simpan["kunci"]:
+            simpan["sesi"].pop(id_sesi, None)
+
+
+def _daftar_online(nama_saya: str = "") -> list[dict]:
+    batas = time.time() - ONLINE_TTL_DETIK
+    simpan = _online_store()
+    with simpan["kunci"]:
+        baris = [dict(v) for v in simpan["sesi"].values()
+                 if float(v.get("waktu") or 0) >= batas]
+    per_orang: dict[str, dict] = {}
+    for r in baris:
+        kunci = rapikan_nama(str(r.get("nama") or "")).casefold()
+        if not kunci:
+            continue
+        lama = per_orang.get(kunci)
+        if lama is None or float(r.get("waktu") or 0) > float(lama.get("waktu") or 0):
+            per_orang[kunci] = r
+    hasil = sorted(per_orang.values(), key=lambda r: -float(r.get("waktu") or 0))
+    saya = rapikan_nama(str(nama_saya or "")).casefold()
+    for r in hasil:
+        r["saya"] = rapikan_nama(str(r.get("nama") or "")).casefold() == saya
+    return hasil
+
+
+def _tera_aktif_online(ts: float) -> str:
+    detik = max(0, int(time.time() - float(ts or 0)))
+    if detik < 60:
+        return T("Baru saja", "Just now", "الآن")
+    if detik < 3600:
+        return T(f"{detik // 60} menit lalu", f"{detik // 60} min ago",
+                 f"قبل {detik // 60} دقيقة")
+    if detik < 86400:
+        return T(f"{detik // 3600} jam lalu", f"{detik // 3600} h ago",
+                 f"قبل {detik // 3600} ساعة")
+    return T(f"{detik // 86400} hari lalu", f"{detik // 86400} d ago",
+             f"قبل {detik // 86400} يوم")
+
+
+def _label_peran_online(row: dict) -> str:
+    peran = str(row.get("peran") or "")
+    if peran == "Pengelola":
+        if level_pengelola(str(row.get("nama") or "")) == "super_admin":
+            return T("Pengelola 1", "Manager 1", "المدير 1")
+        return T("Pengelola 2", "Manager 2", "المدير 2")
+    return peran or T("-", "-", "-")
+
+
+def render_panel_online(nama_saya: str):
+    rows = _daftar_online(nama_saya)
+    orang_lain = [r for r in rows if not r.get("saya")]
+    judul = (T("Sedang Online", "Currently Online", "متصل الآن")
+             + f": {len(rows)} " + T("orang", "people", "شخص"))
+    st.markdown(f'<div class="online-title">🟢 {judul}</div>', unsafe_allow_html=True)
+    if not orang_lain:
+        st.markdown(
+            '<div class="online-kosong">'
+            + T("Hanya Anda yang sedang online.", "Only you are online.",
+                "أنت متصل وحدك الآن.") + '</div>', unsafe_allow_html=True)
+        return
+    for r in rows:
+        nama = str(r.get("nama") or "")
+        foto = (st.session_state.get("foto_profil") or {}).get(nama)
+        inisial = "".join(k[0].upper() for k in nama.split()[:2]) or "•"
+        if foto and foto.get("data"):
+            avatar = (f'<img class="online-avatar" alt="" src="'
+                      f'{foto_data_uri(foto)}"/>')
+        else:
+            avatar = f'<span class="online-avatar">{opsi_aman(inisial)}</span>'
+        baris_dua = (
+            T("Sedang buka", "Viewing", "يفتح") + ": "
+            + (opsi_aman(r.get("menu") or T("belum ada halaman", "no page yet",
+                                            "لا صفحة بعد"))) + " | "
+            + T("Terakhir aktif", "Last active", "آخر نشاط") + ": "
+            + opsi_aman(_tera_aktif_online(r.get("waktu"))) + " | 🟢 "
+            + T("Online", "Online", "متصل"))
+        st.markdown(
+            f'<div class="online-item">{avatar}<div>'
+            f'<b>{opsi_aman(nama)}</b> - {opsi_aman(_label_peran_online(r))}'
+            + (" · " + T("Anda", "you", "أنت") if r.get("saya") else "")
+            + f'<div class="online-meta">{baris_dua}</div></div></div>',
+            unsafe_allow_html=True,
+        )
+    st.caption(T("Daftar ini menghitung perangkat yang terhubung ke server QORI AI "
+                 "yang sama dalam 5 menit terakhir.",
+                 "This list counts devices connected to the same QORI AI server within "
+                 "the last 5 minutes.",
+                 "تُحسب الأجهزة المتصلة بنفس خادم QORI AI خلال ٥ دقائق الماضية."))
+
+
 MENU_SLUGS = {
     "dashboard": "Dashboard",
     "belajar": "Belajar Ngaji",
@@ -306,7 +448,7 @@ SISWA_AWAL = [
     ("IMAM MANSYUR IBNU HULKARIM", "Tahfidz"),
     ("DAFFAN OKTAFFIL HIDAYAT", "Iqro'"),
 ]
-KELAS_OPSI = ["Kelas 4A", "Kelas 4B", "Kelas 5A", "Kelas 5B", "Kelas 6A"]
+KELAS_OPSI = ["Kelas XI"]
 
 SURAH_JUZ30 = [
     (78, "An-Naba'", 40, "Berita Besar"),
@@ -1924,14 +2066,6 @@ def aku_super_admin() -> bool:
     return aku_pengelola() and level_pengelola() == "super_admin"
 
 
-def _muat_permintaan_izin() -> list:
-    daftar = st.session_state.get("permintaan_izin")
-    if isinstance(daftar, list):
-        return daftar
-    state = st.session_state.get("_qori_user_state") or {}
-    daftar = state.get("permissions") if isinstance(state, dict) else []
-    st.session_state["permintaan_izin"] = list(daftar) if isinstance(daftar, list) else []
-    return st.session_state["permintaan_izin"]
 
 
 def _generasi_reset_hasil(action: dict, reset_action_id: str,
@@ -2049,135 +2183,6 @@ def _batalkan_autosave_bersama_gagal():
     st.session_state["_autosave_failed_sig"] = json.dumps(
         {"settings": _kumpulkan_pengaturan(), "state": _kumpulkan_state()},
         sort_keys=True, default=str)
-
-
-def _simpan_permintaan_izin(daftar: list):
-    st.session_state["permintaan_izin"] = daftar
-    state = st.session_state.get("_qori_user_state")
-    if not isinstance(state, dict):
-        state = _state_default()
-        st.session_state["_qori_user_state"] = state
-    state["permissions"] = copy.deepcopy(daftar)
-    return autosave_supabase()
-
-
-def _pulihkan_permintaan_izin(daftar: list):
-    st.session_state["permintaan_izin"] = copy.deepcopy(daftar)
-    state = st.session_state.get("_qori_user_state")
-    if isinstance(state, dict):
-        state["permissions"] = copy.deepcopy(daftar)
-
-
-def _izin_aktif(nama: str | None = None) -> bool:
-    if aku_super_admin():
-        return True
-    if not aku_pengelola():
-        return False
-    n = _username_pengelola(nama)
-    daftar = st.session_state.get("permintaan_izin")
-    if not isinstance(daftar, list):
-        daftar = _muat_permintaan_izin()
-    for p in daftar:
-        if str(p.get("username") or "").strip().lower() != n:
-            continue
-        if p.get("status") != "disetujui":
-            continue
-        try:
-            if datetime.fromisoformat(str(p.get("berlaku_hingga"))) > datetime.now():
-                return True
-        except (TypeError, ValueError):
-            continue
-    return False
-
-
-def _boleh_ubah() -> bool:
-    return aku_pengelola() and ((level_pengelola() == "super_admin")
-                                or _izin_aktif())
-
-
-def _izin_saya_terakhir() -> dict | None:
-    n = _username_pengelola()
-    daftar = st.session_state.get("permintaan_izin")
-    if not isinstance(daftar, list):
-        daftar = _muat_permintaan_izin()
-    for p in daftar:
-        if str(p.get("username") or "").strip().lower() == n:
-            return p
-    return None
-
-
-def _batas_izin_teks(p: dict) -> str:
-    try:
-        return datetime.fromisoformat(str(p.get("berlaku_hingga"))).strftime("%d/%m/%Y %H:%M")
-    except (TypeError, ValueError):
-        return "-"
-
-
-def kirim_permintaan_izin(aksi: str, alasan: str):
-    daftar = copy.deepcopy(_muat_permintaan_izin())
-    item_id = f"iz{secrets.token_hex(12)}"
-    daftar.insert(0, {
-        "id": item_id,
-        "local_id": item_id,
-        "username": _username_pengelola(),
-        "nama": st.session_state.get("user_name") or rapikan_nama(_username_pengelola()),
-        "aksi": aksi,
-        "alasan": alasan,
-        "waktu": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        "status": "menunggu",
-        "berlaku_hingga": "",
-    })
-    _antre_autosave_bersama({
-        "rpc": "qori_izin_request_save", "local_id": item_id,
-        "aksi": aksi, "alasan": alasan,
-    })
-    hasil = _simpan_permintaan_izin(daftar)
-    if not hasil.get("ok") and not hasil.get("shared_committed"):
-        _pulihkan_permintaan_izin(daftar[1:])
-        _batalkan_autosave_bersama_gagal()
-    return hasil
-
-
-def form_minta_izin(konteks: str):
-    if not aku_pengelola() or aku_super_admin():
-        return
-    if _izin_aktif():
-        st.success("✅ Izin edit aktif sampai "
-                   + _batas_izin_teks(_izin_saya_terakhir() or {})
-                   + ". Setelah waktu itu akses terkunci otomatis.")
-        return
-    terakhir = _izin_saya_terakhir()
-    pesan = st.session_state.pop(f"_izin_info_{konteks}", None)
-    if pesan:
-        st.success(pesan)
-    error_izin = st.session_state.pop(f"_izin_error_{konteks}", None)
-    if error_izin:
-        st.error(error_izin)
-    if terakhir and terakhir.get("status") == "menunggu":
-        st.info("📨 Permintaan izin Anda masih menunggu persetujuan Pengelola 1: "
-                + str(terakhir.get("aksi") or "-"))
-        return
-    with st.expander("📩 Minta Izin ke Pengelola 1", expanded=False):
-        with st.form(f"form_minta_izin_{konteks}"):
-            apa = st.text_area("Mau ubah apa?", key=f"izin_aksi_{konteks}",
-                               placeholder="Contoh: Tambah siswa baru")
-            alasan = st.text_area("Alasan", key=f"izin_alasan_{konteks}",
-                                  placeholder="Contoh: Ada siswa pindahan")
-            kirim = st.form_submit_button("Kirim Permintaan", type="primary",
-                                          key=f"izin_kirim_{konteks}")
-        if kirim:
-            if not apa.strip():
-                st.warning("Isi dulu bagian 'Mau ubah apa?'.")
-            else:
-                hasil = kirim_permintaan_izin(apa.strip(), alasan.strip())
-                if hasil.get("ok"):
-                    st.session_state[f"_izin_info_{konteks}"] = (
-                        "✅ Permintaan izin terkirim. Menunggu persetujuan "
-                        "Pengelola 1 (Kendar Sultoni).")
-                else:
-                    st.session_state[f"_izin_error_{konteks}"] = (
-                        "Gagal Tersimpan: " + str(hasil.get("error") or "Supabase tidak tersedia."))
-                st.rerun()
 
 
 def data_awal():
@@ -2410,6 +2415,85 @@ def get_supabase_client():
         return None, f"Gagal membuat klien Supabase: {exc}"
 
 
+@st.cache_resource(show_spinner=False)
+def get_supabase_service_client():
+    url = kredensial("SUPABASE_URL")
+    key = (kredensial("SUPABASE_SECRET_KEY")
+           or kredensial("SUPABASE_SERVICE_ROLE_KEY"))
+    if not url or not key:
+        return None, ("Service key Supabase belum dikonfigurasi "
+                      "(SUPABASE_SECRET_KEY di .env / secrets).")
+    if create_client is None:
+        return None, "Paket supabase belum terpasang. Jalankan: pip install supabase"
+    try:
+        return create_client(url, key), None
+    except Exception as exc:
+        return None, f"Gagal membuat klien Supabase service: {exc}"
+
+
+def _hash_password_bcrypt(password: str) -> str:
+    if bcrypt is None:
+        raise RuntimeError("Paket bcrypt belum terpasang. Jalankan: pip install bcrypt")
+    hashed = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=10))
+    # bcrypt Python menghasilkan $2b$; pgcrypto memakai $2a$ (kompatibel).
+    return hashed.decode("ascii").replace("$2b$", "$2a$", 1)
+
+
+def daftar_akun_profiles_supabase(username: str, nama: str, password: str, role: str):
+    """Insert langsung ke public.profiles memakai service key (tanpa RPC)."""
+    client, error = get_supabase_service_client()
+    if error or client is None:
+        return False, error or "Klien Supabase service tidak tersedia."
+    try:
+        cek = client.table("profiles").select("id").eq("username", username).limit(1).execute()
+        if cek.data:
+            return False, f"Username '{username}' sudah terdaftar."
+        hasil = client.table("profiles").insert({
+            "id": str(uuid.uuid4()),
+            "username": username,
+            "nama": nama,
+            "email": None,
+            "role": role,
+            "password_hash": _hash_password_bcrypt(password),
+        }).execute()
+    except Exception as exc:
+        return False, _galat_supabase_aman(str(exc))
+    row = (hasil.data or [None])[0]
+    if not row:
+        return False, "Insert profiles tidak mengembalikan baris."
+    return True, row
+
+
+def daftar_siswa_from_profiles_supabase(profile_row: dict, isian: dict):
+    """Insert langsung ke public.siswa memakai service key (tanpa RPC)."""
+    client, error = get_supabase_service_client()
+    if error or client is None:
+        return False, error or "Klien Supabase service tidak tersedia."
+    profile_id = str((profile_row or {}).get("id") or "").strip()
+    if not profile_id:
+        return False, "profile_id kosong; akun profiles belum tersimpan."
+    payload = {
+        "profile_id": profile_id,
+        "nama": str(isian.get("nama") or "").strip(),
+        "jenis_kelamin": str(isian.get("jenis_kelamin") or "").strip(),
+        "tanggal_lahir": str(isian.get("tanggal_lahir") or "").strip() or None,
+        "kelas": str(isian.get("kelas") or "").strip(),
+        "program": str(isian.get("program") or "").strip(),
+        "nis": str(isian.get("nis") or "").strip(),
+        "no_hp_ortu": str(isian.get("no_hp_ortu") or "").strip(),
+        "alamat": str(isian.get("alamat") or "").strip(),
+        "status_siswa": "Aktif",
+    }
+    try:
+        hasil = client.table("siswa").insert(payload).execute()
+    except Exception as exc:
+        return False, _galat_supabase_aman(str(exc))
+    row = (hasil.data or [None])[0]
+    if not row:
+        return False, "Insert siswa tidak mengembalikan baris."
+    return True, row
+
+
 def _rpc_users(nama: str, payload: dict):
     return _rpc_konten(nama, payload)
 
@@ -2419,6 +2503,8 @@ def _galat_supabase_aman(pesan, payload: dict | None = None) -> str:
     nilai_rahasia = [
         kredensial("SUPABASE_KEY"),
         kredensial("SUPABASE_ANON_KEY"),
+        kredensial("SUPABASE_SECRET_KEY"),
+        kredensial("SUPABASE_SERVICE_ROLE_KEY"),
         st.session_state.get("supabase_session_token"),
     ]
     for kunci in ("p_token", "p_password"):
@@ -2723,8 +2809,6 @@ def _kumpulkan_state() -> dict:
         "materi": list(favorites.get("materi") or []),
     }
     state["notes"] = list(state.get("notes") or [])
-    state["permissions"] = copy.deepcopy(
-        st.session_state.get("permintaan_izin") or state.get("permissions") or [])
     communications = state.get("communications")
     if not isinstance(communications, dict):
         communications = _state_default()["communications"]
@@ -2859,15 +2943,6 @@ def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
     st.session_state["_qori_badges"] = list(state.get("badges") or [])
     st.session_state["_qori_favorites"] = copy.deepcopy(state.get("favorites") or {})
     st.session_state["_qori_notes"] = copy.deepcopy(state.get("notes") or [])
-    izin_peta = {
-        str(item.get("id")): dict(item)
-        for item in state.get("permissions") or [] if isinstance(item, dict) and item.get("id")
-    }
-    for item in st.session_state.get("permintaan_izin") or []:
-        if isinstance(item, dict) and item.get("id"):
-            izin_peta[str(item["id"])] = dict(item)
-    if izin_peta:
-        st.session_state["permintaan_izin"] = list(izin_peta.values())
     communications = state.get("communications") or {}
     pengumuman_peta = {
         str(item.get("id")): dict(item)
@@ -2911,7 +2986,8 @@ def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
     menu_valid = {
         "Dashboard", "Belajar Ngaji", "Ujian", "Nilai & Hasil", "Leaderboard",
         "Materi", "Al-Qur'an (Juz 30)", "AI Assistant", "Data Siswa",
-        "Kelola Pengelola", "Pengaturan", "Setor Ngaji", "Riwayat Rekaman",
+        "Pendaftaran", "Kelola Pengelola", "Pengaturan", "Setor Ngaji",
+        "Riwayat Rekaman",
     }
     if ui.get("menu") in menu_valid:
         st.session_state["menu"] = ui["menu"]
@@ -3025,15 +3101,6 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
             payload.update({"p_recipient": str(action.get("recipient") or ""),
                             "p_source": str(action.get("source") or ""),
                             "p_teks": str(action.get("teks") or "")})
-        elif rpc == "qori_izin_request_save":
-            payload.update({"p_local_id": str(action.get("local_id") or ""),
-                            "p_aksi": str(action.get("aksi") or ""),
-                            "p_alasan": str(action.get("alasan") or "")})
-        elif rpc == "qori_izin_decide_save":
-            payload.update({"p_local_id": str(action.get("local_id") or ""),
-                            "p_setujui": bool(action.get("setujui")),
-                            "p_berlaku_hingga": str(action.get("berlaku_hingga") or ""),
-                            "p_request_username": str(action.get("request_username") or "")})
         elif rpc == "qori_shared_asset_save":
             payload.update({"p_asset_key": str(action.get("asset_key") or ""),
                             "p_nama": str(action.get("nama") or ""),
@@ -3347,6 +3414,19 @@ def _autosave_supabase_once(force_checkpoint=False):
         if (str(action.get("rpc") or "") in RESET_RPC_NAMES
                 and not action.get("action_id")):
             action["action_id"] = secrets.token_hex(8)
+    peran_sesi = st.session_state.get("user_role")
+    for action in actions:
+        if str(action.get("rpc") or "") not in (
+                "qori_shared_asset_save", "qori_shared_asset_delete"):
+            continue
+        kunci = str(action.get("asset_key") or "")
+        kunci_valid = (bool(re.fullmatch(r"^(student|materi):[^/\x00-\x1f\x7f]+", kunci))
+                       and len(kunci) <= 220)
+        if not kunci_valid or peran_sesi == "Siswa":
+            # Aset bersama hanya boleh disimpan Pengelola, dan key yang tidak
+            # valid selamanya gagal di RPC; tandai dibatalkan supaya antrean
+            # tidak mengulang error yang sama pada setiap autosave.
+            action["_qori_canceled"] = True
     reset_nilai_indices = [
         index for index, action in enumerate(actions)
         if (str(action.get("rpc") or "") == "qori_hasil_reset_save"
@@ -3382,9 +3462,16 @@ def _autosave_supabase_once(force_checkpoint=False):
         queue_settings["terakhir_disimpan"] = cap_waktu_lama
         ok, error = simpan_settings(queue_settings, checkpoint=True)
         if not ok:
-            return gagal("Antrean Supabase: " + (error or "RPC tidak mengonfirmasi antrean."),
-                         queue_settings)
-        queue_tersimpan = True
+            if st.session_state.get("user_role") != "Pengelola":
+                # Role non-Pengelola: lanjutkan eksekusi aksi data meski
+                # checkpoint pengaturan gagal, agar hasil game/ujian tetap
+                # tersimpan; kegagalan pengaturan tetap dilaporkan di akhir.
+                queue_tersimpan = False
+            else:
+                return gagal("Antrean Supabase: " + (error or "RPC tidak mengonfirmasi antrean."),
+                             queue_settings)
+        else:
+            queue_tersimpan = True
         checkpoint_settings = copy.deepcopy(
             last_settings_row.get("settings") or {}) if last_settings_row else {}
         kategori_checkpoint = _kategori_reset_eksternal(checkpoint_settings)
@@ -4134,37 +4221,6 @@ def _notifikasi_dari_rpc(value) -> tuple[list[dict], set[str]]:
     return aktif, dilihat
 
 
-def _izin_dari_rpc(value) -> list[dict]:
-    if not isinstance(value, list):
-        raise ValueError("RPC tidak mengembalikan array permintaan izin.")
-    hasil = []
-    for row in _daftar_rpc_konten(value):
-        payload = _tahap7_marker(row.get("pesan"), "<!--qori-izin:")
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(data, dict):
-            item = dict(data)
-        else:
-            username = " ".join(str(row.get("nama_pengelola") or "").strip().lower().split())
-            item = {
-                "username": username,
-                "nama": str(row.get("nama_pengelola") or username),
-                "aksi": "Permintaan izin",
-                "alasan": str(row.get("pesan") or ""),
-                "waktu": _tahap7_waktu(row.get("tanggal"), "%d/%m/%Y %H:%M"),
-                "status": "menunggu",
-                "berlaku_hingga": "",
-            }
-        item["id"] = str(row.get("id"))
-        item["status"] = {
-            "approved": "disetujui", "disetujui": "disetujui",
-            "rejected": "ditolak", "ditolak": "ditolak",
-        }.get(str(item.get("status") or "").casefold(), "menunggu")
-        item["waktu"] = item.get("waktu") or _tahap7_waktu(
-            row.get("tanggal"), "%d/%m/%Y %H:%M")
-        hasil.append(item)
-    return hasil
-
-
 def _gabung_pengumuman_tahap7(remote: list[dict]) -> list[dict]:
     return remote
 
@@ -4187,18 +4243,6 @@ def _gabung_notifikasi_tahap7(nama: str, remote: list[dict],
     return gabung, dilihat
 
 
-def _gabung_izin_tahap7(remote: list[dict]) -> list[dict]:
-    peta = {
-        str(item.get("id")): dict(item)
-        for item in st.session_state.get("permintaan_izin") or []
-        if isinstance(item, dict) and item.get("id")
-    }
-    for item in remote:
-        if isinstance(item, dict) and item.get("id"):
-            peta[str(item["id"])] = dict(item)
-    return list(peta.values())
-
-
 def _muat_tahap7_supabase():
     identitas = (
         " ".join(str(st.session_state.get("user_username")
@@ -4208,14 +4252,14 @@ def _muat_tahap7_supabase():
     )
     if (st.session_state.get("_tahap7_identitas") == identitas
             and all(st.session_state.get(kunci) is True for kunci in (
-                "_pengumuman_supabase_ok", "_notifikasi_supabase_ok", "_izin_supabase_ok"))):
+                "_pengumuman_supabase_ok", "_notifikasi_supabase_ok"))):
         return True
-    for kunci in ("_pengumuman_supabase_ok", "_notifikasi_supabase_ok", "_izin_supabase_ok"):
+    for kunci in ("_pengumuman_supabase_ok", "_notifikasi_supabase_ok"):
         st.session_state[kunci] = False
 
     token = st.session_state.get("supabase_session_token") or ""
     if not token:
-        for nama in ("qori_pengumuman_load", "qori_notifikasi_load", "qori_izin_load"):
+        for nama in ("qori_pengumuman_load", "qori_notifikasi_load"):
             _log_tahap7_supabase(nama, "error", error="Sesi Supabase belum tersedia.")
         return False
 
@@ -4223,7 +4267,6 @@ def _muat_tahap7_supabase():
     for nama_rpc, kunci_ok in (
         ("qori_pengumuman_load", "_pengumuman_supabase_ok"),
         ("qori_notifikasi_load", "_notifikasi_supabase_ok"),
-        ("qori_izin_load", "_izin_supabase_ok"),
     ):
         rows, error = _rpc_konten(nama_rpc, {"p_token": token})
         if error:
@@ -4234,7 +4277,7 @@ def _muat_tahap7_supabase():
                 remote = _pengumuman_dari_rpc(rows)
                 st.session_state.pengumuman = _gabung_pengumuman_tahap7(remote)
                 jumlah = len(remote)
-            elif nama_rpc == "qori_notifikasi_load":
+            else:
                 remote, remote_dilihat = _notifikasi_dari_rpc(rows)
                 gabung, dilihat = _gabung_notifikasi_tahap7(nama, remote, remote_dilihat)
                 st.session_state.setdefault("notif", {})[nama] = gabung
@@ -4245,10 +4288,6 @@ def _muat_tahap7_supabase():
                 st.session_state.notif_seq = max(
                     int(st.session_state.get("notif_seq", 0) or 0), max_id)
                 jumlah = len(remote)
-            else:
-                remote = _izin_dari_rpc(rows)
-                st.session_state.permintaan_izin = _gabung_izin_tahap7(remote)
-                jumlah = len(remote)
             st.session_state[kunci_ok] = True
             _log_tahap7_supabase(nama_rpc, "ok", jumlah)
         except Exception as exc:
@@ -4256,7 +4295,7 @@ def _muat_tahap7_supabase():
                 nama_rpc, "error", error=f"Format {nama_rpc} tidak valid: {exc}")
 
     siap = all(st.session_state.get(kunci) is True for kunci in (
-        "_pengumuman_supabase_ok", "_notifikasi_supabase_ok", "_izin_supabase_ok"))
+        "_pengumuman_supabase_ok", "_notifikasi_supabase_ok"))
     if siap:
         st.session_state["_tahap7_identitas"] = identitas
     return siap
@@ -4614,12 +4653,38 @@ def _muat_konten_supabase():
     if st.session_state.get("_konten_supabase_dicoba"):
         return
     st.session_state["_konten_supabase_dicoba"] = True
-    materi, _ = load_materi_supabase()
+    status = {}
+    materi, galat_materi = load_materi_supabase()
     if materi:
         _terapkan_materi_supabase(materi)
-    banks, _ = load_bank_soal_supabase()
+    banks, galat_bank = load_bank_soal_supabase()
     if banks:
         _terapkan_bank_soal_supabase(banks)
+    for nama, galat in (("qori_materi_load", galat_materi),
+                        ("qori_bank_soal_load", galat_bank)):
+        if not galat:
+            status[nama] = "ok"
+        elif "404" in str(galat) or "Could not find the function" in str(galat) \
+                or "PGRST202" in str(galat):
+            status[nama] = "404"
+        else:
+            status[nama] = _galat_supabase_aman(str(galat))[:180]
+    st.session_state["_konten_rpc_status"] = status
+
+
+def _konten_rpc_banner():
+    """Beri tahu Pengelola bila RPC konten belum terpasang, bukan diam-diam gagal."""
+    status = st.session_state.get("_konten_rpc_status") or {}
+    if not isinstance(status, dict) or not aku_pengelola():
+        return
+    belum = [nama for nama, isi in status.items() if isi != "ok"]
+    if not belum:
+        return
+    galat = ", ".join(f"{nama}: {status[nama]}" for nama in belum)
+    st.warning("🟠 Materi / bank soal Supabase belum terbaca (" + galat
+               + "). Aplikasi memakai konten bawaan file, jadi soal bisa berbeda dari "
+                 "yang ada di Supabase. RPC tersebut belum dijalankan di database — "
+                 "jalankan supabase_tahap6_rpc_2026-11-28.sql setelah Anda persetujui.")
 
 
 def get_riwayat_hasil(username: str):
@@ -4707,6 +4772,23 @@ def _lb_meta_simpan(meta):
 def _rpc_is_tes(row):
     return row.get("is_tes") is True or str(row.get("is_tes") or "").lower() in (
         "true", "1", "yes")
+
+
+JENIS_TES_OPSI = ("Biasa", "PRE-TEST", "POST-TEST")
+
+
+def _jenis_tes_normal(nilai):
+    """Label jenis tes; apa pun yang tidak dikenal dianggap 'Biasa'."""
+    teks = str(nilai or "").strip().upper().replace(" ", "-")
+    if teks in ("PRE", "PRE-TEST", "PRETEST"):
+        return "PRE-TEST"
+    if teks in ("POST", "POST-TEST", "POSTTEST"):
+        return "POST-TEST"
+    return "Biasa"
+
+
+def _ujian_label_rpc_404_aktif():
+    return bool(st.session_state.get("_ujian_label_rpc_404"))
 
 
 def _rpc_mode(row):
@@ -5794,8 +5876,8 @@ def _terapkan_revisi_reset_terpilih(result, categories):
 
 def _reset_terpilih_supabase(categories, checkpoint=None):
     kategori = sorted(set(categories or []) & RESET_KATEGORI_VALID)
-    if st.session_state.get("user_role") != "Pengelola" or not aku_super_admin():
-        return {"ok": False, "error": "Reset Data hanya untuk Pengelola 1."}
+    if not aku_pengelola():
+        return {"ok": False, "error": "Reset Data hanya untuk Pengelola."}
     if not kategori:
         return {"ok": False, "error": "Pilih minimal satu data yang akan direset."}
     if not isinstance(st.session_state.get("_qori_reset_checkpoint"), dict):
@@ -5857,8 +5939,8 @@ def _terapkan_reset_lokal(clear_state=False):
 
 
 def _reset_hasil_supabase(reset_siswa=False, clear_state=False, checkpoint=None):
-    if not aku_super_admin():
-        return {"ok": False, "reset_committed": False, "error": "HANYA_PENGELOLA_1"}
+    if not aku_pengelola():
+        return {"ok": False, "reset_committed": False, "error": "HANYA_PENGELOLA"}
     if not isinstance(st.session_state.get("_qori_reset_checkpoint"), dict):
         st.session_state["_qori_reset_checkpoint"] = copy.deepcopy(
             checkpoint or {
@@ -5915,7 +5997,6 @@ def _backup_reset_supabase():
     ai_rows = ambil("qori_ai_history_load", {"p_token": token})
     notifikasi_rows = ambil("qori_notifikasi_load", {"p_token": token})
     pengumuman_rows = ambil("qori_pengumuman_load", {"p_token": token})
-    izin_rows = ambil("qori_izin_load", {"p_token": token})
     leaderboard_rows = ambil("qori_leaderboard_load", {
         "p_mode": "", "p_kontrak": "agregat",
     })
@@ -5961,7 +6042,7 @@ def _backup_reset_supabase():
         "leaderboard": leaderboard_rows, "metadata_leaderboard": leaderboard_meta_rows,
         "materi": materi_rows, "bank_soal": bank_rows,
         "riwayat_ai": ai_rows, "notifikasi": notifikasi_rows,
-        "pengumuman": pengumuman_rows, "izin": izin_rows,
+        "pengumuman": pengumuman_rows,
     }
     kunci_rahasia = {
         "password", "password_hash", "p_password", "p_token", "session_token",
@@ -6007,9 +6088,16 @@ LOGIN_LOGO_SVG = (
 
 
 def render_login():
-    bg_login = "data:image/jpeg;base64," + base64.b64encode(
-        (BASE_DIR / "login-bg-portrait.jpeg").read_bytes()
-    ).decode("ascii")
+    try:
+        bg_login = "data:image/jpeg;base64," + base64.b64encode(
+            (BASE_DIR / "login-bg-portrait.jpeg").read_bytes()
+        ).decode("ascii")
+    except OSError:
+        # File latar tidak ikut tersalin -> halaman login tetap bisa dipakai,
+        # hanya laturnya diganti gradien.
+        bg_login = ""
+    lapis_bg = ("linear-gradient(180deg,rgba(2,8,20,.18),rgba(2,8,20,.32))"
+                + (f",url('{bg_login}')" if bg_login else "")) + ";"
     st.markdown(
         "<style>"
         "@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap');"
@@ -6017,7 +6105,7 @@ def render_login():
         "header[data-testid='stHeader'],[data-testid='stToolbar'],[data-testid='stDecoration'],"
         "[data-testid='stSidebar'],[data-testid='stSidebarCollapsedControl']{display:none !important}"
         f".login-backdrop{{position:fixed;inset:0;z-index:0;background-image:"
-        f"linear-gradient(180deg,rgba(2,8,20,.18),rgba(2,8,20,.32)),url('{bg_login}');"
+        f"{lapis_bg}"
         f"background-size:cover;background-position:center;background-repeat:no-repeat}}"
         ".stMarkdown:has(.login-backdrop){height:0 !important;min-height:0 !important;overflow:visible !important}"
         ".block-container{position:relative;z-index:1;max-width:1560px;padding:40px 48px 5vh !important}"
@@ -6268,7 +6356,7 @@ if not _muat_tahap7_supabase():
     _log_bersama = st.session_state.get("_log_supabase_tahap7") or {}
     _detail_bersama = next((item.get("error") for item in _log_bersama.values()
                             if item.get("status") == "error" and item.get("error")), "")
-    st.error("Data pengumuman/notifikasi/izin Supabase gagal dimuat: "
+    st.error("Data pengumuman/notifikasi Supabase gagal dimuat: "
              + opsi_aman(str(_detail_bersama or "RPC tidak mengonfirmasi data."))
              + ". Autosave dihentikan agar data remote tidak tertimpa.")
     st.stop()
@@ -6287,7 +6375,6 @@ if isinstance(_settings_kanonis, dict) and isinstance(
 _muat_tahap9_supabase()
 if st.session_state.pop("_tahap8_perlu_rerun", False):
     st.rerun()
-st.session_state["permintaan_izin"] = _muat_permintaan_izin()
 if st.session_state.get("user_role") == "Pengelola":
     st.session_state["pengelola_level"] = level_pengelola()
 else:
@@ -6439,6 +6526,7 @@ def _rpc_ke_hasil(row):
         "selesai": str(row.get("selesai") or tanggal),
         "username": str(row.get("username") or ""),
         "autosave_key": str(row.get("autosave_key") or ""),
+        "jenis_tes": _jenis_tes_normal(row.get("jenis_ujian") or row.get("jenis_tes")),
         "is_tes": False,
     }
 
@@ -6467,27 +6555,63 @@ def _sinkron_cache_hasil(rows):
     data["papan"] = papan
 
 
+def _ujian_label_semua():
+    """Peta autosave_key -> jenis_ujian dari Supabase, diambil sekali per sesi."""
+    tersimpan = st.session_state.get("_ujian_label_peta")
+    if isinstance(tersimpan, dict):
+        return tersimpan
+    token = str(st.session_state.get("supabase_session_token") or "")
+    if not token or _ujian_label_rpc_404_aktif():
+        return {}
+    result, error = _rpc_konten("qori_hasil_ujian_label_load", {"p_token": token})
+    if error:
+        teks = str(error)
+        if "HTTP 404" in teks or "PGRST202" in teks \
+                or "Could not find the function" in teks:
+            st.session_state["_ujian_label_rpc_404"] = True
+        return {}
+    peta = {}
+    for row in _daftar_rpc_konten(result):
+        if not isinstance(row, dict):
+            continue
+        kunci = str(row.get("autosave_key") or "").strip()
+        jenis = _jenis_tes_normal(row.get("jenis_ujian"))
+        if kunci and jenis != "Biasa":
+            peta[kunci] = jenis
+    st.session_state["_ujian_label_peta"] = peta
+    return peta
+
+
+def _label_riwayat_terapkan(rows):
+    """Tempelkan label PRE/POST dari Supabase (atau state sesi) ke baris riwayat."""
+    server = _ujian_label_semua()
+    lokal = st.session_state.get("_ujian_label_lokal")
+    lokal = lokal if isinstance(lokal, dict) else {}
+    for h in rows:
+        if _jenis_tes_normal(h.get("jenis_tes")) != "Biasa":
+            continue
+        kunci = str(h.get("autosave_key") or "")
+        label = server.get(kunci) or lokal.get(kunci)
+        if label:
+            h["jenis_tes"] = label
+    return rows
+
+
 def _muat_riwayat_nilai():
     if "_rekaman_hasil_rows" not in globals():
         # Dipanggil sebelum fungsi rekaman terdefinisi (jalur awal modul):
         # jangan membangun cache tanpa baris rekaman.
         cache = st.session_state.get("_nilai_riwayat_cache")
         return cache if isinstance(cache, list) else []
-    role = st.session_state.get("user_role")
-    if role == "Siswa":
-        nama = (st.session_state.get("user_name")
-                or st.session_state.data.get("profil", {}).get("nama"))
-        usernames = [st.session_state.get("user_username") or _username_siswa(nama)]
-    else:
-        usernames = [_username_siswa(nama) for nama, _ in SISWA_AWAL]
-        usernames.extend(
-            _username_siswa(d.get("nama"))
-            for d in st.session_state.data.get("siswa", []) or []
-            if str(d.get("nama") or "").strip()
-        )
-        pengirim = str(st.session_state.get("user_username") or "").strip()
-        if pengirim:
-            usernames.append(pengirim)
+    usernames = [_username_siswa(nama) for nama, _ in SISWA_AWAL]
+    usernames.extend(
+        _username_siswa(d.get("nama"))
+        for d in st.session_state.data.get("siswa", []) or []
+        if str(d.get("nama") or "").strip()
+    )
+    pengirim = str(st.session_state.get("user_username") or "").strip()
+    if pengirim:
+        usernames.append(pengirim)
     usernames = list(dict.fromkeys(u for u in usernames if u))
 
     def muat(username):
@@ -6528,6 +6652,7 @@ def _muat_riwayat_nilai():
         if identitas not in terlihat:
             terlihat.add(identitas)
             unik.append(rek_row)
+    _label_riwayat_terapkan(unik)
     unik.sort(key=lambda h: _lb_parse_tanggal(h.get("tanggal")) or datetime.min)
     if errors:
         st.session_state["_nilai_riwayat_error"] = str(errors[0])
@@ -6547,6 +6672,11 @@ def _muat_riwayat_nilai():
 
 def _riwayat_nilai():
     cache = st.session_state.get("_nilai_riwayat_cache")
+    if st.session_state.get("_nilai_riwayat_versi") != 2:
+        # Naikkan versi saat cakupan data riwayat berubah agar cache lama
+        # (misalnya hanya riwayat siswa yang login) tidak terus terpakai.
+        cache = None
+        st.session_state["_nilai_riwayat_versi"] = 2
     if not isinstance(cache, list) or st.session_state.get("_nilai_riwayat_incomplete"):
         cache = _muat_riwayat_nilai()
     return cache
@@ -7089,10 +7219,10 @@ with st.sidebar:
     _sb_peran = st.session_state.user_role or st.session_state.data["profil"]["peran"]
     _sb_level = level_pengelola() if st.session_state.get("user_role") == "Pengelola" else ""
     if _sb_level == "super_admin":
-        _sb_peran = f"👑 Pengelola 1 - Super Admin | {_sb_nama} | Akses Penuh"
+        _sb_peran = f"👑 {T('Pengelola 1 - Super Admin', 'Manager 1 - Super Admin', 'المدير 1 - مشرف عام')} | {_sb_nama} | {T('Akses Penuh', 'Full Access', 'وصول كامل')}"
     elif _sb_level == "pengelola_2":
-        _sb_peran = (f"🛡️ Pengelola 2 - Admin Terbatas | {_sb_nama} | "
-                     "Butuh Izin Pengelola 1 untuk Mengubah")
+        _sb_peran = (f"🛡️ {T('Pengelola 2 - Admin', 'Manager 2 - Admin', 'المدير 2 - مسؤول')} | {_sb_nama} | "
+                     + T("Akses Penuh", "Full Access", "وصول كامل"))
     _sb_foto = (st.session_state.get("foto_profil") or {}).get(_sb_nama)
     if _sb_foto and _sb_foto.get("data"):
         if _sb_foto.get("path"):
@@ -7146,27 +7276,18 @@ with st.sidebar:
                "nav_ai", "AI Assistant", icon=":material/smart_toy:")
     nav_button(T("Data Siswa", "Student Data", "بيانات الطلاب"),
                "nav_siswa", "Data Siswa", icon=":material/group:")
-    if _sb_level == "super_admin":
-        _jml_izin = sum(1 for p in st.session_state.get("permintaan_izin", [])
-                        if p.get("status") == "menunggu")
-        nav_button("👑 " + T("Kelola Pengelola", "Manage Managers", "إدارة المديرين")
-                   + (f" ({_jml_izin})" if _jml_izin else ""),
+    if _sb_level in ("super_admin", "pengelola_2"):
+        nav_button("📝 " + T("Pendaftaran", "Registration", "التسجيل"),
+                   "nav_pendaftaran", "Pendaftaran",
+                   icon=":material/how_to_reg:")
+        nav_button("👑 " + T("Kelola Pengelola", "Manage Managers", "إدارة المديرين"),
                    "nav_kelola_pengelola", "Kelola Pengelola",
                    icon=":material/admin_panel_settings:")
-    if _sb_level != "pengelola_2":
-        _label_set = (T("Pengaturan Aplikasi", "App Settings", "إعدادات التطبيق")
-                      if _sb_level == "super_admin" else
-                      T("Pengaturan", "Settings", "الإعدادات"))
-        nav_button(_label_set,
-                   "nav_pengaturan", "Pengaturan", icon=":material/settings:")
-    if _sb_level == "pengelola_2":
-        if _izin_aktif():
-            _sisa_izin = _izin_saya_terakhir() or {}
-            st.markdown(
-                '<div class="sb-status ok"><span class="sb-dot ok"></span>'
-                '✅ Izin edit aktif s.d. ' + opsi_aman(_batas_izin_teks(_sisa_izin))
-                + '</div>', unsafe_allow_html=True)
-        form_minta_izin("sidebar")
+    _label_set = (T("Pengaturan Aplikasi", "App Settings", "إعدادات التطبيق")
+                  if _sb_level in ("super_admin", "pengelola_2") else
+                  T("Pengaturan", "Settings", "الإعدادات"))
+    nav_button(_label_set,
+               "nav_pengaturan", "Pengaturan", icon=":material/settings:")
 
     st.markdown(
         '<div class="sb-status' + (' ok' if not _sb_error else '') + '">'
@@ -7198,7 +7319,7 @@ with st.sidebar:
         st.session_state.pop("supabase_session_token", None)
         st.session_state.pop("supabase_users_error", None)
         st.session_state.pop("pengelola_level", None)
-        st.session_state.pop("permintaan_izin", None)
+        _lupa_online()
         for _kunci_sesi in ("quiz", "mini", "ujian", "ujian_ai", "chat_ai"):
             st.session_state.pop(_kunci_sesi, None)
         for _kunci in list(st.session_state.keys()):
@@ -7224,8 +7345,7 @@ with st.sidebar:
                               "_log_supabase_konten"):
             st.session_state.pop(_kunci_konten, None)
         for _kunci_tahap7 in ("_tahap7_identitas", "_pengumuman_supabase_ok",
-                              "_notifikasi_supabase_ok", "_izin_supabase_ok",
-                              "_log_supabase_tahap7"):
+                              "_notifikasi_supabase_ok", "_log_supabase_tahap7"):
             st.session_state.pop(_kunci_tahap7, None)
         for _kunci_tahap8 in ("_tahap8_identitas", "_tahap8_perlu_rerun",
                               "_ai_supabase_ok", "_settings_supabase_ok",
@@ -7248,6 +7368,18 @@ with st.sidebar:
                             "pengumuman", "notif",
                             "notif_dilihat", "notif_dihapus"):
             st.session_state.pop(_kunci_user, None)
+        # Bekas data pengguna sebelumnya tidak boleh ikut ke sesi berikutnya.
+        for _kunci_sisa in ("login_pertama", "login_baru",
+                            "_rekaman_ngaji_cache", "_rekaman_ngaji_cache_ok",
+                            "_rekaman_supabase_ok", "_rekaman_rpc_404",
+                            "_rekaman_galat", "_rekaman_lokal_hanya",
+                            "_rekaman_arsip_korup", "_admin_rek_sukses",
+                            "_ujian_label_peta", "_ujian_label_lokal",
+                            "_ujian_label_rpc_404", "_konten_rpc_status",
+                            "_nilai_riwayat_error", "_siswa_pesan", "_siswa_warn",
+                            "_profil_pesan", "_profil_error",
+                            "_pengumuman_supabase_ok", "_notifikasi_supabase_ok"):
+            st.session_state.pop(_kunci_sisa, None)
         for _kunci in list(st.session_state.keys()):
             if _kunci.startswith("set_") or _kunci.startswith("belajar_level_"):
                 del st.session_state[_kunci]
@@ -7543,7 +7675,7 @@ def render_panel_notif(nama: str, peran: str):
             st.error("Gagal Tersimpan: "
                      + str(hasil.get("error") or "RPC Supabase gagal."))
         st.rerun()
-    if peran == "Pengelola" and aku_super_admin():
+    if peran == "Pengelola":
         with st.expander("📢 Buat Pengumuman"):
             isi = st.text_input("Isi pengumuman", key=f"pengumuman_isi_{nama}")
             if st.button("Kirim Pengumuman", type="primary", key=f"kirim_pengumuman_{nama}"):
@@ -7576,9 +7708,9 @@ peran_tampil = st.session_state.user_role or profil["peran"]
 if peran_tampil == "Pengelola":
     _lvl_tampil = level_pengelola()
     if _lvl_tampil == "super_admin":
-        peran_chip = "👑 Pengelola 1 · Super Admin"
+        peran_chip = "👑 " + T("Pengelola 1 · Super Admin", "Manager 1 · Super Admin", "المدير 1 · مشرف عام")
     elif _lvl_tampil == "pengelola_2":
-        peran_chip = "🛡️ Pengelola 2 · Admin Terbatas"
+        peran_chip = "🛡️ " + T("Pengelola 2 · Admin", "Manager 2 · Admin", "المدير 2 · مسؤول")
     else:
         peran_chip = peran_tampil
 else:
@@ -7587,6 +7719,8 @@ foto_per_user = st.session_state.setdefault("foto_profil", {})
 foto_aktif = foto_per_user.get(nama_tampil)
 perbarui_notifikasi(nama_tampil, peran_tampil)
 notif_belum = sum(1 for n in daftar_notif(nama_tampil) if not n["dibaca"])
+# Tombol "Siapa yang Online" hanya untuk Pengelola 1 / Super Admin.
+online_lihat = aku_super_admin()
 
 st.markdown(
     "<style>"
@@ -7601,6 +7735,27 @@ st.markdown(
     ".st-key-notif_bell [data-testid='stPopover'] button:hover{border-color:#cfe3ff;}"
     ".st-key-notif_bell [data-testid='stPopover'] button p{font-size:18px !important;"
     "line-height:1;}"
+    ".st-key-online_btn{display:flex !important;align-items:center !important;"
+    "justify-content:flex-end;flex:none !important;width:auto !important;}"
+    ".st-key-online_btn [data-testid='stPopover'] button{width:40px;min-height:40px;height:40px;"
+    "padding:0;border-radius:50%;border:2px solid #fff;"
+    "background:linear-gradient(135deg,#5aa9f5,#0b4fa8);box-shadow:0 4px 12px #163c7012;"
+    "position:relative;display:flex;align-items:center;justify-content:center;}"
+    ".st-key-online_btn [data-testid='stPopover'] button:hover{border-color:#cfe3ff;"
+    "filter:brightness(1.05);}"
+    ".st-key-online_btn [data-testid='stPopover'] button p{font-size:18px !important;"
+    "line-height:1;color:#fff !important;}"
+    ".online-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;}"
+    ".online-kosong{font-size:13px;font-weight:600;color:var(--muted-text);"
+    "background:#f7faff;border:1px solid #e8f0fb;border-radius:10px;padding:9px 11px;}"
+    ".online-item{display:flex;gap:9px;align-items:flex-start;padding:7px 9px;"
+    "border-radius:10px;font-size:12.5px;line-height:1.45;color:#22314d;"
+    "background:#f7faff;border:1px solid #e8f0fb;margin-bottom:6px;}"
+    ".online-avatar{width:30px;height:30px;border-radius:50%;flex:none;object-fit:cover;"
+    "border:2px solid #fff;box-shadow:0 2px 8px #163c7020;background:linear-gradient(135deg,"
+    "#5aa9f5,#0b4fa8);color:#fff;font-size:12px;font-weight:800;display:inline-flex;"
+    "align-items:center;justify-content:center;overflow:hidden;}"
+    ".online-meta{font-size:10.5px;color:#7a8cab;margin-top:2px;}"
     ".notif-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;}"
     ".notif-item{display:flex;gap:8px;padding:7px 9px;border-radius:10px;font-size:12.5px;"
     "line-height:1.45;color:#22314d;background:#f7faff;border:1px solid #e8f0fb;"
@@ -7614,7 +7769,8 @@ st.markdown(
     "align-items:center !important;gap:10px !important;}"
     ".st-key-topbar_kanan > div{flex:0 0 auto !important;width:auto !important;"
     "min-width:0 !important;}"
-    ".st-key-topbar_kanan .st-key-notif_bell,.st-key-topbar_kanan .st-key-user_chip{"
+    ".st-key-topbar_kanan .st-key-notif_bell,.st-key-topbar_kanan .st-key-user_chip,"
+    ".st-key-topbar_kanan .st-key-online_btn{"
     "display:flex !important;align-items:center !important;flex:none !important;width:auto !important;}"
     ".st-key-topbar_kanan .st-key-user_chip [data-testid='stVerticalBlock']{gap:0 !important;}"
     ".st-key-user_chip [data-testid='stPopover'] button{width:40px;min-height:40px;height:40px;"
@@ -7673,6 +7829,11 @@ st.markdown(
     "padding-top:14px !important;padding-bottom:0 !important;"
     "padding-left:1.2rem !important;padding-right:1.2rem !important;"
     "max-width:100% !important;margin-top:0 !important;background-color:var(--bg-color) !important;}"
+    "/* Header dashboard: beri jarak atas agar tidak tertutup tombol Deploy / 3-titik / fullscreen */"
+    "[data-testid='stMainBlockContainer']:has(.st-key-topbar_kiri){padding-top:64px !important;}"
+    "@media (max-width:768px){"
+    "[data-testid='stMainBlockContainer']:has(.st-key-topbar_kiri){padding-top:56px !important;}"
+    "}"
     "div[data-testid='stVerticalBlock'] > div{background-color:transparent;}"
     "html,body,[data-testid='stApp'],[data-testid='stMain']{background:var(--bg-color) !important;}"
     "[data-testid='stElementContainer']:has(style){display:none !important;"
@@ -7700,9 +7861,37 @@ if notif_belum:
 
 menu = st.session_state.menu
 
+# Presence: setiap aktivitas (rerun) memperbarui cap waktu sesi browser ini.
+# Semua peran dicatat; hanya Pengelola 1 / Super Admin yang boleh melihat daftar.
+_catat_online(nama_tampil, peran_tampil, menu)
+if online_lihat:
+    online_baris = _daftar_online(nama_tampil)
+    online_lain = sum(1 for r in online_baris if not r.get("saya"))
+    if menu == "Dashboard":
+        _angka = str(len(online_baris)) if len(online_baris) < 10 else "9+"
+        _warna = "#22c55e" if online_lain else "#ef4444"
+        st.markdown(
+            "<style>"
+            ".st-key-online_btn [data-testid='stPopover'] button::after{"
+            f"content:'{_angka}';position:absolute;top:-3px;right:-3px;min-width:18px;"
+            f"height:18px;border-radius:9px;background:{_warna};color:#fff;"
+            "font-size:10.5px;font-weight:700;display:flex;align-items:center;"
+            "justify-content:center;border:2px solid #fff;padding:0 3px;}"
+            + (
+                ".st-key-online_btn [data-testid='stPopover'] button::before{"
+                "content:'';position:absolute;left:-2px;bottom:-2px;width:11px;height:11px;"
+                "border-radius:50%;background:#22c55e;border:2px solid #fff;"
+                "box-shadow:0 0 0 1px #22c55e55;}"
+                if online_lain else "")
+            + "</style>",
+            unsafe_allow_html=True,
+        )
+
 # Header hanya tampil di Dashboard.
 if menu == "Dashboard":
-    tb_kiri, tb_kanan = st.columns([5.6, 2.1], vertical_alignment="center", gap="small")
+    tb_kiri, tb_kanan = st.columns(
+        [5.3, 2.4] if online_lihat else [5.6, 2.1],
+        vertical_alignment="center", gap="small")
     with tb_kiri, st.container(key="topbar_kiri"):
         sapaan = T("Selamat Datang", "Welcome", "أهلاً وسهلاً")
         subjudul_dash = T(
@@ -7721,6 +7910,10 @@ if menu == "Dashboard":
         with st.container(key="notif_bell"):
             with st.popover("🔔"):
                 render_panel_notif(nama_tampil, peran_tampil)
+        if online_lihat:
+            with st.container(key="online_btn"):
+                with st.popover("👥"):
+                    render_panel_online(nama_tampil)
         with st.container(key="user_chip"):
             with st.popover("👤"):
                 st.markdown('<div class="foto-menu-title">👤 Foto Profil</div>',
@@ -7829,22 +8022,8 @@ def page_dashboard():
     st.markdown(
         '<div style="border-radius:12px;padding:10px 16px;margin:0 0 12px;font-weight:800;'
         'font-size:13.5px;background:rgba(22,119,232,.10);border:1px solid rgba(22,119,232,.28);">'
-        '📍 MA AL-BAROKAH Kelas 11 - Siswa 20' + "</div>",
+        '📍 MA AL-BAROKAH Kelas XI - Siswa 20' + "</div>",
         unsafe_allow_html=True)
-
-    if pengelola and not aku_super_admin():
-        st.markdown(
-            '<div style="border-radius:14px;padding:14px 18px;margin:0 0 14px;'
-            'background:#fff7e6;border:2px solid #f0b400;color:#5c4400;font-weight:700;'
-            'font-size:14px;line-height:1.55;">🛡️ '
-            + T("Anda login sebagai Pengelola 2. Anda hanya bisa melihat data. Untuk "
-                "mengubah data, minta izin ke Pengelola 1 (Kendar Sultoni).",
-                "You are logged in as Manager 2. You can only view data. To change data, "
-                "ask Manager 1 (Kendar Sultoni) for permission.",
-                "أنت مسجل كمدير 2. يمكنك عرض البيانات فقط. لتغيير البيانات، اطلب الإذن من "
-                "المدير 1 (Kendar Sultoni).")
-            + '</div>', unsafe_allow_html=True)
-        form_minta_izin("dashboard")
 
     hasil_kelas = _dash_hasil_kelas()
     game = [h for h in hasil_kelas if str(h.get("tipe")) == "game"]
@@ -7938,7 +8117,7 @@ def page_dashboard():
             )
         st.markdown(
             '<div class="panel"><div class="panel-head"><h3>'
-            + T("📊 Progress Belajar Kelas 11", "📊 Class 11 Learning Progress",
+            + T("📊 Progress Belajar Kelas XI", "📊 Class XI Learning Progress",
                 "📊 تقدم الفصل 11 في التعلم")
             + '</h3></div>' + "".join(baris)
             + '<div style="font-size:11.5px;color:#8a97ab;margin-top:6px;line-height:1.5">'
@@ -7957,7 +8136,7 @@ def page_dashboard():
             ("📝", T("Ujian", "Exam", "اختبار"), f"{len(ujian)}<small>{kali}</small>", "#ebf3ff"),
             ("🏆", T("Rata-rata Nilai", "Average Score", "متوسط الدرجات"), rata_html, "#fdf6e6"),
             ("✅", T("Ketuntasan", "Mastery", "الإتمام"), f"{tuntas}%", "#eaf8f1"),
-            ("👥", T("Total Siswa Kelas 11", "Total Class 11 Students", "إجمالي طلاب الفصل 11"),
+            ("👥", T("Total Siswa Kelas XI", "Total Class XI Students", "إجمالي طلاب الفصل 11"),
              f"{len(LB_SISWA)}<small>" + T("siswa", "students", "طالبًا") + "</small>", "#f2ecff"),
             ("🟢", T("Siswa Aktif Hari Ini", "Active Students Today", "الطلاب النشطون اليوم"),
              f"{aktif}<small>" + T("dari", "of", "من") + f" {len(LB_SISWA)}</small>", "#e8f6ff"),
@@ -8000,7 +8179,9 @@ def page_dashboard():
             skor_game[nama_h] = max(skor_game.get(nama_h, 0), int(h.get("skor") or 0))
         daftar_board = sorted(skor_game.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
         for i, (nama, skor) in enumerate(daftar_board):
-            cls = " me" if nama == profil["nama"] else ""
+            cls = (" me"
+                   if rapikan_nama(nama).casefold() == rapikan_nama(profil["nama"]).casefold()
+                   else "")
             inisial = "".join(w[0] for w in nama.split()[:2]).upper()
             ava_html = (f'<span class="rank-ava" '
                         f'style="background:{ava[i % len(ava)]}">{inisial}</span>')
@@ -8825,44 +9006,78 @@ def _rekaman_uri(rec) -> str:
 
 
 def _rekaman_lokal_muat() -> list:
+    path = _rekaman_arsip_path()
+    if not path.exists():
+        return []
     try:
-        path = _rekaman_arsip_path()
-        if not path.exists():
-            return []
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            data = data.get("rekaman") or []
-        return [_rekaman_normal(r) for r in data if isinstance(r, dict)]
-    except Exception:
+    except Exception as exc:
+        # Arsip korup/terkunci (mis. sinkronisasi OneDrive sedang berjalan):
+        # jangan dianggap kosong lalu ditimpa — salinkan dulu, baru mulai baru.
+        try:
+            cadangan = path.with_name(
+                "rekaman_ngaji.korup-"
+                f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}.json")
+            path.replace(cadangan)
+            st.session_state["_rekaman_arsip_korup"] = str(cadangan)
+        except Exception:
+            st.session_state["_rekaman_arsip_korup"] = "(salinan gagal dibuat)"
+        st.session_state["_rekaman_arsip_galat"] = str(exc)
         return []
+    if isinstance(data, dict):
+        data = data.get("rekaman") or []
+    return [_rekaman_normal(r) for r in data if isinstance(r, dict)]
 
 
-def _rekaman_lokal_simpan(daftar: list) -> bool:
+def _rekaman_lokal_simpan(daftar: list):
     try:
         path = _rekaman_arsip_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(
+            f"rekaman_ngaji.{os.getpid()}-{secrets.token_hex(4)}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"rekaman": daftar}, f, ensure_ascii=False, default=str)
-        tmp.replace(path)
-        return True
-    except Exception:
-        return False
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
 
 
 def _rekaman_lokal_tambah(rec: dict):
     daftar = _rekaman_lokal_muat()
-    daftar = [r for r in daftar if r.get("rekaman_id") != rec.get("rekaman_id")]
+    rid = str(rec.get("rekaman_id") or "")
+    if rid:
+        daftar = [r for r in daftar if str(r.get("rekaman_id") or "") != rid]
     daftar.insert(0, rec)
-    if not _rekaman_lokal_simpan(daftar):
-        return False, "Gagal menyimpan rekaman lokal."
+    ok, galat = _rekaman_lokal_simpan(daftar)
+    if not ok:
+        return False, "Gagal menulis arsip lokal rekaman: " + galat
     _rekaman_batalkan_cache()
     return True, ""
 
 
 def _rekaman_rpc_404_aktif() -> bool:
     return bool(st.session_state.get("_rekaman_rpc_404"))
+
+
+def _rekaman_banner_simpan():
+    """Spanduk jujur: data rekaman sedang dibaca dari Supabase atau arsip lokal."""
+    korup = st.session_state.get("_rekaman_arsip_korup")
+    if korup:
+        st.error("⚠️ Arsip lokal rekaman sempat tidak terbaca dan sudah disalin ke "
+                 + opsi_aman(str(korup)) + ". Rekaman lama tidak dihapus, tetapi "
+                 "belum tentu tampil di daftar ini.")
+    galat = st.session_state.pop("_rekaman_galat", None)
+    if galat:
+        st.warning("🟠 " + opsi_aman(str(galat)))
+    elif st.session_state.get("_rekaman_lokal_hanya"):
+        st.warning("🟠 Rekaman dibaca dari ARSIP LOKAL (data/rekaman_ngaji.json), "
+                   "bukan dari Supabase.")
+    elif st.session_state.get("_rekaman_supabase_ok"):
+        st.caption("🟢 Rekaman dibaca dari Supabase; arsip lokal tetap jadi cadangan.")
 
 
 def _rekaman_batalkan_cache():
@@ -8873,17 +9088,31 @@ def _rekaman_batalkan_cache():
 
 def _rekaman_remote_muat() -> list:
     token = st.session_state.get("supabase_session_token") or ""
-    if not token or _rekaman_rpc_404_aktif():
+    if not token:
+        st.session_state["_rekaman_lokal_hanya"] = True
+        return []
+    if _rekaman_rpc_404_aktif():
+        st.session_state["_rekaman_lokal_hanya"] = True
+        st.session_state.setdefault(
+            "_rekaman_galat",
+            "RPC qori_rekaman_ngaji_load belum ada di Supabase, jadi daftar ini "
+            "hanya berisi arsip lokal (data/rekaman_ngaji.json).")
         return []
     rows, error = _rpc_konten("qori_rekaman_ngaji_load", {"p_token": token},
                               timeout=25)
     if error:
+        st.session_state["_rekaman_lokal_hanya"] = True
         if "HTTP 404" in error or "tidak ditemukan" in error:
             st.session_state["_rekaman_rpc_404"] = True
+            st.session_state.setdefault(
+                "_rekaman_galat",
+                "RPC qori_rekaman_ngaji_load belum terpasang di Supabase (HTTP 404). "
+                "Rekaman hanya tersimpan di arsip lokal data/rekaman_ngaji.json.")
         else:
             st.session_state.setdefault("_rekaman_galat", error)
         return []
     st.session_state["_rekaman_supabase_ok"] = True
+    st.session_state["_rekaman_lokal_hanya"] = False
     return [_rekaman_normal(row) for row in _daftar_rpc_konten(rows)
             if _rekaman_normal(row).get("rekaman_id")]
 
@@ -8924,7 +9153,7 @@ def _kelas_siswa_aktif() -> str:
     for s in st.session_state.data.get("siswa", []) or []:
         if rapikan_nama(str(s.get("nama") or "")).lower() == nama:
             return str(s.get("kelas") or "").strip()
-    return "Kelas 11"
+    return "Kelas XI"
 
 
 def _nilai_ai_rekaman(raw: bytes, kategori: str, durasi: float) -> dict:
@@ -9004,33 +9233,52 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         "content_base64": base64.b64encode(raw).decode("ascii"),
         "checksum": hashlib.sha256(raw).hexdigest(),
     }
+    # Arsip lokal ditulis TERLEBIH DAHULU. Kalau Supabase gagal, audio tetap
+    # ada dan lokasinya dilaporkan apa adanya, bukan hilang tanpa kabar.
+    ok_lokal, galat_lokal = _rekaman_lokal_tambah(rec)
     token = st.session_state.get("supabase_session_token") or ""
-    if token and not _rekaman_rpc_404_aktif():
-        result, error = _rpc_konten("qori_rekaman_ngaji_save", {
-            "p_token": token,
-            "p_rekaman_id": rec["rekaman_id"],
-            "p_kategori": kategori,
-            "p_materi": materi,
-            "p_kelas": rec["kelas"],
-            "p_durasi_detik": rec["durasi"],
-            "p_nilai_ai": rec["nilai_ai"],
-            "p_mime": mime,
-            "p_content_base64": rec["content_base64"],
-            "p_checksum": rec["checksum"],
-        }, timeout=120)
-        if error:
-            if "HTTP 404" in error:
-                st.session_state["_rekaman_rpc_404"] = True
-                ok, galat = _rekaman_lokal_tambah(rec)
-                return ok, galat, rec
-            return False, error, None
-        rows = _daftar_rpc_konten(result)
-        if rows and isinstance(rows[0], dict) and rows[0].get("rekaman_id"):
-            rec = _rekaman_normal(rows[0])
-        _rekaman_batalkan_cache()
-        return True, "", rec
-    ok, galat = _rekaman_lokal_tambah(rec)
-    return ok, galat, rec
+    if not token or _rekaman_rpc_404_aktif():
+        st.session_state["_rekaman_lokal_hanya"] = True
+        if not ok_lokal:
+            return False, galat_lokal or "Rekaman gagal disimpan ke arsip lokal.", None
+        rec["_lokasi"] = "lokal"
+        return True, ("hanya tersimpan di ARSIP LOKAL (data/rekaman_ngaji.json), "
+                      "belum masuk Supabase."), rec
+    result, error = _rpc_konten("qori_rekaman_ngaji_save", {
+        "p_token": token,
+        "p_rekaman_id": rec["rekaman_id"],
+        "p_kategori": kategori,
+        "p_materi": materi,
+        "p_kelas": rec["kelas"],
+        "p_durasi_detik": rec["durasi"],
+        "p_nilai_ai": rec["nilai_ai"],
+        "p_mime": mime,
+        "p_content_base64": rec["content_base64"],
+        "p_checksum": rec["checksum"],
+    }, timeout=120)
+    if error:
+        if "HTTP 404" in error:
+            st.session_state["_rekaman_rpc_404"] = True
+        st.session_state["_rekaman_lokal_hanya"] = True
+        pesan = _galat_supabase_aman(str(error))
+        if not ok_lokal:
+            return False, ("Rekaman GAGAL disimpan di mana pun. Supabase: " + pesan
+                           + " | Arsip lokal: " + str(galat_lokal)), None
+        rec["_lokasi"] = "lokal"
+        return True, ("TIDAK tersimpan ke Supabase (" + pesan
+                      + "). Yang tersimpan hanya salinan di arsip lokal "
+                      "data/rekaman_ngaji.json."), rec
+    rows = _daftar_rpc_konten(result)
+    if rows and isinstance(rows[0], dict) and rows[0].get("rekaman_id"):
+        rec = _rekaman_normal(rows[0])
+    st.session_state["_rekaman_supabase_ok"] = True
+    st.session_state["_rekaman_lokal_hanya"] = not ok_lokal
+    _rekaman_batalkan_cache()
+    rec["_lokasi"] = "supabase+lokal" if ok_lokal else "supabase"
+    if not ok_lokal:
+        return True, ("sudah masuk Supabase, tetapi salinan arsip lokal gagal: "
+                      + str(galat_lokal)), rec
+    return True, "", rec
 
 
 def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
@@ -9038,40 +9286,57 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
     if not rec_id or not status:
         return False, "Data penilaian tidak lengkap."
     dinilai_oleh = str(st.session_state.get("user_name") or "").strip()
-    token = st.session_state.get("supabase_session_token") or ""
-    if token and not _rekaman_rpc_404_aktif():
-        result, error = _rpc_konten("qori_rekaman_ngaji_nilai", {
-            "p_token": token,
-            "p_rekaman_id": rec_id,
-            "p_status": status,
-            "p_nilai_ai": nilai_ai if isinstance(nilai_ai, dict) else {},
-            "p_catatan": str(catatan or ""),
-            "p_skor": int(skor or 0),
-        }, timeout=60)
-        if error:
-            if "HTTP 404" in error:
-                st.session_state["_rekaman_rpc_404"] = True
-            else:
-                return False, error
-        else:
-            _rekaman_batalkan_cache()
-            return True, ""
+    # Arsip lokal ditulis lebih dulu supaya penilaian tidak hilang saat Supabase
+    # gagal. Rekaman yang cuma ada di Supabase tetap boleh dinilai.
     daftar = _rekaman_lokal_muat()
     ditemukan = False
     for rec in daftar:
-        if rec.get("rekaman_id") == rec_id:
+        if str(rec.get("rekaman_id") or "") == str(rec_id):
             rec["status"] = status
-            rec["nilai_ai"] = nilai_ai if isinstance(nilai_ai, dict) else rec.get("nilai_ai")
+            rec["nilai_ai"] = (nilai_ai if isinstance(nilai_ai, dict)
+                               else rec.get("nilai_ai"))
             rec["catatan_guru"] = str(catatan or "")
             rec["skor"] = int(skor or 0)
             rec["dinilai_oleh"] = dinilai_oleh
             ditemukan = True
             break
-    if not ditemukan:
-        return False, "Rekaman tidak ditemukan di arsip lokal."
-    if not _rekaman_lokal_simpan(daftar):
-        return False, "Gagal menyimpan penilaian lokal."
+    galat_lokal = ""
+    if ditemukan:
+        ok_lokal, galat_lokal = _rekaman_lokal_simpan(daftar)
+        if not ok_lokal:
+            ditemukan = False
+    token = st.session_state.get("supabase_session_token") or ""
+    if not token or _rekaman_rpc_404_aktif():
+        _rekaman_batalkan_cache()
+        st.session_state["_rekaman_lokal_hanya"] = True
+        if not ditemukan:
+            return False, (galat_lokal or "Rekaman tidak ada di arsip lokal dan "
+                                          "Supabase tidak aktif.")
+        return True, ("penilaian hanya tersimpan di arsip lokal "
+                      "(data/rekaman_ngaji.json), belum masuk Supabase.")
+    result, error = _rpc_konten("qori_rekaman_ngaji_nilai", {
+        "p_token": token,
+        "p_rekaman_id": rec_id,
+        "p_status": status,
+        "p_nilai_ai": nilai_ai if isinstance(nilai_ai, dict) else {},
+        "p_catatan": str(catatan or ""),
+        "p_skor": int(skor or 0),
+    }, timeout=60)
     _rekaman_batalkan_cache()
+    if error:
+        if "HTTP 404" in error:
+            st.session_state["_rekaman_rpc_404"] = True
+        st.session_state["_rekaman_lokal_hanya"] = True
+        if ditemukan:
+            return True, ("penilaian TIDAK masuk Supabase ("
+                          + _galat_supabase_aman(str(error))
+                          + "); yang tersimpan hanya arsip lokal.")
+        return False, error
+    st.session_state["_rekaman_supabase_ok"] = True
+    st.session_state["_rekaman_lokal_hanya"] = not ditemukan
+    if not ditemukan:
+        return True, ("nilai masuk Supabase, tetapi rekaman ini tidak ada di arsip "
+                      "lokal, jadi cadangan lokalnya kosong.")
     return True, ""
 
 
@@ -25752,7 +26017,46 @@ def _pulihkan_sesi_aktif():
             if parsed is not None:
                 ujian[key] = parsed
 
-def _ujian_mulai(siswa, kategori, materi, jumlah, menit, mode):
+def _ujian_label_pasang(autosave_key, jenis):
+    """Tempel label PRE/POST-TEST pada baris hasil ujian di Supabase.
+
+    Mengembalikan (ok, catatan). Kegagalan hanya menunda label — nilai ujian
+    yang sudah tersimpan tidak dibatalkan.
+    """
+    jenis = _jenis_tes_normal(jenis)
+    if jenis == "Biasa":
+        return True, ""
+    peta = st.session_state.setdefault("_ujian_label_lokal", {})
+    if not str(autosave_key or "").strip():
+        return False, ("Label " + jenis + " tidak bisa dipasang: kunci autosave "
+                       "hasil ujian ini tidak ada.")
+    peta[str(autosave_key)] = jenis
+    token = str(st.session_state.get("supabase_session_token") or "")
+    if not token or _ujian_label_rpc_404_aktif():
+        return False, ("Label " + jenis + " baru tersimpan di state lokal. RPC "
+                       "qori_hasil_ujian_label_save belum terpasang di Supabase, "
+                       "sehingga label hilang saat riwayat dibaca ulang dari server.")
+    result, error = _rpc_konten("qori_hasil_ujian_label_save", {
+        "p_token": token,
+        "p_autosave_key": str(autosave_key),
+        "p_jenis": jenis,
+    }, timeout=30)
+    if error:
+        if "HTTP 404" in str(error):
+            st.session_state["_ujian_label_rpc_404"] = True
+        return False, ("Gagal memasang label " + jenis + " di Supabase: "
+                       + _galat_supabase_aman(str(error)))
+    rows = _daftar_rpc_konten(result)
+    if not rows:
+        return False, ("Label " + jenis + " dikirim, tetapi Supabase tidak "
+                       "mengembalikan baris hasil — periksa apakah autosave_key "
+                       "sudah ada di tabel hasil_ujian.")
+    peta.pop(str(autosave_key), None)
+    return True, jenis
+
+
+def _ujian_mulai(siswa, kategori, materi, jumlah, menit, mode,
+                 jenis_tes="Biasa"):
     sekarang = datetime.now()
     seed_date = sekarang.strftime("%Y-%m-%d")
     rng = _rng_sesi(siswa, kategori, materi, seed_date)
@@ -25760,6 +26064,7 @@ def _ujian_mulai(siswa, kategori, materi, jumlah, menit, mode):
         "id": sekarang.strftime("%Y%m%d%H%M%S%f"),
         "siswa": siswa, "kategori": kategori, "materi": materi,
         "mode": mode, "jumlah": int(jumlah), "menit": int(menit),
+        "jenis_tes": _jenis_tes_normal(jenis_tes),
         "seed_date": seed_date,
         "seed": _kode_sesi(siswa, kategori, materi, seed_date),
         "soal": _ujian_susun(kategori, materi, int(jumlah), rng),
@@ -25829,6 +26134,11 @@ def _ujian_selesaikan(auto=False):
                 return
         username = (st.session_state.get("user_username")
                     or _username_siswa(nama_tepercaya))
+        jenis_tes = _jenis_tes_normal(u.get("jenis_tes"))
+        kunci_autosave = u.get("_autosave_key") or hashlib.sha256(
+            f"{username}|{u.get('id')}|{u.get('mulai')}".encode("utf-8")
+        ).hexdigest()
+        u["_autosave_key"] = kunci_autosave
         if not u.get("_hasil_remote_tersimpan"):
             kirim = simpan_hasil_ujian(
                 nama_tepercaya, u["kategori"], u["materi"],
@@ -25837,9 +26147,7 @@ def _ujian_selesaikan(auto=False):
                 skor, "Lulus" if skor >= BATAS_TUNTAS else "Belum lulus",
                 kelas=_kelas_dari_nama(nama_tepercaya), username=username,
                 is_tes=is_tes, level=str(u["materi"]), created_at=tanggal,
-                autosave_key=hashlib.sha256(
-                    f"{username}|{u.get('id')}|{u.get('mulai')}".encode("utf-8")
-                ).hexdigest(),
+                autosave_key=kunci_autosave,
             )
             if not kirim.get("ok") and not kirim.get("shared_committed"):
                 if kirim.get("canceled"):
@@ -25856,6 +26164,12 @@ def _ujian_selesaikan(auto=False):
                 return
             u["_hasil_remote_tersimpan"] = True
             u["_tanggal_remote"] = tanggal
+            if jenis_tes != "Biasa" and not u.get("_label_remote_pasang"):
+                label_ok, label_catatan = _ujian_label_pasang(
+                    kunci_autosave, jenis_tes)
+                u["_label_remote_pasang"] = bool(label_ok)
+                if not label_ok:
+                    u["_label_catatan"] = label_catatan
         u["tanggal"] = tanggal
         if not is_tes:
             if not u.get("_state_lokal_dibuat"):
@@ -25867,7 +26181,9 @@ def _ujian_selesaikan(auto=False):
                     "level": u["materi"], "benar": benar, "total": total,
                     "skor": skor, "tanggal": tanggal,
                     "seed": u.get("seed") or "", "mulai": mulai_teks,
-                    "selesai": tanggal, "username": username, "is_tes": False,
+                    "selesai": tanggal, "username": username,
+                    "autosave_key": kunci_autosave, "jenis_tes": jenis_tes,
+                    "is_tes": False,
                 })
                 u["_state_lokal_dibuat"] = True
             for s in data.get("siswa", []) or []:
@@ -26068,6 +26384,8 @@ def _ujian_render_hasil(u):
         <span class="badge">🎯 KKM {BATAS_TUNTAS}</span>
         {'<span class="badge">⏱ Waktu habis</span>' if u.get('auto') else ''}
         {'<span class="badge">🟡 Mode Latihan</span>' if u['mode'] == 'latihan' else ''}
+        {'<span class="badge">🔖 ' + _jenis_tes_normal(u.get('jenis_tes')) + '</span>'
+         if _jenis_tes_normal(u.get('jenis_tes')) != 'Biasa' else ''}
       </div>
     </div>
     """, unsafe_allow_html=True)
@@ -26098,6 +26416,12 @@ def _ujian_render_hasil(u):
                      f"Score {u['skor']} saved to Scores & Results and +{xp} XP "
                      "to the Leaderboard.",
                      f"تم حفظ الدرجة {u['skor']} وإضافة {xp} نقطة إلى لوحة المتصدرين."))
+        if u.get("_label_catatan"):
+            st.warning("🟠 " + str(u["_label_catatan"]))
+        elif _jenis_tes_normal(u.get("jenis_tes")) != "Biasa":
+            st.caption("🔖 " + str(_jenis_tes_normal(u.get("jenis_tes")))
+                       + " " + T("terpasang di Supabase.", "labelled in Supabase.",
+                                 "في قاعدة البيانات."))
     elif u["mode"] == "latihan":
         st.warning("🟡 Mode Latihan - Nilai tidak disimpan")
 
@@ -26105,7 +26429,7 @@ def _ujian_render_hasil(u):
     if a1.button("🔁 " + T("Ulangi Ujian", "Retake Exam", "إعادة الاختبار"),
                  use_container_width=True, type="primary"):
         _ujian_mulai(u["siswa"], u["kategori"], u["materi"], u["jumlah"],
-                     u["menit"], u["mode"])
+                     u["menit"], u["mode"], u.get("jenis_tes") or "Biasa")
     if a2.button("📊 " + T("Lihat Nilai & Hasil", "View Scores & Results",
                            "عرض الدرجات والنتائج"), use_container_width=True):
         _tutup_sesi("ujian")
@@ -26190,6 +26514,7 @@ def page_ujian():
            "صواب/خطأ، وصوتي. درجة النجاح 75.")}</p>
     </div>
     """, unsafe_allow_html=True)
+    _konten_rpc_banner()
 
     quiz_materi = st.session_state.get("quiz")
     if isinstance(quiz_materi, dict) and quiz_materi.get("judul"):
@@ -26249,17 +26574,10 @@ def page_ujian():
                              format_func=lambda n: T(f"{n} menit", f"{n} minutes",
                                                      f"{n} دقيقة"),
                              key="ujian_menit")
-        _batasi_ujian_asli = aku_pengelola() and not _boleh_ubah()
-        if _batasi_ujian_asli and st.session_state.get("ujian_mode_pilih") == "Ujian Asli":
-            st.session_state["ujian_mode_pilih"] = "Latihan"
         mode_pilih = st.radio(
             T("Mode", "Mode", "الوضع"),
-            ["Latihan"] if _batasi_ujian_asli else ["Latihan", "Ujian Asli"],
+            ["Latihan", "Ujian Asli"],
             index=0, horizontal=True, key="ujian_mode_pilih")
-        if _batasi_ujian_asli:
-            st.warning(PESAN_AKSES_DITOLAK
-                       + " Mode Ujian Asli dinonaktifkan untuk Pengelola 2.")
-            form_minta_izin("ujian")
         if mode_pilih == "Latihan":
             st.caption("🟡 " + T("Mode Latihan — nilai tidak disimpan. Cocok untuk coba-coba.",
                                  "Practice mode — scores are not saved. Great for trying out.",
@@ -26270,6 +26588,28 @@ def page_ujian():
                                  "Real exam mode — scores are automatically saved to Scores & "
                                  "Results and Leaderboard XP.",
                                  "وضع الاختبار الحقيقي — تُحفظ الدرجات تلقائيًا."))
+        jenis_pilih = "Biasa"
+        if mode_pilih == "Ujian Asli":
+            jenis_pilih = st.radio(
+                T("Jenis Tes (penelitian)", "Test type (research)", "نوع الاختبار"),
+                ["Biasa", "PRE-TEST", "POST-TEST"], index=0, horizontal=True,
+                key="ujian_jenis_pilih")
+            if jenis_pilih == "Biasa":
+                st.caption(T("Nilai masuk daftar nilai biasa, tidak dihitung sebagai "
+                             "pre-test atau post-test.",
+                             "Scored as a normal exam; excluded from pre/post-test recap.",
+                             "تُحسب كاختبار عادي ولا تدخل في ملخص القبلية/البعدية."))
+            else:
+                st.caption("🔖 " + T(
+                    f"Nilai ini akan diberi label {jenis_pilih} agar terpisah di "
+                    "Rekap Penelitian.",
+                    f"This score is labelled {jenis_pilih} so it stays separate in the "
+                    "Research Recap.",
+                    f"ستُوسم هذه الدرجة بـ {jenis_pilih} لتبقى منفصلة في الملخص."))
+                if _ujian_label_rpc_404_aktif():
+                    st.warning("🟠 Label " + jenis_pilih + " hanya bertahan di sesi ini. "
+                               "Jalankan SQL qori_hasil_ujian_label_save agar label "
+                               "tersimpan permanen di Supabase.")
 
     with kanan:
         st.markdown(
@@ -26296,7 +26636,8 @@ def page_ujian():
                      type="primary", use_container_width=True,
                      disabled=not siswa_pilih):
             _ujian_mulai(siswa_pilih, kategori, materi, jumlah, menit,
-                         "asli" if mode_pilih == "Ujian Asli" else "latihan")
+                         "asli" if mode_pilih == "Ujian Asli" else "latihan",
+                         jenis_pilih)
         if not siswa_pilih:
             st.caption(T("Pilih siswa dulu agar nilai tidak nyasar.",
                          "Select a student first so the score goes to the right person.",
@@ -26343,7 +26684,7 @@ def _nilai_predikat(rata):
         return "A"
     if rata >= 80:
         return "B"
-    if rata >= 70:
+    if rata >= BATAS_TUNTAS:
         return "C"
     return "Remedial"
 
@@ -26351,7 +26692,7 @@ def _nilai_predikat(rata):
 def _nilai_status(rata):
     if rata is None:
         return "-"
-    return "Lulus" if rata >= 70 else "Remedial"
+    return "Lulus" if rata >= BATAS_TUNTAS else "Remedial"
 
 
 def _nilai_sumber(h):
@@ -26422,7 +26763,7 @@ def _nilai_analisis(row):
                      f"جميع الدرجات جيدة (المتوسط {row['rata']}). حافظ على التدريب المنتظم "
                      "وارفع الهدف إلى المستوى التالي.")
     mode, nilai = min(lemah, key=lambda x: x[1])
-    if mode == "Tahsin" and nilai < 70:
+    if mode == "Tahsin" and nilai < BATAS_TUNTAS:
         saran = T(f"Makhraj huruf ع masih lemah (nilai Tahsin {nilai}). Ulangi latihan makhraj "
                   "terutama huruf ع, ح, خ, lalu rapikan panjang-pendek (mad).",
                   f"The makhraj of ع is still weak (Tahsin score {nilai}). Repeat makhraj drills "
@@ -26467,8 +26808,7 @@ def _nilai_render_detail(row, terbuka=False):
                 total = int(h.get("total") or 0)
                 benar_teks = f"{benar}/{total}" if total else "-"
                 seed_h = str(h.get("seed") or "").strip()
-                seed_teks = (f" · 🔑 {opsi_aman(seed_h)}"
-                             if seed_h and st.session_state.user_role == "Pengelola" else "")
+                seed_teks = f" · 🔑 {opsi_aman(seed_h)}" if seed_h else ""
                 st.markdown(
                     f"<div class='nilai-meta'>• {opsi_aman(str(h.get('tanggal') or '-'))} · "
                     f"{opsi_aman(jenis)} · Level {opsi_aman(level)} · "
@@ -26526,13 +26866,17 @@ def _proses_komponen_rekaman(nilai, kategori: str, materi: str):
     except (ValueError, TypeError):
         st.error("Rekaman tidak valid. Silakan rekam ulang.")
         return
-    ok, error, _ = _rekaman_simpan(
+    ok, catatan, rec = _rekaman_simpan(
         raw, str(nilai.get("mime") or "audio/webm"),
         float(nilai.get("durasi") or 0), kategori, materi)
     if ok:
-        st.session_state["_rekam_terkirim"] = True
+        st.session_state["_rekam_terkirim"] = {
+            "catatan": str(catatan or ""),
+            "nama": str((rec or {}).get("nama_siswa") or ""),
+        }
         st.rerun()
-    st.error("Rekaman belum tersimpan: " + str(error or "Supabase gagal."))
+    st.error("Rekaman BELUM tersimpan di mana pun: "
+             + str(catatan or "Supabase dan arsip lokal sama-sama gagal."))
 
 
 def _rekaman_ingatkan_siswa():
@@ -26622,8 +26966,18 @@ def page_rekaman_siswa():
             st.warning("Izinkan microphone di browser untuk merekam suara.")
         _proses_komponen_rekaman(nilai_komponen, kategori, materi_aktif)
 
-    if st.session_state.pop("_rekam_terkirim", False):
-        st.success("✅ Rekaman terkirim ke guru. Status: Terkirim - Menunggu Dinilai.")
+    terkirim = st.session_state.pop("_rekam_terkirim", None)
+    if isinstance(terkirim, bool):
+        terkirim = {} if terkirim else None
+    if isinstance(terkirim, dict):
+        catatan = str(terkirim.get("catatan") or "")
+        if catatan:
+            st.warning("⚠️ Rekaman tersimpan, tetapi " + catatan
+                       + " Status: Terkirim - Menunggu Dinilai.")
+        else:
+            st.success("✅ Rekaman terkirim dan tersimpan di Supabase. "
+                       "Status: Terkirim - Menunggu Dinilai.")
+    _rekaman_banner_simpan()
 
     st.markdown("### 📜 Riwayat Setoran Saya")
     sendiri = [r for r in _rekaman_ngaji_semua()
@@ -26656,13 +27010,19 @@ def page_rekaman_admin():
       <p>Semua setoran rekaman siswa: dengarkan, beri nilai AI, dan tentukan aksi per kategori.</p>
     </div>
     """, unsafe_allow_html=True)
-    galat = st.session_state.pop("_rekaman_galat", None)
-    if galat:
-        st.warning("Supabase rekaman belum tersedia, menampilkan arsip lokal: "
-                   + opsi_aman(galat))
-    if st.session_state.pop("_admin_rek_sukses", None):
-        st.success("Penilaian rekaman berhasil disimpan.")
+    sukses = st.session_state.pop("_admin_rek_sukses", None)
     daftar = _rekaman_ngaji_semua()
+    _rekaman_banner_simpan()
+    if isinstance(sukses, str):
+        sukses = {"status": sukses, "catatan": ""}
+    if isinstance(sukses, dict):
+        catatan = str(sukses.get("catatan") or "")
+        if catatan:
+            st.warning("⚠️ Penilaian '" + str(sukses.get("status") or "")
+                       + "' tersimpan, tetapi " + catatan)
+        else:
+            st.success("✅ Penilaian '" + str(sukses.get("status") or "")
+                       + "' tersimpan di Supabase.")
 
     f1, f2, f3, f4 = st.columns([1.1, 1.3, 1, 1.2])
     f_kategori = f1.radio("Kategori", ["Semua", "Iqro", "Tahsin", "Tahfidz"],
@@ -26671,7 +27031,7 @@ def page_rekaman_admin():
     f_cari = f2.text_input("🔍 Cari Nama Siswa", key="admin_rek_cari",
                            placeholder="Ketik nama...")
     kelas_opsi = ["Semua Kelas"] + sorted({
-        str(r.get("kelas") or "Kelas 11").strip()
+        str(r.get("kelas") or "Kelas XI").strip()
         for r in daftar if str(r.get("kelas") or "").strip()})
     f_kelas = f3.selectbox("Filter Kelas", kelas_opsi, key="admin_rek_kelas",
                            label_visibility="collapsed")
@@ -26686,7 +27046,7 @@ def page_rekaman_admin():
         rows = [r for r in rows if cari in str(r.get("nama_siswa") or "").casefold()]
     if f_kelas != "Semua Kelas":
         rows = [r for r in rows
-                if str(r.get("kelas") or "Kelas 11").strip() == f_kelas]
+                if str(r.get("kelas") or "Kelas XI").strip() == f_kelas]
     if isinstance(f_tanggal, (tuple, list)) and len(f_tanggal) == 2:
         awal, akhir = f_tanggal
         if awal and akhir:
@@ -26741,14 +27101,16 @@ def page_rekaman_admin():
                                      key=f"admin_rek_aksi_{rid}_{idx}",
                                      use_container_width=True):
                             skor = _rekaman_skor_hitung(nilai_baru)
-                            ok, error = _rekaman_nilai_simpan(
+                            ok, catatan = _rekaman_nilai_simpan(
                                 rid, status_aksi, nilai_baru,
                                 catatan_baru.strip(), skor)
                             if ok:
-                                st.session_state["_admin_rek_sukses"] = status_aksi
+                                st.session_state["_admin_rek_sukses"] = {
+                                    "status": status_aksi,
+                                    "catatan": str(catatan or "")}
                                 st.rerun()
-                            st.error("Penilaian belum tersimpan: "
-                                     + str(error or "Supabase gagal."))
+                            st.error("Penilaian BELUM tersimpan: "
+                                     + str(catatan or "Supabase dan arsip lokal gagal."))
                 if rec.get("catatan_guru"):
                     st.markdown("📝 **Catatan Guru terakhir:** "
                                 + opsi_aman(rec.get("catatan_guru")))
@@ -26758,12 +27120,191 @@ def page_rekaman_admin():
                 st.caption("Nilai AI → " + opsi_aman(nilai_teks))
 
 
+def _rekap_windows_filter(rows, rentang):
+    """Saring baris hasil berdasarkan jendela tanggal (rentang = (mulai, selesai))."""
+    if not rentang or len(rentang) != 2 or rentang[0] is None or rentang[1] is None:
+        return list(rows)
+    awal = datetime.combine(rentang[0], datetime.min.time())
+    akhir = datetime.combine(rentang[1], datetime.max.time())
+    out = []
+    for h in rows:
+        tgl = _lb_parse_tanggal(h.get("tanggal") or h.get("mulai"))
+        if tgl is not None and awal <= tgl <= akhir:
+            out.append(h)
+    return out
+
+
+def _rekap_nilai_satu(rows, nama, jenis, rentang, cadangan_jendela=False):
+    """Ambil satu nilai PRE/POST terakhir untuk satu siswa.
+
+    cadangan_jendela=True dipakai bila belum ada label jenis_tes: semua nilai
+    ujian/manual di dalam jendela tanggal dianggap sebagai kelompok tes itu.
+    """
+    kandidat = []
+    for h in rows:
+        if str(h.get("siswa") or "").strip().casefold() != nama.casefold():
+            continue
+        if h.get("tipe") not in ("ujian", "manual"):
+            continue
+        if h.get("skor") is None and not int(h.get("total") or 0):
+            continue
+        berlabel = _jenis_tes_normal(h.get("jenis_tes"))
+        if berlabel == jenis:
+            kandidat.append(h)
+        elif berlabel == "Biasa" and cadangan_jendela:
+            kandidat.append(h)
+    kandidat = _rekap_windows_filter(kandidat, rentang)
+    if not kandidat:
+        return None, 0
+    kandidat.sort(key=_nilai_urut_waktu)
+    return _nilai_dari_h(kandidat[-1]), len(kandidat)
+
+
+def _rekap_penelitian(hasil_semua):
+    """Rekap pre-test/post-test Kelas XI untuk kebutuhan analisis penelitian."""
+    with st.expander("🔬 " + T("Rekap Penelitian — Pre-test / Post-test (Kelas XI)",
+                               "Research Recap — Pre-test / Post-test (Class XI)",
+                               "ملخص البحث — القبلية والبعدية"),
+                     expanded=False):
+        st.caption(T(
+            "Nilai diambil dari data Nilai & Hasil milik 20 siswa Kelas XI. Tandai "
+            "ujian dengan Jenis Tes PRE-TEST / POST-TEST di halaman Ujian agar "
+            "terpisah. Jendela tanggal opsional.",
+            "Scores come from Scores & Results for the 20 Class XI students. Mark an "
+            "exam as PRE-TEST / POST-TEST on the Exam page to keep them separate. "
+            "Date windows are optional.",
+            "الدرجات من سجل الدرجات. وسّم الاختبار كنوعي قبلي/بعدي في صفحة الاختبار."))
+        w1, w2 = st.columns(2)
+        jendela_pre = w1.date_input(T("Jendela Tanggal PRE-TEST", "Pre-test window",
+                                      "الفترة الزمنية للقبلية"),
+                                    value=(), key="rekap_jendela_pre",
+                                    help=T("Kosongkan bila tidak membatasi tanggal.",
+                                           "Leave empty to ignore dates.",
+                                           "اتركه فارغًا لتجاهل التاريخ."))
+        jendela_post = w2.date_input(T("Jendela Tanggal POST-TEST", "Post-test window",
+                                       "الفترة الزمنية للبعدية"),
+                                     value=(), key="rekap_jendela_post")
+
+        ada_label = any(_jenis_tes_normal(h.get("jenis_tes")) != "Biasa"
+                        for h in hasil_semua)
+        if not ada_label:
+            st.info("💡 " + T(
+                "Belum ada nilai yang berlabel PRE-TEST/POST-TEST. Tanpa label, rekap "
+                "ini memakai semua nilai ujian/manual di dalam jendela tanggal sebagai "
+                "perkiraan — tandai nilai dengan label agar akurat.",
+                "No PRE/POST labels yet. Without labels this recap falls back to any "
+                "exam/manual score inside the date window — label scores for accuracy.",
+                "لا توجد وسوم بعد؛ بدونها يُستخدم أي درجة ضمن الفترة كتقدير."))
+
+        tabel = []
+        for no, d in enumerate(LB_SISWA, 1):
+            nama = str(d.get("nama") or "").strip()
+            if not nama:
+                continue
+            pre, n_pre = _rekap_nilai_satu(hasil_semua, nama, "PRE-TEST",
+                                           jendela_pre, cadangan_jendela=True)
+            post, n_post = _rekap_nilai_satu(hasil_semua, nama, "POST-TEST",
+                                             jendela_post, cadangan_jendela=True)
+            selisih = (post - pre) if (pre is not None and post is not None) else None
+            tabel.append({
+                "No": no, "Nama": nama,
+                "Kelas": _kelas_dari_nama(nama) or "Kelas XI",
+                "PRE": pre, "POST": post, "Selisih": selisih,
+                "Tuntas KKM 75": ("Ya" if (post is not None and post >= BATAS_TUNTAS)
+                                  else ("Belum" if post is not None else "-")),
+                "Jml PRE": n_pre, "Jml POST": n_post,
+            })
+
+        df = pd.DataFrame(tabel)
+        pairs = [r for r in tabel if r["PRE"] is not None and r["POST"] is not None]
+        pre_vals = [r["PRE"] for r in tabel if r["PRE"] is not None]
+        post_vals = [r["POST"] for r in tabel if r["POST"] is not None]
+        tuntas_pre = sum(1 for v in pre_vals if v >= BATAS_TUNTAS)
+        tuntas_post = sum(1 for v in post_vals if v >= BATAS_TUNTAS)
+        rata_pre = round(sum(pre_vals) / len(pre_vals), 1) if pre_vals else None
+        rata_post = round(sum(post_vals) / len(post_vals), 1) if post_vals else None
+        rata_selisih = (round(sum(r["Selisih"] for r in pairs) / len(pairs), 1)
+                        if pairs else None)
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric(T("Siswa with both", "Siswa berpasangan", "طلاب لديهم الاثنين"),
+                  f"{len(pairs)} / {len(tabel)}")
+        k2.metric(T("Rata-rata PRE", "Pre-test average", "متوسط القبلية"),
+                  "-" if rata_pre is None else rata_pre)
+        k3.metric(T("Rata-rata POST", "Post-test average", "متوسط البعدية"),
+                  "-" if rata_post is None else rata_post)
+        k4.metric(T("Rata-rata Selisih", "Average gain", "متوسط الفرق"),
+                  "-" if rata_selisih is None else f"{rata_selisih:+.1f}")
+        k5.metric(f"Tuntas KKM {BATAS_TUNTAS} (PRE→POST)",
+                  f"{tuntas_pre} → {tuntas_post}")
+
+        if not tabel:
+            st.info(T("Daftar siswa kosong.", "Student list is empty.",
+                      "قائمة الطلاب فارغة."))
+            return
+
+        st.dataframe(df, use_container_width=True, hide_index=True,
+                     column_config={
+                         "PRE": st.column_config.NumberColumn(
+                             "PRE", format="%d", help="Nilai pre-test"),
+                         "POST": st.column_config.NumberColumn(
+                             "POST", format="%d", help="Nilai post-test"),
+                         "Selisih": st.column_config.NumberColumn(
+                             "Selisih", format="%+d", help="POST - PRE"),
+                     })
+
+        e1, e2 = st.columns(2)
+        try:
+            csv_bytes = df.to_csv(index=False).encode("utf-8-sig")
+            e1.download_button(
+                "⬇️ " + T("Unduh Rekap (CSV)", "Download recap (CSV)", "تنزيل CSV"),
+                data=csv_bytes,
+                file_name=f"rekap_penelitian_qori_{datetime.now():%Y%m%d_%H%M}.csv",
+                mime="text/csv", use_container_width=True)
+        except Exception as galat:  # noqa: BLE001 - unduhan tidak boleh menghentikan halaman
+            e1.error("CSV gagal dibuat: " + str(galat))
+        try:
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+                df.to_excel(xw, index=False, sheet_name="Rekap Penelitian")
+                ringkas = pd.DataFrame([
+                    {"Item": "Siswa berpasangan PRE+POST",
+                     "Nilai": f"{len(pairs)} / {len(tabel)}"},
+                    {"Item": "KKM", "Nilai": BATAS_TUNTAS},
+                    {"Item": "Rata-rata PRE", "Nilai": rata_pre},
+                    {"Item": "Rata-rata POST", "Nilai": rata_post},
+                    {"Item": "Rata-rata Selisih", "Nilai": rata_selisih},
+                    {"Item": f"Tuntas PRE (>= {BATAS_TUNTAS})", "Nilai": tuntas_pre},
+                    {"Item": f"Tuntas POST (>= {BATAS_TUNTAS})", "Nilai": tuntas_post},
+                ])
+                ringkas.to_excel(xw, index=False, sheet_name="Ringkasan")
+            e2.download_button(
+                "📊 " + T("Unduh Rekap (Excel)", "Download recap (Excel)", "تنزيل Excel"),
+                data=buf.getvalue(),
+                file_name=f"rekap_penelitian_qori_{datetime.now():%Y%m%d_%H%M}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument."
+                     "spreadsheetml.sheet", use_container_width=True)
+        except Exception as galat:  # noqa: BLE001 - openpyxl bisa tidak terpasang
+            e2.caption("📎 Excel tidak tersedia: " + str(galat)
+                       + " — gunakan unduhan CSV.")
+
+        tidak_lengkap = [r["Nama"] for r in tabel
+                         if r["PRE"] is None or r["POST"] is None]
+        if tidak_lengkap:
+            st.caption("⚠️ " + T(
+                f"{len(tidak_lengkap)} siswa belum punya nilai PRE dan POST lengkap: ",
+                f"{len(tidak_lengkap)} students are missing a PRE or POST score: ",
+                f"{len(tidak_lengkap)} طلاب تنقصهم درجة قبلية أو بعدية: ")
+                + ", ".join(tidak_lengkap[:10])
+                + ("…" if len(tidak_lengkap) > 10 else ""))
+
+
 def page_nilai():
     st.markdown(f"""
     <div class="hero-small">
       <h2>📊 {T("Nilai & Hasil", "Scores & Results", "الدرجات والنتائج")}</h2>
-      <p>{T("Raport Kelas 11: nilai, predikat, tren, dan saran perbaikan per siswa.",
-           "Class 11 report: scores, grades, trends, and improvement tips per student.",
+      <p>{T("Raport Kelas XI: nilai, predikat, tren, dan saran perbaikan per siswa.",
+           "Class XI report: scores, grades, trends, and improvement tips per student.",
            "تقرير الفصل 11: الدرجات والتقديرات والاتجاهات ونصائح التحسين لكل طالب.")}</p>
     </div>
     """, unsafe_allow_html=True)
@@ -26788,20 +27329,18 @@ def page_nilai():
     pengelola = st.session_state.user_role == "Pengelola"
     guru = st.session_state.user_role in ("Pengelola", "Guru")
     pengelola_nilai = st.session_state.user_role == "Pengelola"
-    boleh_ubah = _boleh_ubah()
+    boleh_ubah = aku_pengelola()
 
     st.markdown(
         '<div style="border-radius:14px;padding:12px 18px;margin:0 0 14px;font-weight:800;'
         'font-size:14.5px;background:rgba(22,119,232,.10);border:1px solid rgba(22,119,232,.28);">'
-        '📍 ' + T("Kelas 11 - 20 Siswa - Tahun Ajaran 2026/2027",
-                   "Class 11 - 20 Students - Academic Year 2026/2027",
+        '📍 ' + T("Kelas XI - 20 Siswa - Tahun Ajaran 2026/2027",
+                   "Class XI - 20 Students - Academic Year 2026/2027",
                    "الفصل 11 - 20 طالبًا - العام الدراسي 2026/2027") + "</div>",
         unsafe_allow_html=True)
 
     rows = _nilai_rows_20()
     nama_saya = st.session_state.user_name or data["profil"]["nama"]
-    if not guru:
-        rows = [r for r in rows if r["nama"].lower() == str(nama_saya).lower()]
 
     hasil_semua = _riwayat_nilai()
     ada_rata = [r["rata"] for r in rows if r["rata"] is not None]
@@ -26810,18 +27349,42 @@ def page_nilai():
     siswa_ujian = len({str(h.get("siswa") or "").strip().lower()
                        for h in hasil_semua if str(h.get("siswa") or "").strip()})
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric(T("Rata-rata Kelas 11", "Class 11 Average", "متوسط الفصل 11"), rata_kelas)
+    m1.metric(T("Rata-rata Kelas XI", "Class XI Average", "متوسط الفصل 11"), rata_kelas)
     m2.metric(T("Nilai Tertinggi", "Highest Score", "أعلى درجة"), tertinggi)
     m3.metric(T("Total Ujian Dikerjakan", "Exams Completed", "إجمالي الاختبارات"),
               len(hasil_semua))
     m4.metric(T("Siswa Sudah Ujian", "Students Tested", "الطلاب الذين اختُبروا"),
               f"{siswa_ujian} / {len(LB_SISWA)}")
 
+    if pengelola_nilai:
+        # Satu-satunya pengecualian hak akses: Rekap Penelitian khusus Pengelola 1.
+        if aku_super_admin():
+            _rekap_penelitian(hasil_semua)
+        else:
+            st.info(_pesan_riset_terkunci())
+
+    if not (pengelola or guru):
+        # Akun Siswa: tabel, grafik, ekspor, dan detail hanya berisi miliknya
+        # sendiri. Metrik agregat kelas di atas tetap milik bersama.
+        nama_ci = rapikan_nama(str(nama_saya or "")).casefold()
+        rows = [r for r in rows
+                if rapikan_nama(str(r.get("nama") or "")).casefold() == nama_ci]
+        hasil_semua = [h for h in hasil_semua
+                       if rapikan_nama(str(h.get("siswa") or "")).casefold() == nama_ci]
+        judul_tren = T("Perkembangan Nilaimu per Minggu", "Your Weekly Score Trend",
+                       "تطور درجاتك الأسبوعي")
+        judul_tabel = T("Tabel Nilai Saya - Kelas XI", "My Score Table - Class XI",
+                        "جدول درجاتي - الفصل 11")
+    else:
+        judul_tren = T("Perkembangan Nilai Kelas XI per Minggu", "Weekly Score Trend",
+                       "تطور الدرجات الأسبوعي")
+        judul_tabel = T("Tabel Nilai 20 Siswa Kelas XI", "Class XI Score Table",
+                        "جدول درجات الفصل 11")
+
     kiri, kanan = st.columns([2, 1])
     with kiri:
         st.markdown('<div class="section-title">📈 '
-                    + T("Perkembangan Nilai Kelas 11 per Minggu", "Weekly Score Trend",
-                        "تطور الدرجات الأسبوعي") + '</div>', unsafe_allow_html=True)
+                    + judul_tren + '</div>', unsafe_allow_html=True)
         tren_rows = []
         for h in hasil_semua:
             dt = _lb_parse_tanggal(h.get("tanggal"))
@@ -26853,10 +27416,6 @@ def page_nilai():
                       "No real scores yet. Start an Exam / Quiz first.",
                       "لا توجد درجات حقيقية بعد. ابدأ اختبارًا / مسابقة أولًا."))
 
-    if pengelola_nilai and not aku_super_admin():
-        if not _izin_aktif():
-            st.warning(PESAN_AKSES_DITOLAK)
-        form_minta_izin("nilai")
 
     if not hasil_semua:
         st.info(T("Belum ada nilai asli. Silakan mulai Ujian / Kuis dulu.",
@@ -26864,8 +27423,7 @@ def page_nilai():
                   "لا توجد درجات حقيقية بعد. ابدأ اختبارًا / مسابقة أولًا."))
 
     st.markdown('<div class="section-title">📋 '
-                + T("Tabel Nilai 20 Siswa Kelas 11", "Class 11 Score Table",
-                    "جدول درجات الفصل 11") + '</div>', unsafe_allow_html=True)
+                + judul_tabel + '</div>', unsafe_allow_html=True)
     semua = "Semua"
     f1, f2, f3, f4 = st.columns([1.2, 1.1, 1.1, 1.6])
     filter_kat = f1.selectbox(T("Kategori", "Category", "الفئة"),
@@ -26893,9 +27451,8 @@ def page_nilai():
 
     kolom_ekspor = ["No", "Nama Lengkap", "Status", "Kategori", "Nilai Iqro'",
                     "Nilai Tahsin", "Nilai Tahfidz", "Nilai Ujian Terakhir", "Sumber Nilai",
-                    "Rata-rata", "Predikat", "Lulus / Remedial", "Tanggal Ujian"]
-    if pengelola:
-        kolom_ekspor += ["Seed / Kode Sesi", "Waktu Mulai - Waktu Selesai"]
+                    "Rata-rata", "Predikat", "Lulus / Remedial", "Tanggal Ujian",
+                    "Seed / Kode Sesi", "Waktu Mulai - Waktu Selesai"]
     isi_ekspor = [[i, r["nama"], r["status"], r["kategori"],
                    r["iqro"] if r["iqro"] is not None else "-",
                    r["tahsin"] if r["tahsin"] is not None else "-",
@@ -26903,12 +27460,11 @@ def page_nilai():
                    r["ujian"] if r["ujian"] is not None else "Belum Ujian",
                    r["sumber"],
                    r["rata"] if r["rata"] is not None else "-",
-                   r["predikat"], r["lulus"], r["tanggal"]]
-                  + ([r.get("seed", "-"), r.get("waktu", "-")] if pengelola else [])
+                   r["predikat"], r["lulus"], r["tanggal"],
+                   r.get("seed", "-"), r.get("waktu", "-")]
                   for i, r in enumerate(tampil, start=1)]
-    if pengelola:
-        st.caption("🔑 Seed / Kode Sesi membuktikan setiap siswa mendapat paket soal "
-                   "yang diacak berbeda (contoh: FRISCHA-2611-TAHSIN-L1).")
+    st.caption("🔑 Seed / Kode Sesi membuktikan setiap siswa mendapat paket soal "
+               "yang diacak berbeda (contoh: FRISCHA-2611-TAHSIN-L1).")
     kol_dl, _ = st.columns([3, 1.4])
     with kol_dl:
         d1, d2 = st.columns(2)
@@ -26917,17 +27473,16 @@ def page_nilai():
                            file_name="nilai_kelas11_qori_ai.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            use_container_width=True)
-        d2.download_button("📄 " + T("Download PDF Raport Kelas 11", "Download Class 11 Report PDF",
+        d2.download_button("📄 " + T("Download PDF Raport Kelas XI", "Download Class XI Report PDF",
                                      "تنزيل تقرير PDF"),
-                           data=_pdf_bytes("Raport Kelas 11 QORI AI", kolom_ekspor, isi_ekspor,
+                           data=_pdf_bytes("Raport Kelas XI QORI AI", kolom_ekspor, isi_ekspor,
                                            landscape=True,
-                                           footer=(f"Dibuat oleh: {nama_saya} (Pengelola)"
-                                                   if pengelola else None)),
+                                           footer=f"Dibuat oleh: {nama_saya}"),
                            file_name="raport_kelas11_qori_ai.pdf", mime="application/pdf",
                            use_container_width=True)
     if guru:
         with st.expander("➕ " + T("Input Nilai Manual (Guru)", "Manual Score Entry (Teacher)",
-                                 "إدخال درجة يدوية (المعلم)")):
+                                   "إدخال درجة يدوية (المعلم)")):
             with st.form("form_nilai_manual"):
                 m_nama = st.selectbox(T("Nama Siswa", "Student Name", "اسم الطالب"),
                                       [d["nama"] for d in LB_SISWA], key="nilai_manual_nama")
@@ -27023,12 +27578,21 @@ def page_nilai():
             "Predikat": r["predikat"],
             "Lulus / Remedial": r["lulus"],
             "Tanggal Ujian": r["tanggal"],
-            **({"Seed / Kode Sesi": r.get("seed", "-"),
-                "Waktu Mulai - Waktu Selesai": r.get("waktu", "-")} if pengelola else {}),
+            "Seed / Kode Sesi": r.get("seed", "-"),
+            "Waktu Mulai - Waktu Selesai": r.get("waktu", "-"),
         } for i, r in enumerate(tampil, start=1)]
         df_nilai = pd.DataFrame(baris_tabel)
+
+        def _sorot_baris_saya(row):
+            cocok = (rapikan_nama(str(row["Nama Lengkap"])).casefold()
+                     == rapikan_nama(nama_saya).casefold())
+            gaya = ("background-color: rgba(22,119,232,.16); font-weight: 600"
+                    if cocok else "")
+            return [gaya] * len(row)
+
         tabel_nilai = st.dataframe(
-            df_nilai, use_container_width=True, hide_index=True, height=520,
+            df_nilai.style.apply(_sorot_baris_saya, axis=1),
+            use_container_width=True, hide_index=True, height=520,
             on_select="rerun", selection_mode="single-row", key="tabel_nilai",
             column_config={
                 "No": st.column_config.NumberColumn("No", width="small"),
@@ -27154,7 +27718,8 @@ _CSS_LEADERBOARD = """
 .lb-table td{padding:8px;border-bottom:1px solid color-mix(in srgb,var(--text-color) 8%,transparent);
   vertical-align:middle;white-space:nowrap}
 .lb-table tr:last-child td{border-bottom:0}
-.lb-table tr.me td{background:color-mix(in srgb,var(--primary-color) 12%,transparent)}
+.lb-table tr.me td{background:color-mix(in srgb,var(--primary-color) 22%,transparent);font-weight:700}
+.lb-table tr.me td:first-child{box-shadow:inset 3px 0 0 0 var(--primary-color)}
 .lb-rk{font-weight:800;font-size:13px}
 .lb-ava{width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;
   justify-content:center;font-weight:800;font-size:11px;color:#fff;
@@ -27381,7 +27946,9 @@ def _lb_tabel_html(rows, pos_lalu, nama_saya):
             delta = '<span class="lb-delta same">—</span>'
         badge = (f'<span class="lb-bdg">{opsi_aman(r["badge"])}</span>'
                  if r["badge"] else "—")
-        cls = ' class="me"' if r["nama"].lower() == nama_saya.lower() else ""
+        cls = (' class="me"'
+               if rapikan_nama(r["nama"]).casefold() == rapikan_nama(nama_saya).casefold()
+               else "")
         baris.append(
             f'<tr{cls}><td>{posisi}</td>'
             f'<td><span class="lb-nm">{opsi_aman(r["nama"])}</span>'
@@ -27399,8 +27966,8 @@ def page_leaderboard():
     st.markdown(f"""
     <div class="hero-small">
       <h2>🏆 {T("Leaderboard", "Leaderboard", "لوحة المتصدرين")}</h2>
-      <p>{T("Peringkat 20 siswa Kelas 11 berdasarkan XP, hafalan, dan nilai.",
-           "Ranking of 20 Class 11 students by XP, memorization, and scores.",
+      <p>{T("Peringkat 20 siswa Kelas XI berdasarkan XP, hafalan, dan nilai.",
+           "Ranking of 20 Class XI students by XP, memorization, and scores.",
            "ترتيب 20 طالبًا من الفصل 11 حسب النقاط والحفظ والدرجات.")}</p>
     </div>
     """, unsafe_allow_html=True)
@@ -27410,8 +27977,8 @@ def page_leaderboard():
         del st.session_state["lb_info"]
     st.markdown(
         '<div class="lb-head">📍 ' + T(
-            "Kelas 11 - 20 Siswa - Tahun Ajaran 2026/2027",
-            "Class 11 - 20 Students - Academic Year 2026/2027",
+            "Kelas XI - 20 Siswa - Tahun Ajaran 2026/2027",
+            "Class XI - 20 Students - Academic Year 2026/2027",
             "الفصل 11 - 20 طالبًا - العام الدراسي 2026/2027")
         + "</div>", unsafe_allow_html=True)
 
@@ -27478,10 +28045,6 @@ def page_leaderboard():
               if (kategori == "Semua" or r["kategori"] == kategori)
               and (status == "Semua" or r["status"] == status)]
     urut = sorted(tampil, key=lambda r: (-r["xp"], r["nama"].lower()))
-    if not pengelola_lb:
-        nama_login_lb = rapikan_nama(st.session_state.get("user_name") or "")
-        urut = [r for r in urut if rapikan_nama(r["nama"]) == nama_login_lb]
-        tampil = [r for r in tampil if rapikan_nama(r["nama"]) == nama_login_lb]
     lalu = [r for r in rows_lalu
             if (kategori == "Semua" or r["kategori"] == kategori)
             and (status == "Semua" or r["status"] == status)]
@@ -27520,7 +28083,8 @@ def page_leaderboard():
 
     nama_saya = st.session_state.get("user_name") or st.session_state.data["profil"].get("nama", "")
     pos_saya = next((i + 1 for i, r in enumerate(urut)
-                     if r["nama"].lower() == nama_saya.lower()), None)
+                     if rapikan_nama(r["nama"]).casefold() == rapikan_nama(nama_saya).casefold()),
+                    None)
     if pos_saya:
         r_saya = urut[pos_saya - 1]
         total = len(urut)
@@ -27564,60 +28128,60 @@ def page_leaderboard():
                      "No previous season winners yet. Champions will appear here after a Season Reset.",
                      "لا يوجد فائزون في المواسم السابقة بعد. سيظهر الأبطال هنا بعد إعادة تعيين الموسم."))
 
-    if _boleh_ubah() or st.session_state.user_role == "Guru":
-        if st.button("🔄 " + T("Reset Musim", "Reset Season", "إعادة تعيين الموسم"),
-                     key="lb_reset"):
-            st.session_state["lb_konfirmasi"] = True
-            st.rerun()
-        if st.session_state.get("lb_konfirmasi"):
-            st.warning(T("Reset Musim akan mengarsipkan 3 juara teratas ke Hall of Fame dan memulai hitungan XP baru.",
-                         "Season Reset archives the top 3 into the Hall of Fame and starts a new XP count.",
-                         "إعادة تعيين الموسم تؤرشف أفضل 3 في قاعة المشاهير وتبدأ حساب نقاط جديد."))
-            k1, k2, _ = st.columns([1, 1, 3])
-            if k1.button(T("Ya", "Yes", "نعم"), key="lb_reset_ya"):
-                rows_now = _lb_rows(state)
-                if not rows_now or not any(r["xp"] > 0 for r in rows_now):
-                    st.error(T("Belum ada aktivitas baru untuk diarsipkan.",
-                               "There is no new activity to archive yet.",
-                               "لا يوجد نشاط جديد للأرشفة بعد."))
-                else:
-                    urut_now = sorted(rows_now, key=lambda r: (-r["xp"], r["nama"].lower()))
-                    juara = [{"nama": r["nama"], "xp": r["xp"],
-                              "kategori": r["kategori"]} for r in urut_now[:3]]
-                    hall.append({"bulan": sekarang.strftime("%m/%Y"),
-                                 "waktu": sekarang.strftime("%d/%m/%Y %H:%M"),
-                                 "juara": juara})
-                    state = {"versi": 1,
-                             "reset_at": sekarang.strftime("%Y-%m-%d %H:%M"),
-                             "baseline": {
-                                 (r["username"] or r["nama"]): {
-                                     "xp": r["xp_total"], "raw": dict(r["raw"])
-                                 } for r in rows_now
-                             },
-                             "hall_of_fame": hall,
-                             "musim": sekarang.strftime("%m/%Y"),
-                             "seed_kelas11": state.get("seed_kelas11", 1),
-                             "mode": state.get("mode", ""),
-                             "rows": state.get("rows") or []}
-                    if not _lb_simpan(state):
-                        st.error(T("Reset Musim gagal disimpan ke Supabase. Baseline lama tetap digunakan.",
-                                   "Season Reset failed to save to Supabase. The previous baseline remains active.",
-                                   "فشل حفظ إعادة تعيين الموسم في Supabase. يبقى خط الأساس السابق نشطًا."))
-                        return
-                    if "lb_konfirmasi" in st.session_state:
-                        del st.session_state["lb_konfirmasi"]
-                    st.session_state["lb_info"] = T(
-                        "Musim baru dimulai. Juara musim ini sudah masuk Hall of Fame.",
-                        "A new season has started. This season's champions are in the Hall of Fame.",
-                        "بدأ موسم جديد. أبطال هذا الموسم في قاعة المشاهير.")
-                    st.rerun()
-            if k2.button(T("Batal", "Cancel", "إلغاء"), key="lb_reset_batal"):
+    if st.button("🔄 " + T("Reset Musim", "Reset Season", "إعادة تعيين الموسم"),
+                 key="lb_reset",
+                 disabled=not (aku_pengelola() or st.session_state.user_role == "Guru")):
+        st.session_state["lb_konfirmasi"] = True
+        st.rerun()
+    if st.session_state.get("lb_konfirmasi"):
+        st.warning(T("Reset Musim akan mengarsipkan 3 juara teratas ke Hall of Fame dan memulai hitungan XP baru.",
+                     "Season Reset archives the top 3 into the Hall of Fame and starts a new XP count.",
+                     "إعادة تعيين الموسم تؤرشف أفضل 3 في قاعة المشاهير وتبدأ حساب نقاط جديد."))
+        k1, k2, _ = st.columns([1, 1, 3])
+        if k1.button(T("Ya", "Yes", "نعم"), key="lb_reset_ya"):
+            rows_now = _lb_rows(state)
+            if not rows_now or not any(r["xp"] > 0 for r in rows_now):
+                st.error(T("Belum ada aktivitas baru untuk diarsipkan.",
+                           "There is no new activity to archive yet.",
+                           "لا يوجد نشاط جديد للأرشفة بعد."))
+            else:
+                urut_now = sorted(rows_now, key=lambda r: (-r["xp"], r["nama"].lower()))
+                juara = [{"nama": r["nama"], "xp": r["xp"],
+                          "kategori": r["kategori"]} for r in urut_now[:3]]
+                hall.append({"bulan": sekarang.strftime("%m/%Y"),
+                             "waktu": sekarang.strftime("%d/%m/%Y %H:%M"),
+                             "juara": juara})
+                state = {"versi": 1,
+                         "reset_at": sekarang.strftime("%Y-%m-%d %H:%M"),
+                         "baseline": {
+                             (r["username"] or r["nama"]): {
+                                 "xp": r["xp_total"], "raw": dict(r["raw"])
+                             } for r in rows_now
+                         },
+                         "hall_of_fame": hall,
+                         "musim": sekarang.strftime("%m/%Y"),
+                         "seed_kelas11": state.get("seed_kelas11", 1),
+                         "mode": state.get("mode", ""),
+                         "rows": state.get("rows") or []}
+                if not _lb_simpan(state):
+                    st.error(T("Reset Musim gagal disimpan ke Supabase. Baseline lama tetap digunakan.",
+                               "Season Reset failed to save to Supabase. The previous baseline remains active.",
+                               "فشل حفظ إعادة تعيين الموسم في Supabase. يبقى خط الأساس السابق نشطًا."))
+                    return
                 if "lb_konfirmasi" in st.session_state:
                     del st.session_state["lb_konfirmasi"]
+                st.session_state["lb_info"] = T(
+                    "Musim baru dimulai. Juara musim ini sudah masuk Hall of Fame.",
+                    "A new season has started. This season's champions are in the Hall of Fame.",
+                    "بدأ موسم جديد. أبطال هذا الموسم في قاعة المشاهير.")
                 st.rerun()
-        st.caption(T("Semua perubahan tersimpan otomatis.",
-                     "All changes are saved automatically.",
-                     "تُحفظ جميع التغييرات تلقائيًا."))
+        if k2.button(T("Batal", "Cancel", "إلغاء"), key="lb_reset_batal"):
+            if "lb_konfirmasi" in st.session_state:
+                del st.session_state["lb_konfirmasi"]
+            st.rerun()
+    st.caption(T("Semua perubahan tersimpan otomatis.",
+                 "All changes are saved automatically.",
+                 "تُحفظ جميع التغييرات تلقائيًا."))
 
 # ---------------------------------------------------------------------------
 # Materi
@@ -27677,7 +28241,10 @@ def _progres_materi():
 
 
 def _mode_dari_kategori(kategori: str):
-    return {"Iqro'": "Iqro'", "Tajwid": "Tahsin", "Tahfidz": "Tahfidz"}.get(kategori)
+    # "Tajwid" adalah label kategori kurikulum, "Tahsin" adalah nama mode yang
+    # dipakai data hasil; keduanya merujuk ke mode yang sama.
+    return {"Iqro'": "Iqro'", "Tajwid": "Tahsin", "Tahsin": "Tahsin",
+            "Tahfidz": "Tahfidz"}.get(kategori)
 
 
 def _alasan_terkunci(mat, selesai):
@@ -27901,7 +28468,8 @@ def _tambah_materi_guru():
                 type=["pdf", "png", "jpg", "jpeg", "mp3", "wav"], accept_multiple_files=True)
             simpan = st.form_submit_button(
                 "💾 " + T("Simpan Materi", "Save Material", "حفظ المادة"),
-                type="primary", use_container_width=True)
+                type="primary", use_container_width=True,
+                disabled=st.session_state.user_role not in ("Pengelola", "Guru"))
         if simpan:
             if not judul.strip():
                 st.error(T("Judul materi wajib diisi.", "Material title is required.",
@@ -28102,6 +28670,7 @@ def page_materi():
     </div>
     """, unsafe_allow_html=True)
     st.markdown(_CSS_MATERI, unsafe_allow_html=True)
+    _konten_rpc_banner()
     if st.session_state.get("mat_flash"):
         st.success(st.session_state.pop("mat_flash"))
     if st.session_state.get("mat_flash_error"):
@@ -28189,8 +28758,7 @@ def page_materi():
                 st.markdown(f"**{MODE_ICON[mode]} {mode} · Level {lvl}**")
                 st.markdown(f'<div class="materi-box">{isi}</div>', unsafe_allow_html=True)
 
-    if st.session_state.user_role in ("Pengelola", "Guru"):
-        _tambah_materi_guru()
+    _tambah_materi_guru()
     if st.session_state.user_role == "Siswa":
         st.caption(T("Tandai Selesai pada materi menyimpan progres kurikulum dan tidak "
                      "mengubah Nilai & Hasil.",
@@ -28312,6 +28880,46 @@ def jenis_kelamin_tampil(row):
 SISWA_STATUS_OPSI = ["Aktif", "Tidak Aktif", "Lulus", "Pindah"]
 SISWA_LEVEL_OPSI = ["Jilid 1", "Jilid 2", "Jilid 3", "Jilid 4", "Jilid 5",
                     "Jilid 6", "Al-Qur'an"]
+
+
+def _label_level_program(program) -> str:
+    """Label level mengikuti program siswa: Tahsin/Iqro'/Tahfidz."""
+    p = str(program or "").strip()
+    if p == "Tahsin":
+        return T("Level Tahsin", "Tahsin Level", "مستوى التحسين")
+    if p == "Tahfidz":
+        return T("Level Tahfidz", "Tahfidz Level", "مستوى التحفيظ")
+    return T("Level Iqro'", "Iqro' Level", "مستوى إقرأ")
+
+
+def _label_level_siswa(s) -> str:
+    return _label_level_program((s or {}).get("program"))
+
+
+def _nilai_level_tampil(nilai, program="") -> str:
+    """Teks level sesuai program: Iqro' tetap 'Jilid N', Tahsin/Tahfidz jadi 'N'.
+
+    Nilai tersimpan tidak diubah (kompatibel dengan data Supabase lama).
+    """
+    teks = str(nilai or "").strip()
+    if not teks:
+        return ""
+    cocok = re.match(r"(?i)^jilid\s*(\d+)$", teks)
+    if cocok and str(program or "").strip() != "Iqro'":
+        return cocok.group(1)
+    return teks
+
+
+def _format_level_tampil(program):
+    """format_func selectbox: tampilkan 'Level N' untuk Tahsin/Tahfidz, 'Jilid N' untuk Iqro'."""
+    if str(program or "").strip() not in ("Tahsin", "Tahfidz"):
+        return lambda v: str(v)
+
+    def format_(v):
+        cocok = re.match(r"(?i)^jilid\s*(\d+)$", str(v))
+        return f"Level {cocok.group(1)}" if cocok else str(v)
+
+    return format_
 SISWA_EKSTRA_DEFAULT = {
     "nis": "", "tanggal_lahir": "", "no_hp_ortu": "", "alamat": "",
     "level_iqro": "", "surah_terakhir": "", "jumlah_hafalan": "",
@@ -28413,6 +29021,8 @@ def _hapus_foto_siswa(rel):
     if not rel:
         return None
     if rel.startswith("student:"):
+        if not (re.fullmatch(r"student:[^/\x00-\x1f\x7f]+", rel) and len(rel) <= 220):
+            return None
         _antre_autosave_bersama({"rpc": "qori_shared_asset_delete", "asset_key": rel})
         hasil = autosave_supabase()
         if hasil.get("ok"):
@@ -28635,19 +29245,15 @@ def _pdf_bytes(judul, header, rows, landscape=False, footer=None) -> bytes:
     return bytes(keluaran)
 
 
-def _render_isian_siswa(prefix: str, rec: dict, nis_dapat_diubah=True) -> dict:
+def _render_isian_siswa(prefix: str, rec: dict) -> dict:
     c1, c2, c3 = st.columns(3)
     nama = c1.text_input(T("Nama lengkap *", "Full name *", "الاسم الكامل *"),
                          value=str(rec.get("nama") or ""), key=f"{prefix}_nama")
     nis = c2.text_input(T("NIS / NISN", "NIS / NISN", "الرقم الوطني"),
                         value=str(rec.get("nis") or ""), key=f"{prefix}_nis",
-                        disabled=not nis_dapat_diubah,
-                        help=T("Boleh kosong untuk sementara. Jika diisi, NIS harus unik. "
-                               "Hanya Pengelola 1 yang dapat mengubah NIS.",
-                               "May be left blank for now. If provided, the NIS must be unique. "
-                               "Only Manager 1 can change the NIS.",
-                               "يمكن تركه فارغًا مؤقتًا. إذا تم إدخاله، يجب أن يكون فريدًا. "
-                               "يمكن للمدير 1 فقط تغيير الرقم الوطني."))
+                        help=T("Boleh kosong untuk sementara. Jika diisi, NIS harus unik.",
+                               "May be left blank for now. If provided, the NIS must be unique.",
+                               "يمكن تركه فارغًا مؤقتًا. إذا تم إدخاله، يجب أن يكون فريدًا."))
     kelas = c3.text_input(T("Kelas", "Class", "الفصل"),
                           value=str(rec.get("kelas") or ""), key=f"{prefix}_kelas")
     jk_opsi = ["Laki-laki", "Perempuan"]
@@ -28682,10 +29288,10 @@ def _render_isian_siswa(prefix: str, rec: dict, nis_dapat_diubah=True) -> dict:
     alamat = c3.text_input(T("Alamat singkat", "Short address", "العنوان المختصر"),
                            value=str(rec.get("alamat") or ""), key=f"{prefix}_alamat")
     level_nilai = str(rec.get("level_iqro") or "")
-    level = c1.selectbox(T("Level Iqro'", "Iqro' Level", "مستوى إقرأ"),
-                         SISWA_LEVEL_OPSI,
+    level = c1.selectbox(_label_level_program(program), SISWA_LEVEL_OPSI,
                          index=SISWA_LEVEL_OPSI.index(level_nilai)
                          if level_nilai in SISWA_LEVEL_OPSI else 0,
+                         format_func=_format_level_tampil(program),
                          key=f"{prefix}_level")
     surah = c2.text_input(T("Surah terakhir dihafal", "Last memorized surah",
                             "آخر سورة محفوظة"),
@@ -28732,72 +29338,6 @@ def _render_isian_siswa(prefix: str, rec: dict, nis_dapat_diubah=True) -> dict:
     }
 
 
-def _halaman_profil_siswa_sendiri():
-    """Role Siswa hanya melihat profil dirinya sendiri (privasi)."""
-    supa_rows, sb_error = load_students_supabase()
-    if sb_error is not None:
-        st.warning(sb_error)
-        st.info(T("Data profil tidak dapat dimuat saat ini. Silakan hubungi pengelola.",
-                  "Profile data cannot be loaded right now. Please contact the manager.",
-                  "لا يمكن تحميل بيانات الملف الشخصي حاليًا. يرجى الاتصال بالمدير."))
-        return
-    nama_login = str(st.session_state.get("user_name") or "").strip()
-    baris_sendiri = None
-    if nama_login:
-        for s in supa_rows or []:
-            if str(s.get("nama") or "").strip().lower() == nama_login.lower():
-                baris_sendiri = s
-                break
-    if baris_sendiri is None:
-        st.info(T("Profil siswa Anda tidak ditemukan di data sekolah. "
-                  "Silakan hubungi pengelola.",
-                  "Your student profile was not found in the school data. "
-                  "Please contact the manager.",
-                  "لم يتم العثور على ملفك الشخصي في بيانات المدرسة. يرجى الاتصال بالمدير."))
-        return
-    s = baris_sendiri
-    st.markdown('<div class="section-title">🪪 '
-                + T("Profil Saya", "My Profile", "ملفي الشخصي") + '</div>',
-                unsafe_allow_html=True)
-    d1, d2 = st.columns([1, 3])
-    with d1:
-        uri = _foto_siswa_uri(s.get("foto"))
-        if uri:
-            st.image(uri, width=150,
-                     caption=T("Foto Siswa", "Student Photo", "صورة الطالب"))
-        else:
-            st.markdown(
-                "<div style='width:150px;height:150px;background:#E0E7FF;"
-                "border-radius:16px;display:flex;align-items:center;"
-                "justify-content:center;font-size:48px;'>👨‍🎓</div>",
-                unsafe_allow_html=True)
-    with d2:
-        st.markdown(f"### {opsi_aman(str(s.get('nama') or ''))}")
-        i1, i2 = st.columns(2)
-        i1.write(f"**NIS / NISN:** {s.get('nis') or '-'}")
-        i1.write(f"**Kelas:** {s.get('kelas') or '-'}")
-        i1.write(f"**Program:** {s.get('program') or '-'}")
-        i1.write(f"**Jenis Kelamin:** {jenis_kelamin_tampil(s)}")
-        i1.write(f"**Status Santri:** {s.get('status_santri') or '-'}")
-        i1.write(f"**Level Iqro':** {s.get('level_iqro') or '-'}")
-        i2.write(f"**Tanggal Lahir:** {s.get('tanggal_lahir') or '-'}")
-        i2.write(f"**No. HP Orang Tua:** {s.get('no_hp_ortu') or '-'}")
-        i2.write(f"**Alamat:** {s.get('alamat') or '-'}")
-        i2.write(f"**Surah Terakhir:** {s.get('surah_terakhir') or '-'}")
-        i2.write(f"**Jumlah Hafalan:** {s.get('jumlah_hafalan') or '-'}")
-        i2.write(f"**Guru Pembimbing:** {s.get('guru_pembimbing') or '-'}")
-    grafik = pd.DataFrame(
-        {"Nilai": [int(s.get("nilai_tahsin") or 0), int(s.get("nilai_tahfidz") or 0)]},
-        index=["Tahsin", "Tahfidz"])
-    st.markdown(f"**📈 {T('Grafik Progress', 'Progress Chart', 'مخطط التقدم')}**")
-    st.bar_chart(grafik, height=240)
-    st.write(f"**{T('Kehadiran', 'Attendance', 'الحضور')}:** "
-             f"{T('Hadir', 'Present', 'حاضر')} {int(s.get('hadir') or 0)}x / "
-             f"{T('Izin', 'Excused', 'إذن')} {int(s.get('izin') or 0)}x / "
-             f"{T('Alpa', 'Absent', 'غائب')} {int(s.get('alpa') or 0)}x")
-    st.write(f"**{T('Status', 'Status', 'الحالة')}:** {s.get('status_siswa') or 'Aktif'}")
-
-
 def page_siswa():
     st.markdown(f"""
     <div class="hero-small">
@@ -28815,15 +29355,7 @@ def page_siswa():
         st.warning(pesan_warn)
 
     pengelola = st.session_state.user_role == "Pengelola"
-    boleh_ubah = _boleh_ubah()
-    if pengelola and not boleh_ubah:
-        st.warning(PESAN_AKSES_DITOLAK)
-        form_minta_izin("siswa")
-    if not pengelola:
-        # Role Siswa hanya melihat profil dirinya sendiri; data siswa lain
-        # tidak dimuat ke halaman.
-        _halaman_profil_siswa_sendiri()
-        return
+    boleh_ubah = pengelola
     supa_rows, sb_error = load_students_supabase()
     if sb_error is None:
         st.session_state.data["siswa"] = supa_rows
@@ -28876,11 +29408,11 @@ def page_siswa():
     if nis_kosong:
         st.warning(T(
             f"NIS belum diisi pada {len(nis_kosong)} siswa. NIS boleh dikosongkan sementara "
-            "dan dapat diisi belakangan oleh Pengelola 1 melalui Edit Siswa.",
+            "dan dapat diisi belakangan lewat Edit Siswa.",
             f"NIS is missing for {len(nis_kosong)} students. It may be left blank for now "
-            "and filled later by Manager 1 through Edit Student.",
+            "and filled later through Edit Student.",
             f"الرقم الوطني غير موجود لدى {len(nis_kosong)} طالبًا. يمكن تركه فارغًا مؤقتًا "
-            "وإدخاله لاحقًا بواسطة المدير 1 عبر تعديل الطالب."))
+            "وإدخاله لاحقًا عبر تعديل الطالب."))
 
     H = {
         "no": T("No", "No", "رقم"),
@@ -28895,7 +29427,7 @@ def page_siswa():
         "program": T("Program", "Program", "البرنامج"),
         "hp": T("No. HP Orang Tua", "Parent Phone", "هاتف ولي الأمر"),
         "alamat": T("Alamat", "Address", "العنوان"),
-        "level": T("Level Iqro'", "Iqro' Level", "مستوى إقرأ"),
+        "level": T("Level", "Level", "المستوى"),
         "surah": T("Surah Terakhir", "Last Surah", "آخر سورة"),
         "hafalan": T("Jumlah Hafalan", "Memorization", "مقدار الحفظ"),
         "tahsin": T("Nilai Tahsin", "Tahsin Score", "درجة التحسين"),
@@ -28970,6 +29502,37 @@ def page_siswa():
             continue
         tersaring.append(s)
 
+    if not pengelola:
+        # Urutan tampilan Siswa/Guru mengikuti peringkat Leaderboard:
+        # XP tertinggi di atas; Pengelola tetap memakai urutan data asli.
+        lb_meta = st.session_state.get("lb_meta")
+        if not (isinstance(lb_meta, dict) and str(lb_meta.get("mode") or "") == ""
+                and isinstance(lb_meta.get("rows"), list) and lb_meta.get("rows")):
+            lb_meta = _lb_state("")
+        xp_map = {}
+        for baris_lb in _lb_rows(lb_meta, None, None):
+            xp_nilai = max(0, _lb_int(baris_lb.get("xp")))
+            for kunci_lb in (baris_lb.get("username"), baris_lb.get("nama")):
+                kunci_lb = rapikan_nama(str(kunci_lb or "")).casefold()
+                if kunci_lb:
+                    xp_map[kunci_lb] = xp_nilai
+        tersaring.sort(
+            key=lambda s: xp_map.get(
+                rapikan_nama(str(s.get("nama") or "")).casefold(), 0),
+            reverse=True)
+
+    if not pengelola:
+        # Data pribadi siswa lain tidak ditampilkan pada akun non-Pengelola;
+        # baris milik sendiri tetap lengkap.
+        _nama_ci_saya = rapikan_nama(
+            str(st.session_state.get("user_name") or "")).casefold()
+        tersaring = [
+            s if rapikan_nama(str(s.get("nama") or "")).casefold() == _nama_ci_saya
+            else {**s, "nis": "", "tanggal_lahir": "", "no_hp_ortu": "",
+                  "alamat": "", "catatan_guru": "", "guru_pembimbing": "",
+                  "tanggal_masuk": "", "foto": ""}
+            for s in tersaring]
+
     baris_tabel = []
     for nomor, s in enumerate(tersaring, start=1):
         baris_tabel.append({
@@ -28985,7 +29548,7 @@ def page_siswa():
             H["program"]: str(s.get("program") or ""),
             H["hp"]: str(s.get("no_hp_ortu") or "-"),
             H["alamat"]: str(s.get("alamat") or "-"),
-            H["level"]: str(s.get("level_iqro") or "-"),
+            H["level"]: _nilai_level_tampil(s.get("level_iqro"), s.get("program")) or "-",
             H["surah"]: str(s.get("surah_terakhir") or "-"),
             H["hafalan"]: str(s.get("jumlah_hafalan") or "-"),
             H["tahsin"]: int(s.get("nilai_tahsin") or 0),
@@ -29005,8 +29568,21 @@ def page_siswa():
         pilih_baris = []
         tabel = None
     else:
+        if not pengelola:
+            nama_saya = rapikan_nama(
+                str(st.session_state.get("user_name") or "")).casefold()
+
+            def _sorot_baris_saya(row):
+                cocok = rapikan_nama(str(row[H["nama"]])).casefold() == nama_saya
+                gaya = ("background-color: rgba(22,119,232,.16); font-weight: 600"
+                        if cocok else "")
+                return [gaya] * len(row)
+
+            df_render = df_tampil.style.apply(_sorot_baris_saya, axis=1)
+        else:
+            df_render = df_tampil
         tabel = st.dataframe(
-            df_tampil, use_container_width=True, hide_index=True, height=460,
+            df_render, use_container_width=True, hide_index=True, height=460,
             on_select="rerun", selection_mode="single-row", key="tabel_siswa",
             column_config={
                 H["foto"]: st.column_config.ImageColumn(H["foto"], width="small"),
@@ -29033,7 +29609,8 @@ def page_siswa():
                   str(s.get("status_santri") or ""),
                   str(s.get("program") or ""), str(s.get("tanggal_lahir") or ""),
                   _umur_siswa(s.get("tanggal_lahir")), str(s.get("no_hp_ortu") or ""),
-                  str(s.get("alamat") or ""), str(s.get("level_iqro") or ""),
+                  str(s.get("alamat") or ""),
+                  _nilai_level_tampil(s.get("level_iqro"), s.get("program")),
                   str(s.get("surah_terakhir") or ""), str(s.get("jumlah_hafalan") or ""),
                   int(s.get("nilai_tahsin") or 0), int(s.get("nilai_tahfidz") or 0),
                   kehadiran_teks(s), str(s.get("status_siswa") or "Aktif"),
@@ -29097,7 +29674,8 @@ def page_siswa():
                         f"{T('tahun', 'years', 'سنة')})")
             info1.write(f"**{H['hp']}:** {s.get('no_hp_ortu') or '-'}")
             info1.write(f"**{H['alamat']}:** {s.get('alamat') or '-'}")
-            info2.write(f"**{H['level']}:** {s.get('level_iqro') or '-'}")
+            info2.write(f"**{_label_level_siswa(s)}:** "
+                        f"{_nilai_level_tampil(s.get('level_iqro'), s.get('program')) or '-'}")
             info2.write(f"**{H['surah']}:** {s.get('surah_terakhir') or '-'}")
             info2.write(f"**{H['hafalan']}:** {s.get('jumlah_hafalan') or '-'}")
             info2.write(f"**{H['guru']}:** {s.get('guru_pembimbing') or '-'}")
@@ -29112,234 +29690,390 @@ def page_siswa():
         st.markdown(f"**📈 {T('Grafik Progress', 'Progress Chart', 'مخطط التقدم')}**")
         st.bar_chart(grafik, height=240)
         st.caption(f"{H['catatan']}: {s.get('catatan_guru') or '-'}")
-        if pengelola:
-            b1, b2 = st.columns(2)
-            if b1.button(T("✏️ Edit Siswa Ini", "✏️ Edit This Student",
-                           "✏️ تعديل هذا الطالب"),
-                         key="detail_edit_siswa", use_container_width=True,
+        b1, b2 = st.columns(2)
+        if b1.button(T("✏️ Edit Siswa Ini", "✏️ Edit This Student",
+                       "✏️ تعديل هذا الطالب"),
+                     key="detail_edit_siswa", use_container_width=True,
+                     disabled=not boleh_ubah):
+            st.session_state["siswa_edit"] = str(s.get("id") or "")
+            st.session_state.pop("siswa_hapus", None)
+            st.rerun()
+        if b2.button(T("🗑️ Hapus Siswa Ini", "🗑️ Delete This Student",
+                       "🗑️ حذف هذا الطالب"),
+                     key="detail_hapus_siswa", use_container_width=True,
+                     disabled=not boleh_ubah):
+            st.session_state["siswa_hapus"] = str(s.get("id") or "")
+            st.session_state.pop("siswa_edit", None)
+            st.rerun()
+
+    with st.expander(T("➕ Tambah Data Siswa", "➕ Add Student Data",
+                       "➕ إضافة بيانات طالب")):
+        with st.form("form_tambah_siswa_v2", clear_on_submit=True):
+            baru = _render_isian_siswa("tambah", {})
+            simpan_baru = st.form_submit_button(
+                T("Simpan Data Siswa", "Save Student Data", "حفظ بيانات الطالب"),
+                type="primary", disabled=not boleh_ubah)
+        if simpan_baru and boleh_ubah:
+            pesan = _validasi_siswa(baru, siswa_remote=supa_rows)
+            if pesan:
+                st.error(pesan)
+            else:
+                berkas = baru.pop("_foto_baru", None)
+                foto_rel, foto_error = _simpan_foto_siswa(baru.get("nama"), berkas)
+                if foto_error:
+                    st.error("Gagal Tersimpan: " + foto_error)
+                    return
+                rekam = _rekam_dari_isian(baru, foto=foto_rel)
+                ok, err = save_student_supabase(rekam)
+                if not ok:
+                    st.error(T("Data gagal disimpan ke Supabase: ",
+                               "Failed to save student data to Supabase: ",
+                               "تعذر حفظ بيانات الطالب في Supabase: ") + str(err))
+                else:
+                    st.session_state["_siswa_pesan"] = (
+                        T("✅ Data siswa berhasil ditambahkan.",
+                          "✅ Student data added successfully.",
+                          "✅ تمت إضافة بيانات الطالب بنجاح.") + f" {rekam['nama']}")
+                    st.rerun()
+
+    with st.expander(T("✏️ Kelola Data Siswa (Edit / Hapus)",
+                       "✏️ Manage Students (Edit / Delete)",
+                       "✏️ إدارة الطلاب (تعديل / حذف)")):
+        if not siswa:
+            st.info(T("Belum ada data siswa.", "No student data yet.",
+                      "لا توجد بيانات طلاب بعد."))
+        else:
+            nama_opsi = [str(s.get("nama") or "") for s in siswa]
+            target_awal = (st.session_state.get("siswa_edit")
+                           or st.session_state.get("siswa_hapus"))
+            rec_awal = next((s for s in siswa
+                             if str(s.get("id") or "") == str(target_awal or "")), None)
+            nama_awal = str(rec_awal.get("nama") or "") if rec_awal else ""
+            indeks_awal = (nama_opsi.index(nama_awal)
+                           if nama_awal in nama_opsi else 0)
+            pilih = st.selectbox(
+                T("Pilih siswa", "Choose student", "اختر الطالب"),
+                nama_opsi, index=indeks_awal, key="pilih_kelola_siswa")
+            k1, k2 = st.columns(2)
+            if k1.button(T("✏️ Edit Data Ini", "✏️ Edit This Data",
+                           "✏️ تعديل هذه البيانات"),
+                         key="kelola_edit_siswa", use_container_width=True,
                          disabled=not boleh_ubah):
-                st.session_state["siswa_edit"] = str(s.get("id") or "")
+                rec_pilih = next((s for s in siswa
+                                  if str(s.get("nama") or "") == pilih), None)
+                if rec_pilih:
+                    st.session_state["siswa_edit"] = str(rec_pilih.get("id") or "")
                 st.session_state.pop("siswa_hapus", None)
                 st.rerun()
-            if b2.button(T("🗑️ Hapus Siswa Ini", "🗑️ Delete This Student",
-                           "🗑️ حذف هذا الطالب"),
-                         key="detail_hapus_siswa", use_container_width=True,
+            if k2.button(T("🗑️ Hapus Data Ini", "🗑️ Delete This Data",
+                           "🗑️ حذف هذه البيانات"),
+                         key="kelola_hapus_siswa", use_container_width=True,
                          disabled=not boleh_ubah):
-                st.session_state["siswa_hapus"] = str(s.get("id") or "")
+                rec_pilih = next((s for s in siswa
+                                  if str(s.get("nama") or "") == pilih), None)
+                if rec_pilih:
+                    st.session_state["siswa_hapus"] = str(rec_pilih.get("id") or "")
                 st.session_state.pop("siswa_edit", None)
                 st.rerun()
 
-    if pengelola:
-        with st.expander(T("➕ Tambah Data Siswa", "➕ Add Student Data",
-                           "➕ إضافة بيانات طالب")):
-            with st.form("form_tambah_siswa_v2", clear_on_submit=True):
-                baru = _render_isian_siswa("tambah", {})
-                simpan_baru = st.form_submit_button(
-                    T("Simpan Data Siswa", "Save Student Data", "حفظ بيانات الطالب"),
-                    type="primary", disabled=not boleh_ubah)
-            if simpan_baru and boleh_ubah:
-                pesan = _validasi_siswa(baru, siswa_remote=supa_rows)
-                if pesan:
-                    st.error(pesan)
-                else:
-                    berkas = baru.pop("_foto_baru", None)
-                    foto_rel, foto_error = _simpan_foto_siswa(baru.get("nama"), berkas)
-                    if foto_error:
-                        st.error("Gagal Tersimpan: " + foto_error)
-                        return
-                    rekam = _rekam_dari_isian(baru, foto=foto_rel)
-                    ok, err = save_student_supabase(rekam)
-                    if not ok:
-                        st.error(T("Data gagal disimpan ke Supabase: ",
-                                   "Failed to save student data to Supabase: ",
-                                   "تعذر حفظ بيانات الطالب في Supabase: ") + str(err))
-                    else:
-                        st.session_state["_siswa_pesan"] = (
-                            T("✅ Data siswa berhasil ditambahkan.",
-                              "✅ Student data added successfully.",
-                              "✅ تمت إضافة بيانات الطالب بنجاح.") + f" {rekam['nama']}")
-                        st.rerun()
-
-        with st.expander(T("✏️ Kelola Data Siswa (Edit / Hapus)",
-                           "✏️ Manage Students (Edit / Delete)",
-                           "✏️ إدارة الطلاب (تعديل / حذف)")):
-            if not siswa:
-                st.info(T("Belum ada data siswa.", "No student data yet.",
-                          "لا توجد بيانات طلاب بعد."))
-            else:
-                nama_opsi = [str(s.get("nama") or "") for s in siswa]
-                target_awal = (st.session_state.get("siswa_edit")
-                               or st.session_state.get("siswa_hapus"))
-                rec_awal = next((s for s in siswa
-                                 if str(s.get("id") or "") == str(target_awal or "")), None)
-                nama_awal = str(rec_awal.get("nama") or "") if rec_awal else ""
-                indeks_awal = (nama_opsi.index(nama_awal)
-                               if nama_awal in nama_opsi else 0)
-                pilih = st.selectbox(
-                    T("Pilih siswa", "Choose student", "اختر الطالب"),
-                    nama_opsi, index=indeks_awal, key="pilih_kelola_siswa")
-                k1, k2 = st.columns(2)
-                if k1.button(T("✏️ Edit Data Ini", "✏️ Edit This Data",
-                               "✏️ تعديل هذه البيانات"),
-                             key="kelola_edit_siswa", use_container_width=True,
-                             disabled=not boleh_ubah):
-                    rec_pilih = next((s for s in siswa
-                                      if str(s.get("nama") or "") == pilih), None)
-                    if rec_pilih:
-                        st.session_state["siswa_edit"] = str(rec_pilih.get("id") or "")
-                    st.session_state.pop("siswa_hapus", None)
-                    st.rerun()
-                if k2.button(T("🗑️ Hapus Data Ini", "🗑️ Delete This Data",
-                               "🗑️ حذف هذه البيانات"),
-                             key="kelola_hapus_siswa", use_container_width=True,
-                             disabled=not boleh_ubah):
-                    rec_pilih = next((s for s in siswa
-                                      if str(s.get("nama") or "") == pilih), None)
-                    if rec_pilih:
-                        st.session_state["siswa_hapus"] = str(rec_pilih.get("id") or "")
+            target_edit = st.session_state.get("siswa_edit")
+            rec_edit = next((s for s in siswa
+                             if str(s.get("id") or "") == str(target_edit or "")), None)
+            if rec_edit and boleh_ubah:
+                st.markdown(f"#### ✏️ {T('Edit', 'Edit', 'تعديل')}: "
+                            f"{rec_edit.get('nama', '')}")
+                with st.form("form_edit_siswa_v2"):
+                    isian_edit = _render_isian_siswa("edit", rec_edit)
+                    simpan_edit = st.form_submit_button(
+                        T("Simpan Perubahan", "Save Changes", "حفظ التغييرات"),
+                        type="primary")
+                batal = st.button(T("Batal Edit", "Cancel Edit", "إلغاء التعديل"),
+                                  key="batal_edit_siswa")
+                if batal:
                     st.session_state.pop("siswa_edit", None)
                     st.rerun()
-
-                target_edit = st.session_state.get("siswa_edit")
-                rec_edit = next((s for s in siswa
-                                 if str(s.get("id") or "") == str(target_edit or "")), None)
-                if rec_edit and boleh_ubah:
-                    boleh_ubah_nis = aku_super_admin()
-                    st.markdown(f"#### ✏️ {T('Edit', 'Edit', 'تعديل')}: "
-                                f"{rec_edit.get('nama', '')}")
-                    with st.form("form_edit_siswa_v2"):
-                        isian_edit = _render_isian_siswa(
-                            "edit", rec_edit, nis_dapat_diubah=boleh_ubah_nis)
-                        simpan_edit = st.form_submit_button(
-                            T("Simpan Perubahan", "Save Changes", "حفظ التغييرات"),
-                            type="primary")
-                    batal = st.button(T("Batal Edit", "Cancel Edit", "إلغاء التعديل"),
-                                      key="batal_edit_siswa")
-                    if batal:
-                        st.session_state.pop("siswa_edit", None)
-                        st.rerun()
-                    if simpan_edit:
-                        nama_lama = str(rec_edit.get("nama") or "")
-                        pesan = _validasi_siswa(
-                            isian_edit, kecuali_nama=nama_lama,
-                            siswa_remote=supa_rows)
-                        if pesan:
-                            st.error(pesan)
-                        else:
-                            berkas = isian_edit.pop("_foto_baru", None)
-                            foto_lama = str(rec_edit.get("foto") or "")
-                            foto_rel = foto_lama
-                            if berkas is not None:
-                                foto_rel, foto_error = _simpan_foto_siswa(
-                                    isian_edit.get("nama"), berkas)
-                                if foto_error:
-                                    st.error("Gagal Tersimpan: " + foto_error)
-                                    st.rerun()
-                            rekam = _rekam_dari_isian(isian_edit, foto=foto_rel)
-                            if not boleh_ubah_nis:
-                                rekam["nis"] = str(rec_edit.get("nis") or "").strip()
-                            sid = rec_edit.get("id")
-                            if sid is None:
-                                st.error(T("Data siswa tidak ditemukan di Supabase. "
-                                           "Perubahan belum disimpan.",
-                                           "Student data was not found in Supabase. "
-                                           "Changes were not saved.",
-                                           "لم يتم العثور على بيانات الطالب في Supabase. "
-                                           "لم يتم حفظ التغييرات."))
-                            else:
-                                ok, err = save_student_supabase(rekam, student_id=sid)
-                                if not ok:
-                                    st.error(T("Perubahan gagal disimpan ke Supabase: ",
-                                               "Failed to save changes to Supabase: ",
-                                               "تعذر حفظ التغييرات في Supabase: ") + str(err))
-                                else:
-                                    foto_error = ""
-                                    if foto_lama and foto_lama != foto_rel:
-                                        hasil_hapus = _hapus_foto_siswa(foto_lama)
-                                        if hasil_hapus and not hasil_hapus.get("ok"):
-                                            foto_error = str(hasil_hapus.get("error") or
-                                                             "Foto lama gagal dihapus.")
-                                    st.session_state.pop("siswa_edit", None)
-                                    if foto_error:
-                                        st.error("Data siswa tersimpan, tetapi Gagal Tersimpan: "
-                                                 + foto_error)
-                                        st.rerun()
-                                    st.session_state["_siswa_pesan"] = (
-                                        T("✅ Data siswa berhasil diperbarui.",
-                                          "✅ Student data updated successfully.",
-                                          "✅ تم تحديث بيانات الطالب بنجاح.")
-                                        + f" {rekam['nama']}")
-                                    st.rerun()
-
-                target_hapus = st.session_state.get("siswa_hapus")
-                rec_hapus = next((s for s in siswa
-                                  if str(s.get("id") or "") == str(target_hapus or "")), None)
-                if rec_hapus and boleh_ubah:
-                    st.warning(T("Yakin hapus data siswa ", "Delete student data ",
-                                 "حذف بيانات الطالب ")
-                               + f"**{rec_hapus.get('nama', '')}**? "
-                               + T("Tindakan ini tidak bisa dibatalkan.",
-                                   "This action cannot be undone.",
-                                   "لا يمكن التراجع عن هذا الإجراء."))
-                    key_yakin = "yakin_hapus_" + _slug_nama(rec_hapus.get("nama"))
-                    yakin = st.checkbox(
-                        T("Saya yakin ingin menghapus siswa ini",
-                          "I am sure I want to delete this student",
-                          "أنا متأكد من حذف هذا الطالب"),
-                        key=key_yakin)
-                    h1, h2 = st.columns(2)
-                    if h1.button(T("Ya, Hapus", "Yes, Delete", "نعم، احذف"),
-                                 type="primary", disabled=not yakin,
-                                 key="konfirmasi_hapus_ya"):
-                        sid = rec_hapus.get("id")
-                        ok, err = (delete_student_supabase(sid)
-                                   if sid is not None else (False, "ID siswa tidak tersedia."))
-                        if not ok:
-                            st.error(T("Data gagal dihapus dari Supabase: ",
-                                       "Failed to delete student data from Supabase: ",
-                                       "تعذر حذف بيانات الطالب من Supabase: ") + str(err))
-                        else:
-                            hasil_hapus = _hapus_foto_siswa(rec_hapus.get("foto"))
-                            if hasil_hapus and not hasil_hapus.get("ok"):
-                                st.error("Data siswa dihapus, tetapi foto gagal dihapus: "
-                                         + str(hasil_hapus.get("error") or "RPC Supabase gagal."))
+                if simpan_edit:
+                    nama_lama = str(rec_edit.get("nama") or "")
+                    pesan = _validasi_siswa(
+                        isian_edit, kecuali_nama=nama_lama,
+                        siswa_remote=supa_rows)
+                    if pesan:
+                        st.error(pesan)
+                    else:
+                        berkas = isian_edit.pop("_foto_baru", None)
+                        foto_lama = str(rec_edit.get("foto") or "")
+                        foto_rel = foto_lama
+                        if berkas is not None:
+                            foto_rel, foto_error = _simpan_foto_siswa(
+                                isian_edit.get("nama"), berkas)
+                            if foto_error:
+                                st.error("Gagal Tersimpan: " + foto_error)
                                 st.rerun()
-                            nama_hapus = str(rec_hapus.get("nama") or "")
-                            st.session_state.pop("siswa_hapus", None)
-                            st.session_state["_siswa_pesan"] = (
-                                T("🗑️ Data siswa dihapus:", "🗑️ Student data deleted:",
-                                  "🗑️ تم حذف بيانات الطالب:") + f" {nama_hapus}")
+                        rekam = _rekam_dari_isian(isian_edit, foto=foto_rel)
+                        sid = rec_edit.get("id")
+                        if sid is None:
+                            st.error(T("Data siswa tidak ditemukan di Supabase. "
+                                       "Perubahan belum disimpan.",
+                                       "Student data was not found in Supabase. "
+                                       "Changes were not saved.",
+                                       "لم يتم العثور على بيانات الطالب في Supabase. "
+                                       "لم يتم حفظ التغييرات."))
+                        else:
+                            ok, err = save_student_supabase(rekam, student_id=sid)
+                            if not ok:
+                                st.error(T("Perubahan gagal disimpan ke Supabase: ",
+                                           "Failed to save changes to Supabase: ",
+                                           "تعذر حفظ التغييرات في Supabase: ") + str(err))
+                            else:
+                                foto_error = ""
+                                if foto_lama and foto_lama != foto_rel:
+                                    hasil_hapus = _hapus_foto_siswa(foto_lama)
+                                    if hasil_hapus and not hasil_hapus.get("ok"):
+                                        foto_error = str(hasil_hapus.get("error") or
+                                                         "Foto lama gagal dihapus.")
+                                st.session_state.pop("siswa_edit", None)
+                                if foto_error:
+                                    st.error("Data siswa tersimpan, tetapi Gagal Tersimpan: "
+                                             + foto_error)
+                                    st.rerun()
+                                st.session_state["_siswa_pesan"] = (
+                                    T("✅ Data siswa berhasil diperbarui.",
+                                      "✅ Student data updated successfully.",
+                                      "✅ تم تحديث بيانات الطالب بنجاح.")
+                                    + f" {rekam['nama']}")
+                                st.rerun()
+
+            target_hapus = st.session_state.get("siswa_hapus")
+            rec_hapus = next((s for s in siswa
+                              if str(s.get("id") or "") == str(target_hapus or "")), None)
+            if rec_hapus and boleh_ubah:
+                st.warning(T("Yakin hapus data siswa ", "Delete student data ",
+                             "حذف بيانات الطالب ")
+                           + f"**{rec_hapus.get('nama', '')}**? "
+                           + T("Tindakan ini tidak bisa dibatalkan.",
+                               "This action cannot be undone.",
+                               "لا يمكن التراجع عن هذا الإجراء."))
+                key_yakin = "yakin_hapus_" + _slug_nama(rec_hapus.get("nama"))
+                yakin = st.checkbox(
+                    T("Saya yakin ingin menghapus siswa ini",
+                      "I am sure I want to delete this student",
+                      "أنا متأكد من حذف هذا الطالب"),
+                    key=key_yakin)
+                h1, h2 = st.columns(2)
+                if h1.button(T("Ya, Hapus", "Yes, Delete", "نعم، احذف"),
+                             type="primary", disabled=not yakin,
+                             key="konfirmasi_hapus_ya"):
+                    sid = rec_hapus.get("id")
+                    ok, err = (delete_student_supabase(sid)
+                               if sid is not None else (False, "ID siswa tidak tersedia."))
+                    if not ok:
+                        st.error(T("Data gagal dihapus dari Supabase: ",
+                                   "Failed to delete student data from Supabase: ",
+                                   "تعذر حذف بيانات الطالب من Supabase: ") + str(err))
+                    else:
+                        hasil_hapus = _hapus_foto_siswa(rec_hapus.get("foto"))
+                        if hasil_hapus and not hasil_hapus.get("ok"):
+                            st.error("Data siswa dihapus, tetapi foto gagal dihapus: "
+                                     + str(hasil_hapus.get("error") or "RPC Supabase gagal."))
                             st.rerun()
-                    if h2.button(T("Batal", "Cancel", "إلغاء"),
-                                 key="konfirmasi_hapus_batal"):
+                        nama_hapus = str(rec_hapus.get("nama") or "")
                         st.session_state.pop("siswa_hapus", None)
+                        st.session_state["_siswa_pesan"] = (
+                            T("🗑️ Data siswa dihapus:", "🗑️ Student data deleted:",
+                              "🗑️ تم حذف بيانات الطالب:") + f" {nama_hapus}")
                         st.rerun()
-    elif not pengelola:
-        st.info(T("Mode Siswa: Anda hanya dapat melihat data. Pengubahan data "
-                  "hanya tersedia untuk Pengelola.",
-                  "Student mode: you can only view data. Editing is available "
-                  "to the Manager only.",
-                  "وضع الطالب: يمكنك عرض البيانات فقط. التعديل متاح للمدير فقط."))
+                if h2.button(T("Batal", "Cancel", "إلغاء"),
+                             key="konfirmasi_hapus_batal"):
+                    st.session_state.pop("siswa_hapus", None)
+                    st.rerun()
 
 # ---------------------------------------------------------------------------
 # Pengaturan
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
+# Pendaftaran (insert langsung ke profiles + siswa, tanpa RPC)
+# ---------------------------------------------------------------------------
+def page_pendaftaran():
+    if st.session_state.get("user_role") != "Pengelola":
+        st.error(_pesan_akses_ditolak())
+        return
+    st.markdown(f"""
+    <div class="hero-small">
+      <h2>📝 {T("Pendaftaran Akun Baru", "New Account Registration", "تسجيل حساب جديد")}</h2>
+      <p>{T("Akun ditulis langsung ke tabel public.profiles, lalu data Siswa ke "
+           "public.siswa memakai service key (tanpa RPC).",
+           "Accounts are written straight into public.profiles, then student rows into "
+           "public.siswa with the service key (no RPC).",
+           "تُكتب الحسابات مباشرة في public.profiles ثم بيانات الطلاب في public.siswa.")}</p>
+    </div>
+    """, unsafe_allow_html=True)
+    if (pesan := st.session_state.pop("_pendaftaran_pesan", None)):
+        st.success(pesan)
+    if (pesan_err := st.session_state.pop("_pendaftaran_error", None)):
+        st.error(pesan_err)
+
+    _, prep_error = get_supabase_service_client()
+    if bcrypt is None and not prep_error:
+        prep_error = T("Paket bcrypt belum terpasang. Jalankan: pip install bcrypt",
+                       "The bcrypt package is not installed. Run: pip install bcrypt",
+                       "حزمة bcrypt غير مثبتة.")
+    if prep_error:
+        st.error(T("Pendaftaran belum bisa dipakai: ", "Registration is unavailable: ",
+                   "التسجيل غير متاح: ") + prep_error)
+        return
+
+    boleh_ubah = st.session_state.user_role == "Pengelola"
+
+    tab_siswa, tab_admin = st.tabs([
+        "🎓 " + T("Siswa Baru", "New Student", "طالب جديد"),
+        "🛡️ " + T("Admin Baru", "New Admin", "مسؤول جديد"),
+    ])
+
+    with tab_siswa:
+        with st.form("form_pendaftaran_siswa", clear_on_submit=True):
+            ks1, ks2 = st.columns(2)
+            nama_baru = ks1.text_input(
+                T("Nama Lengkap", "Full Name", "الاسم الكامل"),
+                key="daftar_siswa_nama")
+            pass_baru = ks2.text_input(
+                T("Password (minimal 6 karakter)", "Password (at least 6 characters)",
+                  "كلمة المرور (6 أحرف على الأقل)"),
+                type="password", key="daftar_siswa_pass")
+            jk_baru = ks1.selectbox(
+                T("Jenis Kelamin", "Gender", "الجنس"),
+                ["Laki-laki", "Perempuan"], key="daftar_siswa_jk")
+            lahir_baru = ks2.date_input(
+                T("Tanggal Lahir", "Date of Birth", "تاريخ الميلاد"),
+                value=None, key="daftar_siswa_lahir")
+            kelas_baru = ks1.selectbox(
+                T("Kelas", "Class", "الفصل"), KELAS_OPSI, key="daftar_siswa_kelas")
+            program_baru = ks2.selectbox(
+                T("Program", "Program", "البرنامج"), MODE_LIST,
+                key="daftar_siswa_program")
+            nis_baru = ks1.text_input(
+                T("NIS (opsional)", "NIS (optional)", "الرقم الاختياري"),
+                key="daftar_siswa_nis")
+            hp_baru = ks2.text_input(
+                T("No. HP Orang Tua", "Parent's Phone", "هاتف ولي الأمر"),
+                key="daftar_siswa_hp")
+            alamat_baru = st.text_area(
+                T("Alamat", "Address", "العنوان"), key="daftar_siswa_alamat")
+            tambah_siswa = st.form_submit_button(
+                "✅ " + T("Daftarkan Siswa", "Register Student", "تسجيل الطالب"),
+                type="primary", key="daftar_siswa_btn", disabled=not boleh_ubah)
+        if tambah_siswa:
+            nama_bersih = rapikan_nama(str(nama_baru or "").strip())
+            un = " ".join(str(nama_baru or "").strip().lower().split())
+            pass_txt = str(pass_baru or "").strip()
+            if not nama_bersih or not pass_txt:
+                st.error(T("Nama dan password wajib diisi.",
+                           "Name and password are required.",
+                           "الاسم وكلمة المرور مطلوبان."))
+            elif len(pass_txt) < 6:
+                st.error(T("Password minimal 6 karakter.",
+                           "Password must be at least 6 characters.",
+                           "كلمة المرور يجب ألا تقل عن 6 أحرف."))
+            elif un in PENGELOLA or un in SISWA_LOGIN:
+                st.warning(T("Nama itu sudah dipakai akun yang ada. Pakai nama lain.",
+                             "That name already belongs to an account. Use another name.",
+                             "هذا الاسم مستخدم بالفعل."))
+            else:
+                ok, hasil = daftar_akun_profiles_supabase(
+                    un, nama_bersih, pass_txt, "Siswa")
+                if not ok:
+                    st.session_state["_pendaftaran_error"] = (
+                        "Akun profiles gagal dibuat: " + str(hasil))
+                else:
+                    ok2, hasil2 = daftar_siswa_from_profiles_supabase(
+                        hasil, {
+                            "nama": nama_bersih,
+                            "jenis_kelamin": jk_baru,
+                            "tanggal_lahir": str(lahir_baru or ""),
+                            "kelas": kelas_baru,
+                            "program": program_baru,
+                            "nis": nis_baru,
+                            "no_hp_ortu": hp_baru,
+                            "alamat": alamat_baru,
+                        })
+                    if not ok2:
+                        st.session_state["_pendaftaran_error"] = (
+                            "Akun Siswa sudah dibuat di tabel profiles, tetapi baris "
+                            "public.siswa gagal disimpan: " + str(hasil2))
+                    else:
+                        rows, err = load_students_supabase()
+                        if err is None:
+                            st.session_state.data["siswa"] = rows
+                        st.session_state["_pendaftaran_pesan"] = (
+                            "✅ " + T("Siswa terdaftar: ", "Student registered: ",
+                                       "تم تسجيل الطالب: ") + nama_bersih
+                            + " · username: " + un)
+                st.rerun()
+        st.caption(T("Username akun Siswa = nama lengkap huruf kecil.",
+                     "The student username is the full name in lowercase.",
+                     "اسم المستخدم هو الاسم الكامل بحروف صغيرة."))
+
+    with tab_admin:
+        if not aku_pengelola():
+            st.info(T("Pendaftaran admin hanya tersedia untuk Pengelola.",
+                      "Admin registration is available to Managers only.",
+                      "تسجيل المسؤول متاح للمسؤولين فقط."))
+        else:
+            with st.form("form_pendaftaran_admin", clear_on_submit=True):
+                un_baru = st.text_input(
+                    T("Username (nama lengkap, huruf kecil)",
+                      "Username (full name, lowercase)", "اسم المستخدم"),
+                    key="daftar_admin_uname")
+                pw_baru = st.text_input(
+                    T("Password (minimal 6 karakter)",
+                      "Password (at least 6 characters)", "كلمة المرور"),
+                    type="password", key="daftar_admin_pass")
+                tambah_admin = st.form_submit_button(
+                    "🛡️ " + T("Daftarkan Admin (Pengelola 2)",
+                              "Register Admin (Manager 2)", "تسجيل مسؤول"),
+                    type="primary", key="daftar_admin_btn",
+                    disabled=not boleh_ubah)
+            if tambah_admin:
+                un = " ".join(str(un_baru or "").strip().lower().split())
+                pw = str(pw_baru or "").strip()
+                if not un or not pw:
+                    st.error(T("Username dan password wajib diisi.",
+                               "Username and password are required.",
+                               "اسم المستخدم وكلمة المرور مطلوبان."))
+                elif len(pw) < 6:
+                    st.error(T("Password minimal 6 karakter.",
+                               "Password must be at least 6 characters.",
+                               "كلمة المرور يجب ألا تقل عن 6 أحرف."))
+                elif un in PENGELOLA or un in SISWA_LOGIN:
+                    st.warning(T("Username itu sudah terdaftar. Pakai nama lain.",
+                                 "That username is already registered.",
+                                 "اسم المستخدم مسجل بالفعل."))
+                else:
+                    ok, hasil = daftar_akun_profiles_supabase(
+                        un, rapikan_nama(un), pw, "Pengelola")
+                    if not ok:
+                        st.session_state["_pendaftaran_error"] = (
+                            "Akun admin gagal dibuat: " + str(hasil))
+                    else:
+                        PENGELOLA[un] = ""
+                        st.session_state["_pendaftaran_pesan"] = (
+                            "🛡️ " + T("Admin baru terdaftar sebagai Pengelola 2: ",
+                                       "New admin registered as Manager 2: ",
+                                       "تم تسجيل المسؤول كمدير 2: ") + rapikan_nama(un))
+                    st.rerun()
+
+# ---------------------------------------------------------------------------
 # Kelola Pengelola
 # ---------------------------------------------------------------------------
 def page_kelola_pengelola():
-    if not aku_super_admin():
-        st.error(PESAN_AKSES_DITOLAK)
+    if st.session_state.get("user_role") != "Pengelola":
+        st.error(_pesan_akses_ditolak())
         return
     st.markdown(f"""
     <div class="hero-small">
       <h2>👑 {T("Kelola Pengelola", "Manage Managers", "إدارة المديرين")}</h2>
-      <p>{T("Khusus Pengelola 1 (Kendar Sultoni): kelola akun pengelola, password, "
-           "dan permintaan izin.",
-           "Manager 1 (Kendar Sultoni) only: manage manager accounts, passwords, "
-           "and permission requests.",
-           "خاص بالمدير 1 (Kendar Sultoni): إدارة حسابات المديرين وكلمات المرور "
-           "وطلبات الإذن.")}</p>
+      <p>{T("Kelola akun pengelola, password, dan hak aksesnya.",
+           "Manage manager accounts, passwords, and their access rights.",
+           "إدارة حسابات المديرين وكلمات المرور وصلاحياتها.")}</p>
     </div>
     """, unsafe_allow_html=True)
     if (pesan := st.session_state.pop("_kelola_pesan", None)):
@@ -29347,13 +30081,7 @@ def page_kelola_pengelola():
     if (pesan_err := st.session_state.pop("_kelola_error", None)):
         st.error(pesan_err)
 
-    daftar = _muat_permintaan_izin()
-    belum = [p for p in daftar if p.get("status") == "menunggu"]
-    disetujui = [p for p in daftar if p.get("status") == "disetujui"]
-    k1, k2, k3 = st.columns(3)
-    k1.metric(T("Total Pengelola", "Total Managers", "إجمالي المديرين"), len(PENGELOLA))
-    k2.metric(T("Minta Izin Menunggu", "Pending Requests", "طلبات معلقة"), len(belum))
-    k3.metric(T("Izin Sedang Aktif", "Active Permissions", "أذونات نشطة"), len(disetujui))
+    st.metric(T("Total Pengelola", "Total Managers", "إجمالي المديرين"), len(PENGELOLA))
 
     st.markdown('<div class="section-title">👥 '
                 + T("Daftar Pengelola", "Manager List", "قائمة المديرين")
@@ -29361,8 +30089,12 @@ def page_kelola_pengelola():
     urut = sorted(PENGELOLA, key=lambda u: (u not in SUPER_ADMIN, u))
     for uname in urut:
         super_admin = uname in SUPER_ADMIN
-        label = ("👑 Pengelola 1 - Super Admin | Akses Penuh" if super_admin
-                 else "🛡️ Pengelola 2 - Admin Terbatas | Butuh Izin Pengelola 1")
+        label = ("👑 " + T("Pengelola 1 - Super Admin | Akses Penuh",
+                          "Manager 1 - Super Admin | Full Access",
+                          "المدير 1 - مشرف عام | وصول كامل") if super_admin
+                 else "🛡️ " + T("Pengelola 2 - Admin | Akses Penuh",
+                                 "Manager 2 - Admin | Full Access",
+                                 "المدير 2 - مسؤول | وصول كامل"))
         warna = "#fff7e6" if super_admin else "#eef6ff"
         garis = "#f0b400" if super_admin else "#cfe4ff"
         st.markdown(
@@ -29374,106 +30106,11 @@ def page_kelola_pengelola():
                 "كلمة المرور: •••••• (تُغيَّر أدناه)")
             + '</span></div>', unsafe_allow_html=True)
 
-    tab_izin, tab_tambah, tab_pass, tab_hapus = st.tabs([
-        f"📩 {T('Permintaan Izin', 'Permission Requests', 'طلبات الإذن')}"
-        + (f" ({len(belum)})" if belum else ""),
+    tab_tambah, tab_pass, tab_hapus = st.tabs([
         "➕ " + T("Tambah Pengelola", "Add Manager", "إضافة مدير"),
         "🔑 " + T("Ubah Password", "Change Password", "تغيير كلمة المرور"),
         "🗑️ " + T("Hapus Pengelola", "Remove Manager", "حذف مدير"),
     ])
-
-    with tab_izin:
-        if not daftar:
-            st.info(T("Belum ada permintaan izin.",
-                      "No permission requests yet.",
-                      "لا توجد طلبات إذن بعد."))
-        for p in daftar:
-            status = str(p.get("status") or "menunggu")
-            if status == "menunggu":
-                warna_badge, badge = "#fff4cc", "⏳ Menunggu"
-            elif status == "disetujui":
-                warna_badge = "#dcfce7"
-                try:
-                    _masih_aktif = (datetime.fromisoformat(str(p.get("berlaku_hingga")))
-                                    > datetime.now())
-                except (TypeError, ValueError):
-                    _masih_aktif = False
-                badge = (f"✅ Disetujui s.d. {_batas_izin_teks(p)}"
-                         if _masih_aktif else f"⌛ Kedaluwarsa ({_batas_izin_teks(p)})")
-            elif status == "ditolak":
-                warna_badge, badge = "#fee2e2", "❌ Ditolak"
-            else:
-                warna_badge, badge = "#e5e7eb", status
-            st.markdown(
-                f'<div style="border-radius:12px;padding:12px 14px;margin-bottom:10px;'
-                f'background:#fff;border:1px solid #e3ebf7;">'
-                f'<b>{opsi_aman(str(p.get("nama") or p.get("username") or "-"))}</b> · '
-                f'<span style="font-size:11.5px;color:var(--muted-text);">'
-                f'{opsi_aman(str(p.get("waktu") or "-"))}</span><br>'
-                f'<span style="font-size:13px;">'
-                + T("Mau ubah: ", "Wants to change: ", "يريد تغيير: ")
-                + f'<b>{opsi_aman(str(p.get("aksi") or "-"))}</b></span><br>'
-                f'<span style="font-size:12.5px;color:var(--muted-text);">'
-                + T("Alasan: ", "Reason: ", "السبب: ")
-                + f'{opsi_aman(str(p.get("alasan") or "-"))}</span><br>'
-                f'<span style="display:inline-block;margin-top:6px;padding:3px 9px;'
-                f'border-radius:999px;background:{warna_badge};font-size:11.5px;'
-                f'font-weight:700;">{badge}</span></div>',
-                unsafe_allow_html=True)
-            if status == "menunggu":
-                s1, s2 = st.columns(2)
-                pid = str(p.get("id") or "")
-                if s1.button("✅ " + T("Setujui", "Approve", "موافقة"),
-                             key=f"setujui_izin_{pid}", type="primary",
-                             use_container_width=True):
-                    sebelum = copy.deepcopy(daftar)
-                    p["status"] = "disetujui"
-                    p["berlaku_hingga"] = (
-                        datetime.now() + timedelta(days=1)).isoformat(timespec="seconds")
-                    p["disetujui_pada"] = datetime.now().strftime("%d/%m/%Y %H:%M")
-                    _antre_autosave_bersama({
-                        "rpc": "qori_izin_decide_save",
-                        "local_id": str(p.get("local_id") or p.get("id") or ""),
-                        "request_username": str(p.get("username") or ""),
-                        "setujui": True, "berlaku_hingga": p["berlaku_hingga"],
-                    })
-                    hasil = _simpan_permintaan_izin(daftar)
-                    if not hasil.get("ok"):
-                        if not hasil.get("shared_committed"):
-                            _pulihkan_permintaan_izin(sebelum)
-                            _batalkan_autosave_bersama_gagal()
-                        st.session_state["_kelola_error"] = (
-                            "Gagal Tersimpan: " + (hasil.get("error") or "RPC Supabase gagal."))
-                        st.rerun()
-                    st.session_state["_kelola_pesan"] = (
-                        "✅ Izin disetujui untuk "
-                        + str(p.get("nama") or p.get("username") or "")
-                        + " selama 1 hari (s.d. " + _batas_izin_teks(p) + ").")
-                    st.rerun()
-                if s2.button("❌ " + T("Tolak", "Reject", "رفض"),
-                             key=f"tolak_izin_{pid}", use_container_width=True):
-                    sebelum = copy.deepcopy(daftar)
-                    p["status"] = "ditolak"
-                    p["berlaku_hingga"] = ""
-                    _antre_autosave_bersama({
-                        "rpc": "qori_izin_decide_save",
-                        "local_id": str(p.get("local_id") or p.get("id") or ""),
-                        "request_username": str(p.get("username") or ""),
-                        "setujui": False, "berlaku_hingga": "",
-                    })
-                    hasil = _simpan_permintaan_izin(daftar)
-                    if not hasil.get("ok"):
-                        if not hasil.get("shared_committed"):
-                            _pulihkan_permintaan_izin(sebelum)
-                            _batalkan_autosave_bersama_gagal()
-                        st.session_state["_kelola_error"] = (
-                            "Gagal Tersimpan: " + (hasil.get("error") or "RPC Supabase gagal."))
-                        st.rerun()
-                    st.session_state["_kelola_pesan"] = (
-                        "Permintaan izin dari "
-                        + str(p.get("nama") or p.get("username") or "")
-                        + " ditolak.")
-                    st.rerun()
 
     with tab_tambah:
         with st.form("form_tambah_pengelola", clear_on_submit=True):
@@ -29506,17 +30143,20 @@ def page_kelola_pengelola():
                 if ok:
                     PENGELOLA[un] = ""
                     st.session_state["_kelola_pesan"] = (
-                        "✅ Pengelola 2 baru ditambahkan ke Supabase: " + rapikan_nama(un)
-                        + " (Admin Terbatas).")
+                        T("✅ Pengelola 2 baru ditambahkan ke Supabase: ", 
+                          "✅ New Manager 2 added to Supabase: ",
+                          "✅ تمت إضافة المدير 2 الجديد إلى قاعدة البيانات: ")
+                        + rapikan_nama(un)
+                        + " " + T("(Akses Penuh).", "(Full Access).", "(وصول كامل)."))
                 else:
                     st.session_state["_kelola_error"] = (
                         "Akun tidak ditambahkan ke Supabase: " + (error or "RPC tidak mengembalikan akun."))
                 st.rerun()
-        st.caption(T("Pengelola baru otomatis masuk level Pengelola 2 (hanya lihat, "
-                     "butuh izin untuk mengubah).",
-                     "New managers are automatically Manager 2 (view only, needs "
-                     "permission to change).",
-                     "المديرون الجدد تلقائيًا من المستوى 2 (عرض فقط، يحتاجون إذنًا للتغيير)."))
+        st.caption(T("Pengelola baru otomatis masuk level Pengelola 2 (akses penuh, "
+                     "kecuali Rekap Penelitian).",
+                     "New managers are automatically Manager 2 (full access, except the "
+                     "Research Recap).",
+                     "المديرون الجدد تلقائيًا من المستوى 2 (وصول كامل باستثناء ملخص البحث)."))
 
     with tab_pass:
         pilihan_pass = sorted(PENGELOLA, key=lambda u: (u not in SUPER_ADMIN, u))
@@ -29584,9 +30224,6 @@ def page_kelola_pengelola():
 
 
 def page_pengaturan():
-    if st.session_state.user_role == "Pengelola" and not aku_super_admin():
-        st.error(PESAN_AKSES_DITOLAK)
-        return
     st.markdown(f"## ⚙️ {T('Pengaturan', 'Settings', 'الإعدادات')}")
     if pesan := st.session_state.pop("_profil_pesan", None):
         st.success(pesan)
@@ -29889,7 +30526,7 @@ def page_pengaturan():
                                  "✅ All settings have been saved!",
                                  "✅ تم حفظ كل الإعدادات!"))
 
-        if aku_super_admin():
+        if aku_pengelola():
             if pesan_reset := st.session_state.pop("_reset_terpilih_pesan", None):
                 for kategori in RESET_KATEGORI_VALID:
                     st.session_state[f"reset_pilih_{kategori}"] = False
@@ -31140,8 +31777,7 @@ def page_ai_assistant():
                         T("Level", "Level", "المستوى"), list(range(1, MAX_LEVEL + 1)),
                         key=f"ai_sm_level_{c['id']}_{idx}")
                     if st.button(T("Simpan ke Materi", "Save to Material", "حفظ في المادة"),
-                                 key=f"ai_sm_btn_{c['id']}_{idx}", type="primary",
-                                 disabled=aku_pengelola() and not _boleh_ubah()):
+                                 key=f"ai_sm_btn_{c['id']}_{idx}", type="primary"):
                         if _simpan_ke_materi(m["isi"], mode_materi, level_materi):
                             st.session_state.ai_flash = T(
                                 f"Jawaban disimpan ke Materi {mode_materi} level {level_materi}.",
@@ -31303,6 +31939,17 @@ def page_ai_assistant():
 if _rekonsiliasi_reset_terpilih_aktif():
     st.rerun()
 _pulihkan_sesi_aktif()
+# Gerbang peran: sidebar sudah menyembunyikan menu Pengelola, tetapi sesi yang
+# dipulihkan dari state bisa menempatkan Siswa pada menu tersebut.
+MENU_KHUSUS_PENGGELOLA = ("Pendaftaran", "Kelola Pengelola", "Riwayat Rekaman")
+if menu in MENU_KHUSUS_PENGGELOLA and not aku_pengelola():
+    st.error(T("⛔ Halaman ini khusus Pengelola. Data dan pengaturan siswa tidak "
+               "dapat diakses dari akun ini.",
+               "⛔ This page is for Managers only. Student data and settings are "
+               "not available from this account.",
+               "⛔ هذه الصفحة للمدير فقط. لا يمكن الوصول إلى بيانات الطلاب وإعداداتهم "
+               "من هذا الحساب."))
+    menu = st.session_state.menu = "Dashboard"
 if menu == "Dashboard":
     page_dashboard()
 elif menu == "Belajar Ngaji":
@@ -31323,6 +31970,8 @@ elif menu == "AI Assistant":
     page_ai_assistant()
 elif menu == "Data Siswa":
     page_siswa()
+elif menu == "Pendaftaran":
+    page_pendaftaran()
 elif menu == "Kelola Pengelola":
     page_kelola_pengelola()
 elif menu == "Pengaturan":
