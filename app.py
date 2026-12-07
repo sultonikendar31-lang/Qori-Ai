@@ -139,8 +139,49 @@ _SIMULASI_HITUNG = 0
 _SIMULASI_LOCK = threading.RLock()
 
 
+def _penyelenggara_cloud() -> bool:
+    """True bila proses berjalan di penyelenggara (Streamlit Cloud), bukan laptop.
+
+    Arsip lokal di Cloud berada di disk sementara yang hilang saat redeploy, jadi
+    di sana penulisan harus sungguhan ke Supabase.
+    """
+    for penanda in ("/etc/app/secrets.toml", "/etc/app"):
+        try:
+            if Path(penanda).exists():
+                return True
+        except OSError:
+            pass
+    try:
+        if str(BASE_DIR).replace("\\", "/").startswith("/mount/src/"):
+            return True
+        if str(Path.home()).replace("\\", "/") == "/home/appuser":
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _kredensial_dari_secrets(nama: str) -> bool:
+    """Hanya True bila nilai berasal dari `st.secrets`, bukan `.env`/os.environ."""
+    try:
+        return bool(str(st.secrets.get(nama) or "").strip())
+    except Exception:
+        return False
+
+
 def _simulasi_bawaan_aktif() -> bool:
-    return kredensial(SIMULASI_ENV).strip().lower() not in SIMULASI_MATI
+    if _penyelenggara_cloud():
+        return False
+    nilai = kredensial(SIMULASI_ENV).strip().lower()
+    if nilai:
+        return nilai not in SIMULASI_MATI
+    # Supabase terkonfigurasi lewat Secrets = aplikasi sungguhan, jadi pengaman
+    # simulasi dimatikan. Di laptop kredensial hanya ada di .env => tetap aktif.
+    if (_kredensial_dari_secrets("SUPABASE_URL")
+            and (_kredensial_dari_secrets("SUPABASE_KEY")
+                 or _kredensial_dari_secrets("SUPABASE_ANON_KEY"))):
+        return False
+    return True
 
 
 def _simulasi_lokal_aktif() -> bool:
@@ -9908,6 +9949,7 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
     token = st.session_state.get("supabase_session_token") or ""
     if not token or _rekaman_rpc_404_aktif():
         st.session_state["_rekaman_lokal_hanya"] = True
+        st.session_state["_rekaman_supabase_ok"] = False
         if not ok_lokal:
             return False, galat_lokal or "Rekaman gagal disimpan ke arsip lokal.", None
         rec["_lokasi"] = "lokal"
@@ -9929,6 +9971,9 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         if "HTTP 404" in error:
             st.session_state["_rekaman_rpc_404"] = True
         st.session_state["_rekaman_lokal_hanya"] = True
+        # Bendera "Supabase OK" bisa berasal dari muat (baca). Tulis ini ditolak
+        # server, jadi jangan tinggalkan kesan pengiriman berhasil.
+        st.session_state["_rekaman_supabase_ok"] = False
         pesan = _galat_supabase_aman(str(error))
         if not ok_lokal:
             return False, ("Rekaman GAGAL disimpan di mana pun. Supabase: " + pesan
