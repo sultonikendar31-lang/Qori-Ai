@@ -13,6 +13,7 @@ import os
 import random
 import re
 import secrets
+import struct
 import threading
 import time
 import uuid
@@ -9511,6 +9512,11 @@ REKAMAN_STATUS_SISWA = {
     "Naik Halaman": "Naik Halaman",
     "Ulangi Halaman": "Ulangi Halaman",
 }
+# Sama persis dengan CHECK status pada kolom qori_rekaman_ngaji.status
+# (supabase_rekaman_ngaji_2026-12-02.sql baris 46-48).
+REKAMAN_STATUS_SAH = ("Terkirim", "Menunggu Dinilai", "Lulus", "Perlu Perbaikan",
+                      "Belum Hafal", "Hafal", "Setor Ulang",
+                      "Naik Halaman", "Ulangi Halaman")
 REKAMAN_NILAI_AI = {
     "Iqro": ["Kelancaran Huruf", "Makhraj"],
     "Tahsin": ["Makhraj", "Tajwid", "Panjang Pendek", "Waqof"],
@@ -9680,6 +9686,62 @@ def _rekaman_remote_muat() -> list:
             if _rekaman_normal(row).get("rekaman_id")]
 
 
+def _rekaman_punya_siswa(rec) -> bool:
+    """Pemilik rekaman dinilai dari IDENTITAS akun (username), bukan nama tampilan.
+
+    Nama bisa sama untuk dua siswa, jadi kecocokan nama saja tidak dipakai
+    kecuali rekaman itu tidak punya username sama sekali DAN nama tersebut hanya
+    menunjuk ke satu akun di daftar siswa.
+    """
+    if not isinstance(rec, dict):
+        return False
+    u_aktif = str(st.session_state.get("user_username") or "").strip().casefold()
+    n_aktif = str(st.session_state.get("user_name") or "").strip().casefold()
+    rec_u = str(rec.get("username") or "").strip().casefold()
+    rec_n = str(rec.get("nama_siswa") or "").strip().casefold()
+    if not u_aktif:
+        # Sesi tanpa username (mis. data demo lokal): hanya boleh melihat rekaman
+        # yang juga tidak menyimpan username.
+        return bool(n_aktif) and rec_n == n_aktif and not rec_u
+    if rec_u:
+        return rec_u == u_aktif
+    if not rec_n or rec_n != n_aktif:
+        return False
+    akun = {}
+    for s in (st.session_state.get("data", {}) or {}).get("siswa", []) or []:
+        kunci = rapikan_nama(str(s.get("nama") or "")).casefold()
+        akun.setdefault(kunci, set()).add(
+            str(s.get("username") or "").strip().casefold())
+    return akun.get(rec_n) == {u_aktif}
+
+
+def _rekaman_sudah_terkirim(checksum: str, kategori: str, materi: str) -> bool:
+    """Cek rekaman identik (byte yang sama) untuk materi yang sama."""
+    if not checksum:
+        return False
+    for rec in _rekaman_ngaji_semua(segar=True):
+        if (str(rec.get("checksum") or "") == checksum
+                and str(rec.get("kategori") or "") == kategori
+                and str(rec.get("materi") or "") == materi):
+            return True
+    return False
+
+
+def _rekaman_id_detik(username: str, kategori: str, materi: str,
+                      checksum: str) -> str:
+    """rekaman_id deterministik (16 heksa) dari identitas penyetor + audio.
+
+    RPC qori_rekaman_ngaji_save memakai `on conflict (rekaman_id) do nothing`.
+    Selama id acak, jalur itu tidak pernah menolak duplikat lintas perangkat;
+    dengan id deterministik, berkas audio yang sama dari akun yang sama untuk
+    materi yang sama menghasilkan id yang sama, sehingga server benar-benar
+    mengabaikannya.
+    """
+    bahan = "|".join([str(username or ""), str(kategori or ""),
+                      str(materi or ""), str(checksum or "")])
+    return hashlib.sha256(bahan.encode("utf-8")).hexdigest()[:16]
+
+
 def _rekaman_ngaji_semua(segar: bool = False) -> list:
     """Gabungan rekaman Supabase + arsip lokal; siswa hanya melihat miliknya."""
     if (not segar and st.session_state.get("_rekaman_ngaji_cache_ok")
@@ -9692,9 +9754,7 @@ def _rekaman_ngaji_semua(segar: bool = False) -> list:
         peta.setdefault(rec["rekaman_id"], rec)
     role = st.session_state.get("user_role")
     if role != "Pengelola":
-        nama_aktif = str(st.session_state.get("user_name") or "").strip().casefold()
-        peta = {rid: rec for rid, rec in peta.items()
-                if str(rec.get("nama_siswa") or "").strip().casefold() == nama_aktif}
+        peta = {rid: rec for rid, rec in peta.items() if _rekaman_punya_siswa(rec)}
     daftar = sorted(peta.values(),
                     key=lambda x: str(x.get("tanggal") or ""), reverse=True)
     st.session_state["_rekaman_ngaji_cache"] = daftar
@@ -9790,25 +9850,49 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         return False, "Kategori setoran tidak valid.", None
     if not raw:
         return False, "Rekaman kosong. Silakan rekam ulang.", None
-    if len(raw) > 5 * 1024 * 1024:
-        return False, "Ukuran rekaman maksimal 5 MB. Coba rekam lebih singkat.", None
-    mime = str(mime or "audio/webm").lower()
-    if mime not in REKAMAN_MIME_OK:
-        mime = "audio/webm"
+    if len(raw) > 15 * 1024 * 1024:
+        # RPC qori_rekaman_ngaji_save menolak base64 > 21 juta karakter
+        # (±15 MB audio), jadi batas klien dibuat lebih ketat sedikit.
+        return False, ("Ukuran rekaman maksimal 15 MB (±8 menit untuk rekaman "
+                       "mikrofon). Coba rekam lebih pendek."), None
+    # Isi berkas yang dipercaya, bukan label: browser/ungahan bisa mengirim
+    # tipe yang tidak cocok dengan isinya (audio yang tidak bisa diputar).
+    mime_isi, durasi_isi = _rekaman_kenali(raw)
+    if not mime_isi:
+        return False, ("Isi berkas bukan audio yang dikenali (rusak atau format "
+                       "di luar WAV/WebM/OGG/MP4/MP3, diklaim '"
+                       + (str(mime or "").lower().split(";")[0].strip() or "tanpa tipe")
+                       + "'). Silakan rekam ulang dengan tombol mikrofon."), None
+    mime = mime_isi
+    try:
+        durasi_kirim = int(round(float(durasi or 0) or durasi_isi))
+    except (TypeError, ValueError):
+        durasi_kirim = int(round(durasi_isi))
+    if durasi_kirim < 1:
+        # Kolom durasi_detik punya CHECK between 1 and 3600: jangan kirim angka
+        # palsu 1 detik, minta rekaman ulang saja.
+        return False, ("Durasi rekaman tidak terukur (kurang dari 1 detik). "
+                       "Rekam ulang memakai tombol mikrofon."), None
+    if durasi_kirim > 3600:
+        return False, "Durasi rekaman melebihi 3600 detik. Rekamlah lebih pendek.", None
+    sha = hashlib.sha256(raw).hexdigest()
+    if _rekaman_sudah_terkirim(sha, kategori, materi):
+        return False, ("Rekaman yang sama sudah pernah dikirim untuk materi ini. "
+                       "Tidak ada rekaman baru yang dibuat."), None
     nama = str(st.session_state.get("user_name")
                or st.session_state.data.get("profil", {}).get("nama") or "").strip()
     username = str(st.session_state.get("user_username") or "").strip()
     if not nama:
         return False, "Nama siswa tidak ditemukan. Silakan login ulang.", None
     rec = {
-        "rekaman_id": secrets.token_hex(8),
+        "rekaman_id": _rekaman_id_detik(username, kategori, materi, sha),
         "username": username,
         "nama_siswa": nama,
         "kelas": kelas or _kelas_siswa_aktif(),
         "kategori": kategori,
         "materi": materi,
         "mime": mime,
-        "durasi": max(0, int(round(float(durasi or 0)))),
+        "durasi": durasi_kirim,
         "nilai_ai": _nilai_ai_rekaman(raw, kategori, durasi),
         "status": "Terkirim",
         "catatan_guru": "",
@@ -9816,7 +9900,7 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
         "dinilai_oleh": "",
         "tanggal": datetime.now().astimezone().isoformat(timespec="seconds"),
         "content_base64": base64.b64encode(raw).decode("ascii"),
-        "checksum": hashlib.sha256(raw).hexdigest(),
+        "checksum": sha,
     }
     # Arsip lokal ditulis TERLEBIH DAHULU. Kalau Supabase gagal, audio tetap
     # ada dan lokasinya dilaporkan apa adanya, bukan hilang tanpa kabar.
@@ -9867,7 +9951,16 @@ def _rekaman_simpan(raw: bytes, mime: str, durasi: float, kategori: str,
                       f"rekaman hanya tersimpan di arsip lokal "
                       f"{SIMULASI_DIR.name}/rekaman_ngaji.json."), rec
     rows = _daftar_rpc_konten(result)
-    if rows and isinstance(rows[0], dict) and rows[0].get("rekaman_id"):
+    if not rows:
+        # `on conflict (rekaman_id) do nothing` => tidak ada baris bila rekaman
+        # yang sama sudah tercatat (mis. dikirim dari perangkat lain).
+        st.session_state["_rekaman_supabase_ok"] = True
+        st.session_state["_rekaman_lokal_hanya"] = not ok_lokal
+        rec["_lokasi"] = "supabase+lokal" if ok_lokal else "supabase"
+        return True, ("Rekaman identik sudah tercatat di Supabase untuk materi ini "
+                      "(idempoten) — server tidak membuat baris baru. Nilai yang "
+                      "sudah ada tetap dipakai; tidak ada duplikat."), rec
+    if isinstance(rows[0], dict) and rows[0].get("rekaman_id"):
         rec = _rekaman_normal(rows[0])
     st.session_state["_rekaman_supabase_ok"] = True
     st.session_state["_rekaman_lokal_hanya"] = not ok_lokal
@@ -9883,6 +9976,33 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
                           catatan: str, skor: int):
     if not rec_id or not status:
         return False, "Data penilaian tidak lengkap."
+    # Validasi lokal dulu: RPC qori_rekaman_ngaji_nilai punya CHECK status,
+    # skor 0-100, dan hanya boleh dipanggil Pengelola. Lebih baik ditolak di
+    # sini dengan pesan jelas daripada gagal sebagai error Supabase.
+    if status not in REKAMAN_STATUS_SAH:
+        return False, "Status penilaian '" + str(status) + "' tidak dikenal."
+    try:
+        skor_aman = int(round(float(skor)))
+    except (TypeError, ValueError):
+        return False, "Skor harus berupa angka 0-100, bukan '" + str(skor) + "'."
+    if skor_aman < 0 or skor_aman > 100:
+        return False, f"Skor {skor_aman} di luar rentang 0-100; penilaian tidak dikirim."
+    if nilai_ai is None:
+        nilai_ai = {}
+    if not isinstance(nilai_ai, dict):
+        return False, "Daftar nilai AI harus berupa objek kunci-nilai."
+    for nama_kriteria, angka in list(nilai_ai.items()):
+        if angka is None or angka == "":
+            continue
+        try:
+            nilai = int(round(float(angka)))
+        except (TypeError, ValueError):
+            return False, ("Nilai '" + str(nama_kriteria) + "' harus angka 0-100, "
+                           "bukan '" + str(angka) + "'.")
+        if nilai < 0 or nilai > 100:
+            return False, ("Nilai '" + str(nama_kriteria) + "' = " + str(nilai)
+                           + " di luar rentang 0-100.")
+        nilai_ai[nama_kriteria] = nilai
     dinilai_username = str(st.session_state.get("user_username") or "").strip()
     dinilai_nama = str(st.session_state.get("user_name") or "").strip()
     # Kolom dinilai_oleh di Supabase diisi SERVER dari p_token (lihat
@@ -9900,7 +10020,7 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
             rec["nilai_ai"] = (nilai_ai if isinstance(nilai_ai, dict)
                                else rec.get("nilai_ai"))
             rec["catatan_guru"] = str(catatan or "")
-            rec["skor"] = int(skor or 0)
+            rec["skor"] = skor_aman
             rec["dinilai_oleh"] = dinilai_oleh
             rec["dinilai_oleh_nama"] = dinilai_nama or dinilai_username
             rec["dinilai_pada"] = dinilai_pada
@@ -9926,7 +10046,7 @@ def _rekaman_nilai_simpan(rec_id: str, status: str, nilai_ai: dict,
         "p_status": status,
         "p_nilai_ai": nilai_ai if isinstance(nilai_ai, dict) else {},
         "p_catatan": str(catatan or ""),
-        "p_skor": int(skor or 0),
+        "p_skor": skor_aman,
     }, timeout=60)
     _rekaman_batalkan_cache()
     if error:
@@ -26696,6 +26816,12 @@ def _ujian_label_pasang(autosave_key, jenis):
 
 def _ujian_mulai(siswa, kategori, materi, jumlah, menit, mode,
                  jenis_tes="Biasa"):
+    # C1 (temuan E5): label PRE-TEST/POST-TEST hanya sah bila soalnya dikerjakan
+    # siswa dengan akun sendiri. Baris hasil ujian atas nama pengelola dibuang
+    # rekap penelitian, jadi melabeli ujian yang dijalankan pengelola hanya
+    # menghasilkan angka penelitian yang tidak terhubung ke siswa.
+    if str(st.session_state.get("user_role") or "") != "Siswa":
+        jenis_tes = "Biasa"
     sekarang = datetime.now()
     seed_date = sekarang.strftime("%Y-%m-%d")
     rng = _rng_sesi(siswa, kategori, materi, seed_date)
@@ -27232,10 +27358,23 @@ def page_ujian():
                                  "وضع الاختبار الحقيقي — تُحفظ الدرجات تلقائيًا."))
         jenis_pilih = "Biasa"
         if mode_pilih == "Ujian Asli":
+            boleh_label = st.session_state.user_role == "Siswa"
             jenis_pilih = st.radio(
                 T("Jenis Tes (penelitian)", "Test type (research)", "نوع الاختبار"),
-                ["Biasa", "PRE-TEST", "POST-TEST"], index=0, horizontal=True,
+                (["Biasa", "PRE-TEST", "POST-TEST"] if boleh_label else ["Biasa"]),
+                index=0, horizontal=True,
                 key="ujian_jenis_pilih")
+            if not boleh_label:
+                st.info(T("Ujian yang dijalankan akun pengelola tidak bisa dilabeli "
+                          "PRE-TEST/POST-TEST: nilainya tercatat atas akun yang "
+                          "sedang login, bukan siswa di daftar. Untuk penelitian, "
+                          "minta siswa login dengan akunnya sendiri lalu pilih "
+                          "PRE-TEST atau POST-TEST.",
+                          "Exams run from a manager account cannot be labelled "
+                          "PRE-TEST/POST-TEST: the score belongs to the signed-in "
+                          "account, not the selected student. For the study, have "
+                          "each student sign in and choose PRE/POST themselves.",
+                          "لا يمكن وسم اختبار يديره حساب المسؤول."))
             if jenis_pilih == "Biasa":
                 st.caption(T("Nilai masuk daftar nilai biasa, tidak dihitung sebagai "
                              "pre-test atau post-test.",
@@ -27504,6 +27643,191 @@ def _rekaman_durasi_dari_wav(raw: bytes) -> float:
     return round(min(ukuran_data, len(raw)) / per_denik, 1)
 
 
+def _rekaman_angka_be(raw: bytes, offset: int, n: int, tanda: bool = False) -> int:
+    if offset < 0 or n <= 0 or offset + n > len(raw):
+        return 0
+    return int.from_bytes(raw[offset:offset + n], "little", signed=tanda)
+
+
+def _rekaman_apung(raw: bytes) -> float:
+    """Float 4/8 byte big-endian (elemen Duration pada berkas WebM/Matroska)."""
+    try:
+        if len(raw) == 4:
+            return float(struct.unpack(">f", raw)[0])
+        if len(raw) == 8:
+            return float(struct.unpack(">d", raw)[0])
+    except Exception:  # noqa: BLE001 - berkas rusak: anggap tidak terukur
+        return 0.0
+    return 0.0
+
+
+def _rekaman_elem_ebml(raw: bytes, mulai: int, akhir: int):
+    """Elemen EBML sederajat di [mulai, akhir): yield (id, mulai_data, panjang)."""
+    i = mulai
+    while 0 <= akhir <= len(raw) and i < akhir:
+        pertama = raw[i]
+        if pertama & 0x80:
+            pid = 1
+        elif pertama & 0x40:
+            pid = 2
+        elif pertama & 0x20:
+            pid = 3
+        elif pertama & 0x10:
+            pid = 4
+        else:
+            return
+        if i + pid > len(raw):
+            return
+        # Elemen ID disimpan UTUH (bit penanda panjang ikut jadi identitas),
+        # jadi tidak boleh dimasking seperti elemen size.
+        eid = int.from_bytes(raw[i:i + pid], "big")
+        i += pid
+        if i >= len(raw):
+            return
+        f = raw[i]
+        for sid, smask in ((1, 0x7F), (2, 0x3F), (3, 0x1F), (4, 0x0F),
+                           (5, 0x07), (6, 0x03), (7, 0x01)):
+            if f & (0x80 >> (sid - 1)):
+                break
+        else:
+            if f & 0x01:
+                sid, smask = 8, 0x00
+            else:
+                return
+        if i + sid > len(raw):
+            return
+        size = int.from_bytes(raw[i:i + sid], "big") & smask
+        i += sid
+        unbek = size >= (1 << (7 * sid)) - 1  # ukuran "unknown" (streaming)
+        if unbek:
+            yield eid, i, max(0, akhir - i)
+            return
+        yield eid, i, size
+        if size > (1 << 62):
+            return
+        i += size
+
+
+def _rekaman_durasi_webm(raw: bytes) -> float:
+    """Detik dari Element Info (TimecodeScale + Duration) pada WebM/Matroska."""
+    if len(raw) < 4 or raw[:4] != b"\x1a\x45\xdf\xa3":
+        return 0.0
+    for eid, ds, dl in _rekaman_elem_ebml(raw, 0, len(raw)):
+        if eid != 0x18538067:  # Segment
+            continue
+        for sid, sds, sdl in _rekaman_elem_ebml(raw, ds, min(len(raw), ds + dl)):
+            if sid != 0x1549A966:  # Info
+                continue
+            scale, dur = 1_000_000.0, 0.0
+            for tid, tds, tdl in _rekaman_elem_ebml(raw, sds, min(len(raw), sds + sdl)):
+                if tds + tdl > len(raw):
+                    continue
+                if tid == 0x2AD7B1:  # TimecodeScale (nanodetik per tick)
+                    scale = float(int.from_bytes(raw[tds:tds + tdl], "big")) or scale
+                elif tid == 0x4489:  # Duration
+                    dur = _rekaman_apung(raw[tds:tds + tdl])
+            if dur > 0:
+                return round(dur * scale / 1e9, 1)
+    return 0.0
+
+
+def _rekaman_durasi_ogg(raw: bytes) -> float:
+    """Detik dari granulepos halaman terakhir (Opus 48kHz / Vorbis rate asli)."""
+    if len(raw) < 27 or raw[:4] != b"OggS":
+        return 0.0
+    i, laju, pra, gran = 0, 0, 0, -1
+    while i + 27 <= len(raw) and raw[i:i + 4] == b"OggS":
+        nseg = raw[i + 26]
+        badan = i + 27 + nseg
+        if badan > len(raw):
+            break
+        g = _rekaman_angka_be(raw, i + 6, 8, tanda=True)
+        if g > gran:
+            gran = g
+        isi = sum(raw[i + 27:i + 27 + nseg])
+        kepala = raw[badan:badan + 24]
+        if not laju:
+            if kepala[:8] == b"OpusHead":
+                laju, pra = 48000, _rekaman_angka_be(raw, badan + 10, 2)
+            elif kepala[:7] == b"\x01vorbis":
+                laju = _rekaman_angka_be(raw, badan + 12, 4)
+        if isi <= 0:
+            break
+        i = badan + isi
+    if laju <= 0 or gran < 0:
+        return 0.0
+    return round(max(0, gran - pra) / float(laju), 1)
+
+
+def _rekaman_durasi_mp4(raw: bytes, i: int = 0, akhir: int = -1,
+                        dalam: bool = False) -> float:
+    """Detik dari box mvhd (timescale + duration) di dalam moov/trak."""
+    if akhir < 0:
+        akhir = len(raw)
+    while i + 8 <= akhir:
+        ukuran = int.from_bytes(raw[i:i + 4], "big")
+        tipe = raw[i + 4:i + 8]
+        kepala = 8
+        if ukuran == 1:
+            if i + 16 > akhir:
+                return 0.0
+            ukuran = int.from_bytes(raw[i + 8:i + 16], "big")
+            kepala = 16
+        elif ukuran == 0:
+            ukuran = akhir - i
+        if ukuran < kepala or i + ukuran > akhir:
+            return 0.0
+        if tipe == b"mvhd" and dalam:
+            versi = raw[i + kepala]
+            if versi == 1:
+                laju = int.from_bytes(raw[i + kepala + 20:i + kepala + 24], "big")
+                dur = int.from_bytes(raw[i + kepala + 24:i + kepala + 32], "big")
+            else:
+                laju = int.from_bytes(raw[i + kepala + 12:i + kepala + 16], "big")
+                dur = int.from_bytes(raw[i + kepala + 16:i + kepala + 20], "big")
+            return round(dur / laju, 1) if laju > 0 else 0.0
+        if tipe in (b"moov", b"trak", b"mdia", b"minf"):
+            hasil = _rekaman_durasi_mp4(raw, i + kepala, i + ukuran, True)
+            if hasil:
+                return hasil
+        i += ukuran
+    return 0.0
+
+
+def _rekaman_kenali(raw: bytes) -> tuple:
+    """(mime, durasi_detik) dari ISI berkas; klaim browser diabaikan.
+
+    Rekaman tombol mikrofon selalu WAV (frontend Streamlit mengulang hasil
+    MediaRecorder ke PCM 16-bit), jadi durasinya terukur persis. Berkas
+    unggahan bisa webm/ogg/mp4/mpeg. Kalau tidak ada tanda format yang dikenal,
+    mime dikosongkan: audio rusak/beranda lain tidak layak dikirim ke Supabase
+    dan biasanya tidak bisa diputar browser.
+    """
+    mime = ""
+    durasi = 0.0
+    try:
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+            mime, durasi = "audio/wav", _rekaman_durasi_dari_wav(raw)
+        elif len(raw) >= 4 and raw[:4] == b"\x1a\x45\xdf\xa3":
+            mime, durasi = "audio/webm", _rekaman_durasi_webm(raw)
+        elif len(raw) >= 27 and raw[:4] == b"OggS":
+            mime, durasi = "audio/ogg", _rekaman_durasi_ogg(raw)
+        elif len(raw) >= 12 and raw[4:8] == b"ftyp":
+            mime, durasi = "audio/mp4", _rekaman_durasi_mp4(raw)
+        elif raw[:3] == b"ID3" or (len(raw) >= 2 and raw[0] == 0xFF
+                                   and (raw[1] & 0xE0) == 0xE0):
+            mime = "audio/mpeg"  # durasi mp3 tidak dihitung tanpa decoder
+    except Exception:  # noqa: BLE001 - berkas rusak: jangan kirim, minta rekam ulang
+        return "", 0.0
+    if mime not in REKAMAN_MIME_OK:
+        mime = ""
+    try:
+        durasi = max(0.0, float(durasi or 0))
+    except (TypeError, ValueError):
+        durasi = 0.0
+    return mime, durasi
+
+
 def _rekam_suara_siswa(kategori: str, materi: str):
     """Kotak rekam 100% bawaan Streamlit (st.audio_input) - tanpa komponen custom.
 
@@ -27527,19 +27851,32 @@ def _rekam_suara_siswa(kategori: str, materi: str):
     if not raw:
         st.warning("Rekaman kosong. Tekan tombol mikrofon dan rekam lagi.")
         return
-    mime = str(getattr(rekam, "type", "") or "").lower() or "audio/wav"
-    if mime not in REKAMAN_MIME_OK:
-        mime = "audio/wav"
-    durasi = _rekaman_durasi_dari_wav(raw) if mime in ("audio/wav", "audio/x-wav") else 0.0
-    cap = hashlib.md5(raw).hexdigest()
+    mime, durasi = _rekaman_kenali(raw)
+    if not mime:
+        st.error("Berkas audio tidak dikenali atau rusak, jadi tidak dikirim. "
+                 "Tekan tombol mikrofon lalu rekam ulang bacaannya.")
+        st.button("📤 Kirim Setoran ke Admin", key="setor_kirim", disabled=True,
+                  use_container_width=True)
+        return
+    cap = hashlib.sha256(raw).hexdigest()
+    if _rekaman_sudah_terkirim(cap, kategori, materi):
+        st.info("Rekaman yang sama sudah pernah dikirim untuk materi ini. "
+                "Rekam ulang kalau mau mengirim lagi.")
+        st.button("📤 Kirim Setoran ke Admin", key="setor_kirim", disabled=True,
+                  use_container_width=True)
+        return
     k1, k2 = st.columns([2.6, 1.4])
     k1.audio(raw, format=mime)
     k2.metric("Durasi rekaman", _rekaman_durasi_teks(durasi))
     k2.caption(f"Format: {mime} · Ukuran: {len(raw) / 1024:.0f} KB · "
                "Dengarkan dulu sebelum dikirim.")
-    if durasi <= 0:
-        st.caption("Durasi tidak terukur dari berkas audio ini - guru melihat "
-                   "'belum terukur', bukan angka palsu.")
+    if durasi < 1:
+        st.warning("Durasi rekaman ini tidak terukur (kurang dari 1 detik atau "
+                   "formatnya bukan hasil tombol mikrofon). Supabase menolak "
+                   "durasi 0 detik, jadi rekam ulang memakai tombol mikrofon.")
+        st.button("📤 Kirim Setoran ke Admin", key="setor_kirim", disabled=True,
+                  use_container_width=True)
+        return
     if st.session_state.get("_rekam_proses_terakhir") == cap:
         st.info("Setoran dengan rekaman yang sama sudah dikirim. "
                 "Rekam ulang kalau mau mengirim lagi.")
@@ -27662,9 +27999,7 @@ def page_rekaman_siswa():
     _rekaman_banner_simpan()
 
     st.markdown("### 📜 Riwayat Setoran Saya")
-    sendiri = [r for r in _rekaman_ngaji_semua()
-               if str(r.get("nama_siswa") or "").strip().casefold()
-               == str(st.session_state.get("user_name") or "").strip().casefold()]
+    sendiri = [r for r in _rekaman_ngaji_semua() if _rekaman_punya_siswa(r)]
     if not sendiri:
         st.caption("Belum ada setoran. Rekaman pertamamu akan muncul di sini.")
     for rec in sendiri:
