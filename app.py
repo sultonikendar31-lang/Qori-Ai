@@ -550,6 +550,15 @@ ONLINE_TTL_DETIK = 300
 ONLINE_JEDA_TULIS_DETIK = 20
 ONLINE_JEDA_BACA_DETIK = 6
 ONLINE_JEDA_ULANG_DETIK = 60
+# Jaringan HP sering >6 detik untuk satu RPC. Dulu kegagalan presence menahan
+# percobaan berikutnya selama 60 detik, sehingga satu siswa bisa tidak terlihat
+# jauh lebih lama dari TTL. 15 detik tetap aman untuk kuota.
+ONLINE_JEDA_GAGAL_DETIK = 15
+ONLINE_TIMEOUT_DETIK = 12
+# DEBUG SEMENTARA (ronde I): hapus bersama blok caption di render_panel_online()
+# dan kunci session_state "_online_*_galat" setelah diverifikasi beres.
+ONLINE_DEBUG = True
+
 
 
 @st.cache_resource(show_spinner=False)
@@ -618,7 +627,10 @@ def _lupa_online():
     token = str(st.session_state.get("supabase_session_token") or "")
     if token:
         try:
-            _rpc_konten("qori_online_leave_save", {"p_token": token}, timeout=6)
+            # Anggaran waktu sama seperti heartbeat: dengan 6 detik, logout lewat
+            # jaringan HP sering gagal menghapus baris sampai TTL menyingkirkannya.
+            _rpc_konten("qori_online_leave_save", {"p_token": token},
+                        timeout=ONLINE_TIMEOUT_DETIK)
         except Exception:
             pass
     with simpan["kunci"]:
@@ -628,6 +640,10 @@ def _lupa_online():
 def _tulis_online_supabase(username: str, nama: str, peran: str, menu: str) -> bool:
     token = str(st.session_state.get("supabase_session_token") or "")
     if not token:
+        # Tanpa token sesi, server tidak bisa tahu ini siapa: kehadiran hanya
+        # tercatat di registry proses ini dan tidak terlihat perangkat lain.
+        if ONLINE_DEBUG:
+            st.session_state["_online_tulis_galat"] = "TANPA_TOKEN_SESI"
         return False
     sekarang = time.time()
     lalu = float(st.session_state.get("_online_tulis_pada") or 0)
@@ -635,12 +651,13 @@ def _tulis_online_supabase(username: str, nama: str, peran: str, menu: str) -> b
     gagal = float(st.session_state.get("_online_gagal_pada") or 0)
     if lalu and menu_lama == str(menu or "") and sekarang - lalu < ONLINE_JEDA_TULIS_DETIK:
         return False
-    if gagal and sekarang - gagal < ONLINE_JEDA_ULANG_DETIK:
+    if gagal and sekarang - gagal < ONLINE_JEDA_GAGAL_DETIK:
         return False
     data, galat = _rpc_konten(
         "qori_online_touch_save",
         {"p_token": token, "p_nama": nama, "p_role": peran, "p_menu": menu,
-         "p_device": _label_perangkat(), "p_ttl_detik": ONLINE_TTL_DETIK}, timeout=6)
+         "p_device": _label_perangkat(), "p_ttl_detik": ONLINE_TTL_DETIK},
+        timeout=ONLINE_TIMEOUT_DETIK)
     if galat:
         st.session_state["_online_gagal_pada"] = sekarang
         st.session_state["_online_supabase_galat"] = _galat_supabase_aman(
@@ -650,7 +667,10 @@ def _tulis_online_supabase(username: str, nama: str, peran: str, menu: str) -> b
     st.session_state["_online_tulis_menu"] = str(menu or "")
     st.session_state.pop("_online_gagal_pada", None)
     st.session_state.pop("_online_supabase_galat", None)
+    if data and not (isinstance(data, dict) and data.get("simulasi")):
+        st.session_state["_online_tulis_ok_pada"] = sekarang
     return bool(data)
+
 
 
 def update_online(username: str, nama: str, role: str, menu: str) -> bool:
@@ -702,23 +722,37 @@ def _baca_online_supabase() -> list[dict]:
         payung = dict(simpan.get("srv") or {})
     if sekarang - float(payung.get("waktu") or 0) < ONLINE_JEDA_BACA_DETIK:
         return [dict(r) for r in (payung.get("baris") or [])]
-    if sekarang - float(payung.get("coba") or 0) < ONLINE_JEDA_ULANG_DETIK:
+    # Setelah gagal, tunggu singkat saja: daftar tidak boleh kosong lebih lama
+    # daripada TTL hanya karena satu RPC yang timeout.
+    jeda = ONLINE_JEDA_GAGAL_DETIK if payung.get("galat") else ONLINE_JEDA_ULANG_DETIK
+    if sekarang - float(payung.get("coba") or 0) < jeda:
         return []
     with simpan["kunci"]:
         simpan.setdefault("srv", {})["coba"] = sekarang
     data, galat = _rpc_konten("qori_online_load",
                               {"p_token": token, "p_ttl_detik": ONLINE_TTL_DETIK},
-                              timeout=6)
+                              timeout=ONLINE_TIMEOUT_DETIK)
     baris = [] if galat else _baris_online_rpc(data)
+    mentah = 0
+    if not galat:
+        if isinstance(data, dict):
+            isi = data.get("pengguna")
+            mentah = len(isi) if isinstance(isi, list) else (1 if data else 0)
+        elif isinstance(data, list):
+            mentah = len(data)
     with simpan["kunci"]:
         simpan["srv"] = {"waktu": sekarang if not galat else 0.0,
-                         "coba": sekarang, "baris": baris}
+                         "coba": sekarang, "baris": baris,
+                         "galat": _galat_supabase_aman(galat, {"p_token": token})[:200]
+                         if galat else "",
+                         "mentah": mentah, "baca_pada": sekarang if not galat else 0.0}
     if galat:
         st.session_state["_online_supabase_galat"] = _galat_supabase_aman(
             galat, {"p_token": token})[:200]
     else:
         st.session_state.pop("_online_supabase_galat", None)
     return [dict(r) for r in baris]
+
 
 
 def _registry_online() -> list[dict]:
@@ -778,6 +812,37 @@ def _label_peran_online(row: dict) -> str:
     return peran or T("-", "-", "-")
 
 
+def _debug_online():
+    """Baris debug SEMENTARA (ronde I) untuk melacak siswa yang hilang.
+
+    Hapus bersama konstanta ONLINE_DEBUG setelah diverifikasi beres.
+    """
+    if not ONLINE_DEBUG:
+        return
+    simpan = _online_store()
+    with simpan["kunci"]:
+        srv = dict(simpan.get("srv") or {})
+    dibaca = float(srv.get("baca_pada") or 0)
+    ditulis = float(st.session_state.get("_online_tulis_ok_pada") or 0)
+    baris_dibuka = len(srv.get("baris") or [])
+    bagian = [
+        "Total presence di Supabase: " + str(int(srv.get("mentah") or 0))
+        + f" (ditampilkan {baris_dibuka}), terakhir update: "
+        + (datetime.fromtimestamp(dibaca).strftime("%H:%M:%S") if dibaca
+           else "belum pernah baca"),
+        "tulis sesi ini: " + (datetime.fromtimestamp(ditulis).strftime("%H:%M:%S")
+                             if ditulis else "BELUM BERHASIL"),
+    ]
+    galat = str(srv.get("galat") or "") or str(
+        st.session_state.get("_online_supabase_galat") or "")
+    if galat:
+        bagian.append("baca: " + galat[:90])
+    galat_tulis = str(st.session_state.get("_online_tulis_galat") or "")
+    if galat_tulis:
+        bagian.append("tulis: " + galat_tulis[:90])
+    st.caption(" · ".join(bagian))
+
+
 def render_panel_online(nama_saya: str, username_saya: str = ""):
     rows = _daftar_online(nama_saya, username_saya)
     orang_lain = [r for r in rows if not r.get("saya")]
@@ -789,7 +854,9 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
             '<div class="online-kosong">'
             + T("Hanya Anda yang sedang online.", "Only you are online.",
                 "أنت متصل وحدك الآن.") + '</div>', unsafe_allow_html=True)
+        _debug_online()
         return
+
     for r in rows:
         nama = str(r.get("nama") or "")
         foto = (st.session_state.get("foto_profil") or {}).get(nama)
@@ -841,6 +908,7 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
                      "تُقرأ هذه القائمة من التخزين المشترك (Supabase) فأصبح localhost و"
                      "streamlit.app يرى بعضهما. تختفي الجلسة بعد ٥ دقائق من عدم النشاط "
                      "أو عند تسجيل الخروج."))
+    _debug_online()
 
 
 MENU_SLUGS = {
@@ -8457,8 +8525,12 @@ menu = st.session_state.menu
 # cap waktu sesi ini di registry lokal DAN di penyimpanan bersama (Supabase), sehingga
 # Perangkat lain — termasuk instance streamlit.app — ikut terlihat.
 # Semua peran dicatat; hanya Pengelola 1 / Super Admin yang boleh melihat daftar.
-online_username = (str(st.session_state.get("user_username") or "").strip()
-                   or " ".join(str(nama_tampil or "").lower().split()))
+# Kunci presence HARUS bentuk normalisasi (huruf kecil + satu spasi): profil di
+# Supabase sudah tersimpan seperti itu, jadi "Miftahul Jannah" dan "miftahul jannah"
+# tidak pernah dianggap dua orang.
+online_username = " ".join(str(st.session_state.get("user_username") or "").lower().split())
+if not online_username:
+    online_username = " ".join(str(nama_tampil or "").lower().split())
 update_online(online_username, nama_tampil, peran_tampil, menu)
 if online_lihat:
     online_baris = _daftar_online(nama_tampil, online_username)
