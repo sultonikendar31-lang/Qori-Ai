@@ -2967,12 +2967,31 @@ body:has([data-testid="stSidebar"][data-collapsed="true"]) [data-testid="stMainB
   padding-top:84px !important; }
 
 /* ---- Sidebar ---- */
-[data-testid="stSidebar"] { background:#0b2a5b !important;
+/* RONDE BC: 278px dikunci HANYA saat sidebar terbuka. Dulu aturan ini berlaku untuk
+   kedua state, jadi ketika ditutup (Streamlit menggeser panel ke x=-300) slot flex
+   selebar 278px tetap tertinggal sebagai ruang kosong putih di kiri. */
+[data-testid="stSidebar"]:not([data-collapsed="true"]) { background:#0b2a5b !important;
   width:278px !important; min-width:278px !important;
   max-width:278px !important; flex:0 0 278px !important;
   padding-top:14px !important; }
-[data-testid="stSidebar"] > div:first-child { width:278px !important; min-width:278px !important;
+[data-testid="stSidebar"][data-collapsed="true"] { background:transparent !important;
+  width:0 !important; min-width:0 !important; max-width:0 !important;
+  flex:0 0 0 !important; border:0 !important; padding:0 !important; }
+[data-testid="stSidebar"]:not([data-collapsed="true"]) > div:first-child {
+  width:278px !important; min-width:278px !important;
   padding-top:0 !important; margin-top:0 !important; }
+[data-testid="stSidebar"][data-collapsed="true"] > div:first-child {
+  width:0 !important; min-width:0 !important; padding:0 !important; margin:0 !important; }
+/* RONDE BC: area utama mengisi sisa layar (menyusut di HP, melebar penuh saat sidebar
+   tertutup) tanpa memotong isi di kanan. */
+[data-testid="stMain"] { flex:1 1 auto !important; min-width:0 !important; width:auto !important; }
+/* RONDE BC: tombol << (tutup sidebar) dan >> (buka sidebar) diperbesar di HP supaya
+   mudah disentuh; di laptop tidak berubah. */
+@media (max-width:765px) {
+  [data-testid="stSidebarCollapseButton"], [data-testid="stSidebarCollapseButton"] button {
+    min-width:46px !important; min-height:44px !important; }
+  [data-testid="stExpandSidebarButton"] { width:48px !important; height:48px !important; }
+}
 [data-testid="stSidebarHeader"] { display:flex !important; height:auto !important;
   min-height:34px !important; padding:2px 8px !important;
   justify-content:flex-end !important; }
