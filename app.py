@@ -294,7 +294,7 @@ def _simulasi_catat(nama, payload):
         with _SIMULASI_LOCK:
             SIMULASI_DIR.mkdir(parents=True, exist_ok=True)
             with open(SIMULASI_DIR / "tulis.jsonl", "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"waktu": datetime.now().isoformat(timespec="seconds"),
+                fh.write(json.dumps({"waktu": _sekarang_wib().isoformat(timespec="seconds"),
                                      "rpc": nama, "payload": ringkas},
                                     ensure_ascii=False, default=str) + "\n")
     except OSError:
@@ -3323,7 +3323,7 @@ def _sesi_catat(event: str, **isi) -> None:
         berkas = arah / "log-sesi.jsonl"
         if berkas.exists() and berkas.stat().st_size > 512000:
             berkas.replace(arah / "log-sesi.sebelum.jsonl")
-        baris = {"waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        baris = {"waktu": _sekarang_wib().strftime("%Y-%m-%d %H:%M:%S"),
                  "event": event, "build": "RONDE-U"}
         baris.update({k: v for k, v in isi.items() if v not in (None, "")})
         with berkas.open("a", encoding="utf-8", newline="\n") as fh:
@@ -5654,7 +5654,7 @@ def _autosave_supabase_once(force_checkpoint=False):
         st.session_state.pop("_qori_progress_supabase", None)
 
     local_settings_snapshot = copy.deepcopy(settings)
-    cap_waktu = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    cap_waktu = _sekarang_wib().strftime("%d/%m/%Y %H:%M:%S")
     settings["terakhir_disimpan"] = cap_waktu
     ok, error = simpan_settings(settings)
     if not ok:
@@ -5690,8 +5690,13 @@ def _autosave_supabase_once(force_checkpoint=False):
         settings.get("_qori_pending_actions") or [])
     st.session_state["data_tersimpan"] = settings
     st.session_state["_qori_user_state"] = copy.deepcopy(state)
-    st.session_state["_autosave_last_success"] = cap_waktu
-    st.session_state["terakhir_simpan"] = cap_waktu
+    # RONDE BD: jam BARIS database (updated_at = timestamptz, sadar zona) yang dipakai;
+    # cap_waktu hanya cadangan. Stempel lama yang ditulis server UTC ikut benar tanpa
+    # harus menunggu simpanan berikutnya.
+    _cap_db = str((last_settings_row or {}).get("updated_at") or "").strip()
+    _cap_pakai = _cap_db or cap_waktu
+    st.session_state["_autosave_last_success"] = _cap_pakai
+    st.session_state["terakhir_simpan"] = _cap_pakai
     st.session_state.pop("_autosave_failed_sig", None)
     st.session_state["_sig_autosave"] = json.dumps(
         {"settings": _kumpulkan_pengaturan(), "state": state},
@@ -5749,7 +5754,7 @@ def _log_konten_supabase(nama: str, status: str, jumlah: int = 0, error: str = "
         "status": status,
         "jumlah": int(jumlah),
         "error": str(error or ""),
-        "waktu": datetime.now().isoformat(timespec="seconds"),
+        "waktu": _sekarang_wib().isoformat(timespec="seconds"),
     }
 
 
@@ -6163,7 +6168,7 @@ def _log_tahap7_supabase(nama: str, status: str, jumlah: int = 0, error: str = "
         "status": status,
         "jumlah": int(jumlah),
         "error": str(error or ""),
-        "waktu": datetime.now().isoformat(timespec="seconds"),
+        "waktu": _sekarang_wib().isoformat(timespec="seconds"),
     }
 
 
@@ -6193,6 +6198,18 @@ def _tahap7_marker(teks: str, prefix: str):
 NAMA_BULAN_ID = ("Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
                  "Jul", "Agu", "Sep", "Okt", "Nov", "Des")
 WIB = timezone(timedelta(hours=7), "WIB")
+
+
+def _sekarang_wib() -> datetime:
+    """RONDE BD: SATU jam untuk semua stempel, semua akun, semua halaman.
+
+    `datetime.now()` mengikuti jam OS server, padahal Streamlit Cloud berjalan UTC,
+    jadi stempel yang ditulis di sana 7 jam lebih awal walau labelnya "WIB". Fungsi
+    ini selalu memberi waktu Asia/Jakarta dan tetap NAIF (tanpa tzinfo) sehingga
+    bentuk keluarannya sama persis dengan `datetime.now()` lama — `_waktu_objek()`
+    memang menganggap nilai naif sebagai WIB.
+    """
+    return datetime.now(WIB).replace(tzinfo=None)
 
 
 def _waktu_objek(nilai):
@@ -6232,7 +6249,8 @@ def _waktu_objek(nilai):
     if dt is None:
         return None
     if dt.tzinfo is None:
-        # Nilai naive ditulis datetime.now() di server ini = sudah waktu Jakarta.
+        # RONDE BD: nilai naive ditulis _sekarang_wib() = memang waktu Jakarta,
+        # jadi asumsi ini benar walau server berjalan dengan jam OS UTC.
         dt = dt.replace(tzinfo=WIB)
     if dt.year == 1900:
         # Sumber lama "%d/%m %H:%M" tidak menyimpan tahun: pakai tahun berjalan.
@@ -6452,7 +6470,7 @@ def _log_tahap8_supabase(nama: str, status: str, jumlah: int = 0, error: str = "
         "status": status,
         "jumlah": int(jumlah),
         "error": str(error or ""),
-        "waktu": datetime.now().isoformat(timespec="seconds"),
+        "waktu": _sekarang_wib().isoformat(timespec="seconds"),
     }
 
 
@@ -6472,7 +6490,7 @@ def _tahap8_marker(teks: str):
 
 
 def _tahap8_chat_baru(judul: str = "") -> dict:
-    sekarang = datetime.now()
+    sekarang = _sekarang_wib()
     return {
         "id": sekarang.strftime("%Y%m%d%H%M%S%f"),
         "judul": judul,
@@ -6665,8 +6683,12 @@ def _tahap8_terapkan_settings(rows: list[dict]) -> bool:
     st.session_state["_autosave_shared_actions"] = copy.deepcopy(
         remote.get("_qori_pending_actions") or [])
     _terapkan_state_supabase(remote.get("_qori_state"))
-    st.session_state["_autosave_last_success"] = remote["terakhir_disimpan"]
-    st.session_state["terakhir_simpan"] = remote["terakhir_disimpan"]
+    # RONDE BD: sama seperti jalur simpan — waktu baris database menang atas teks
+    # "terakhir_disimpan" yang dulu ditulis memakai jam OS server (UTC di Cloud).
+    _cap_baris = str(rows[0].get("updated_at") or "").strip()
+    _cap_pakai = _cap_baris or remote["terakhir_disimpan"]
+    st.session_state["_autosave_last_success"] = _cap_pakai
+    st.session_state["terakhir_simpan"] = _cap_pakai
     st.session_state["_autosave_supabase_ok"] = bool(remote["terakhir_disimpan"])
     st.session_state["_sig_autosave"] = json.dumps(
         {"settings": _kumpulkan_pengaturan(),
@@ -8614,7 +8636,7 @@ def _backup_reset_supabase():
     profil_aman = {key: profil.get(key) for key in
                    ("username", "nama", "role", "email", "target", "foto")
                    if isinstance(profil, dict) and key in profil}
-    dibuat = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dibuat = _sekarang_wib().strftime("%Y%m%d_%H%M%S")
     backup = {
         "aplikasi": "QORI AI", "versi_backup": 1, "dibuat_pada": dibuat,
         "akun": profil_aman, "pengaturan": settings_rows,
@@ -10539,7 +10561,7 @@ def tambah_notif(nama: str, kunci: str, teks: str):
         "id": f"n{seq}",
         "_qori_source": kunci,
         "teks": teks,
-        "waktu": datetime.now().strftime("%d/%m %H:%M"),
+        "waktu": _sekarang_wib().strftime("%d/%m %H:%M"),
         "dibaca": False,
     })
     username = st.session_state.get("user_username") or ""
@@ -11428,7 +11450,7 @@ def simpan_game_cepat(mode: str, skor: int, benar: int = 0,
             "benar": benar,
             "total": total,
             "skor": persen,
-            "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "tanggal": _sekarang_wib().strftime("%Y-%m-%d %H:%M"),
         })
         progres = data["progress"].setdefault(mode, {"xp": 0})
         progres["xp"] = int(progres.get("xp") or 0) + int(skor)
@@ -29776,7 +29798,7 @@ def _ujian_render_soal(u):
 def _ujian_render_hasil(u):
     total = len(u["soal"])
     lulus = u["skor"] >= BATAS_TUNTAS
-    tanggal = _waktu_tampil(u.get("tanggal") or datetime.now())
+    tanggal = _waktu_tampil(u.get("tanggal") or _sekarang_wib())
     menit, detik = divmod(int(u.get("waktu") or 0), 60)
     st.markdown(f"""
     <div class="result-hero">
@@ -31252,7 +31274,7 @@ def _rekap_penelitian(hasil_semua):
             e1.download_button(
                 "⬇️ " + T("Unduh Rekap (CSV)", "Download recap (CSV)", "تنزيل CSV"),
                 data=csv_bytes,
-                file_name=f"rekap_penelitian_qori_{datetime.now():%Y%m%d_%H%M}.csv",
+                file_name=f"rekap_penelitian_qori_{_sekarang_wib():%Y%m%d_%H%M}.csv",
                 mime="text/csv", use_container_width=True)
         except Exception as galat:  # noqa: BLE001 - unduhan tidak boleh menghentikan halaman
             e1.error(T("CSV gagal dibuat:", "CSV failed:", "فشل إنشاء CSV:")
@@ -31289,7 +31311,7 @@ def _rekap_penelitian(hasil_semua):
             e2.download_button(
                 "📊 " + T("Unduh Rekap (Excel)", "Download recap (Excel)", "تنزيل Excel"),
                 data=_xlsx_bytes(kolom_x, baris_x),
-                file_name=f"rekap_penelitian_qori_{datetime.now():%Y%m%d_%H%M}.xlsx",
+                file_name=f"rekap_penelitian_qori_{_sekarang_wib():%Y%m%d_%H%M}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument."
                      "spreadsheetml.sheet", use_container_width=True)
         except Exception as galat:  # noqa: BLE001 - unduhan tidak boleh menghentikan halaman
@@ -35283,7 +35305,7 @@ def _chat_aktif() -> dict:
 
 def _chat_tambah(peran: str, isi: str, audio: str = "", audio_nama: str = "") -> dict:
     c = _chat_aktif()
-    sekarang = datetime.now()
+    sekarang = _sekarang_wib()
     pesan = {
         "id": sekarang.strftime("%Y%m%d%H%M%S%f") + str(len(c["pesan"])),
         "peran": peran,
@@ -35663,7 +35685,7 @@ def _analisis_bacaan(berkas, nomor: int):
         bagian += ["", f"**{T('Transkrip pendengaran', 'Transcript', 'النص المسموع')}:** "
                        f"_{transkrip[:400]}_"]
     if sumber:
-        bagian += ["", f"_{sumber} · {_waktu_tampil(datetime.now())}_"]
+        bagian += ["", f"_{sumber} · {_waktu_tampil(_sekarang_wib())}_"]
     return "\n".join(bagian), None
 
 
@@ -35818,7 +35840,7 @@ def _markdown_ke_html(teks: str) -> str:
 def _simpan_ke_materi(teks: str, mode_materi: str, level: int):
     isi = _markdown_ke_html(teks)
     blok = ("<div class=\"materi-box\"><b>🤖 QORI AI · "
-            + _waktu_tampil(datetime.now()) + "</b><br>" + isi + "</div>")
+            + _waktu_tampil(_sekarang_wib()) + "</b><br>" + isi + "</div>")
     key = f"{mode_materi}|{int(level)}"
     _pastikan_cadangan_konten()
     lama = MATERI.get(mode_materi, {}).get(int(level), "")
