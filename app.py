@@ -525,6 +525,12 @@ BATAS_TUNTAS = 75
 MAX_LEVEL = 6
 AUTOSAVE_RPC_TIMEOUT = 20
 XP_PER_LEVEL = 200
+# =====================================================================
+# RONDE BL2 - SATU sumber tautan aplikasi. 4 elemen UI Link & Share §BL
+# sudah DIHAPUS dari kode (bukan CSS-hide); variabel ini ditinggalkan
+# sesuai perintah user supaya tinggal dipakai nanti kalau perlu.
+# =====================================================================
+QORI_AI_LINK = "https://qori-ai-ma-al-barokah.streamlit.app"
 MODE_LIST = ["Iqro'", "Tahsin", "Tahfidz"]
 RESET_KATEGORI_VALID = frozenset({
     "progress_ujian", "nilai_hasil", "rekaman", "pengaturan", "riwayat_ai", "notifikasi",
@@ -2336,6 +2342,148 @@ def _pref_tampilan_isi(sumber, fields=None):
     return carrier
 
 
+# RONDE BE: pilihan & posisi halaman di Belajar dulu HANYA hidup di sesi browser.
+# Carrier "_pref_belajar" (kunci biasa, bukan kunci widget) jadi satu-satunya
+# sumber kebenaran — sama seperti "_pref_tampilan" di §AV — dan ikut ditulis ke
+# Supabase lewat state.ui di _kumpulkan_state(). 0 SQL: app_settings.settings JSONB.
+# RONDE BE2: konstanta ini dulunya hidup di halaman Belajar (baris ~29086). Streamlit
+# menjalankan naskah dari atas ke bawah per sesi, dan carrier belajar sudah dibutuhkan
+# penangan login (sekitar baris 9055) -> definisinya harus lebih dulu ada.
+JUMLAH_HALAMAN_IQRO = {1: 37, 2: 32, 3: 32, 4: 32, 5: 32, 6: 32}
+_PREF_BELAJAR_BAWAAN = {
+    "mode_tes": False,           # checkbox "Simpan hasil latihan percobaan ini ..."
+    "mode_aktif": "Iqro'",       # radio Iqro'/Tahsin/Tahfidz
+    "sembunyikan_ayat": {},      # {"<nomor surat>": True} toggle Tahfidz
+    "halaman_iqro": {},          # {"<jilid>": halaman} posisi buku
+    "halaman_setor": {},         # {"<jilid>": halaman} pemilih halaman setoran
+    # §BE-11: penanda pilihan yang dulu murni sesi (hilang saat refresh).
+    "iqro_level": 1,             # jilid 1..6 pada "Pilih Level / Jilid Iqro'"
+    "tahsin_surah": 114,         # nomor surat Juz 30 (An-Nas) pada Tahsin
+    "tahfidz_surah": 114,        # nomor surat Juz 30 pada Tahfidz
+}
+
+
+def _pref_belajar_bersih(sumber):
+    """Peta belajar yang sah: kunci asing dibuang, angka dijepit ke rentang buku."""
+    sumber = sumber if isinstance(sumber, dict) else {}
+    bawaan = _PREF_BELAJAR_BAWAAN
+    mode = sumber.get("mode_aktif") or bawaan["mode_aktif"]
+    nomor_surat = set()
+    for item in SURAH_JUZ30:
+        try:
+            nomor_surat.add(int(item[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    _ts = _int_aman(sumber.get("tahsin_surah"), 0)
+    _tf = _int_aman(sumber.get("tahfidz_surah"), 0)
+    out = {
+        "mode_tes": bool(sumber.get("mode_tes", bawaan["mode_tes"])),
+        "mode_aktif": mode if mode in MODE_LIST else bawaan["mode_aktif"],
+        "sembunyikan_ayat": {}, "halaman_iqro": {}, "halaman_setor": {},
+        # §BE-11: nilai asing/removed surat dibuang, bukan disimpan diam-diam.
+        "iqro_level": max(1, min(6, _int_aman(sumber.get("iqro_level"),
+                                             bawaan["iqro_level"]))),
+        "tahsin_surah": _ts if _ts in nomor_surat else bawaan["tahsin_surah"],
+        "tahfidz_surah": _tf if _tf in nomor_surat else bawaan["tahfidz_surah"],
+    }
+    for kunci in ("sembunyikan_ayat", "halaman_iqro", "halaman_setor"):
+        peta = sumber.get(kunci)
+        if not isinstance(peta, dict):
+            continue
+        for k, v in peta.items():
+            try:
+                nomor = int(k)
+            except (TypeError, ValueError):
+                continue
+            if kunci == "sembunyikan_ayat":
+                if nomor in nomor_surat:
+                    out[kunci][str(nomor)] = bool(v)
+                continue
+            total = JUMLAH_HALAMAN_IQRO.get(nomor)
+            if not total:
+                continue
+            halaman = max(1, min(total, _int_aman(v, 1)))
+            out[kunci][str(nomor)] = halaman
+    return out
+
+
+def _pref_belajar_carrier():
+    """Carrier milik akun ini; dibangun dari simpanan saat belum ada / ganti akun."""
+    akun = _pref_tampilan_akun_aktif()
+    carrier = st.session_state.get("_pref_belajar")
+    if (not isinstance(carrier, dict)
+            or st.session_state.get("_pref_belajar_akun") != akun):
+        ui = (st.session_state.get("_qori_user_state") or {}).get("ui")
+        if not isinstance(ui, dict):
+            ui = ((st.session_state.get("data_tersimpan") or {})
+                  .get("_qori_state") or {}).get("ui")
+        carrier = _pref_belajar_bersih(ui)
+        st.session_state["_pref_belajar"] = carrier
+        st.session_state["_pref_belajar_akun"] = akun
+    return carrier
+
+
+def _pref_belajar_isi(ui):
+    """Cermin nilai server ke carrier — satu jalur masuk, kunci widget TIDAK disentuh."""
+    carrier = _pref_belajar_bersih(ui)
+    st.session_state["_pref_belajar"] = carrier
+    st.session_state["_pref_belajar_akun"] = _pref_tampilan_akun_aktif()
+    return carrier
+
+
+def _pref_belajar_nilai(kunci_peta, nomor, bawaan):
+    peta = _pref_belajar_carrier().get(kunci_peta) or {}
+    nilai = peta.get(str(nomor), bawaan)
+    return bawaan if nilai is None else nilai
+
+
+def _pref_belajar_tulis(kunci_peta, nomor, nilai):
+    carrier = _pref_belajar_carrier()
+    peta = carrier.setdefault(kunci_peta, {})
+    nomor = int(nomor)
+    if kunci_peta == "sembunyikan_ayat":
+        peta[str(nomor)] = bool(nilai)
+    else:
+        total = JUMLAH_HALAMAN_IQRO.get(nomor)
+        if not total:
+            return peta
+        peta[str(nomor)] = max(1, min(total, _int_aman(nilai, 1)))
+    return peta
+
+
+def _sinkron_preferensi_belajar():
+    """Callback: salin nilai widget Belajar ke carrier, lalu tulis ke Supabase."""
+    carrier = _pref_belajar_carrier()
+    if "belajar_mode_tes" in st.session_state:
+        carrier["mode_tes"] = bool(st.session_state["belajar_mode_tes"])
+    if st.session_state.get("belajar_mode_aktif") in MODE_LIST:
+        carrier["mode_aktif"] = st.session_state["belajar_mode_aktif"]
+    for prefix, kunci_peta in (("tahfidz_sembunyikan_", "sembunyikan_ayat"),
+                               ("iqro_halaman_", "halaman_iqro"),
+                               ("iqro_setor_hal_", "halaman_setor")):
+        for kunci in list(st.session_state.keys()):
+            if not kunci.startswith(prefix):
+                continue
+            carrier.setdefault(kunci_peta, {})[kunci[len(prefix):]] = st.session_state[kunci]
+    # §BE-11: jilid + surat terpilih ikut disalin, lalu langsung ditulis.
+    _lv = _int_aman(st.session_state.get("belajar_ngaji_iqro_level"), 0)
+    if 1 <= _lv <= 6:
+        carrier["iqro_level"] = _lv
+    _sah = set()
+    for _it in SURAH_JUZ30:
+        try:
+            _sah.add(int(_it[0]))
+        except (TypeError, ValueError, IndexError):
+            pass
+    for _kw, _nama in (("belajar_ngaji_tahsin_surah", "tahsin_surah"),
+                       ("belajar_ngaji_tahfidz_surah", "tahfidz_surah")):
+        _nomor = _int_aman(str(st.session_state.get(_kw) or "").split("·", 1)[0].strip(), 0)
+        if _nomor in _sah:
+            carrier[_nama] = _nomor
+    st.session_state["_pref_belajar"] = _pref_belajar_bersih(carrier)
+    autosave_supabase()
+
+
 # --- AUTOSAVE PENGATURAN GLOBAL ---
 def _kumpulkan_pengaturan() -> dict:
     mirror = st.session_state.get("_tampilan_aktif", {}) or {}
@@ -2406,6 +2554,14 @@ if tema == "Gelap":
       --panel-bg:#1A1D24 !important; --border-color:#2D3343 !important;
       --heading-color:#FAFAFA !important; --muted-text:#9FB0CC !important;
       --ink:#FAFAFA !important;
+      /* RONDE BG: kartu Online/Notifikasi ikut gelap (kotak #1E293B, teks terang) */
+      --chip-bg:#1E293B !important; --chip-border:#334155 !important;
+      --chip-ink:#FAFAFA !important; --chip-meta:#C6D5EC !important;
+      --chip-bg-baru:#173254 !important; --chip-border-baru:#2E86C1 !important;
+      --chip-dot:#5B6F8F !important; --chip-ring:#2D3343 !important;
+      /* RONDE BH: pita judul 'Sedang Online' / 'Notifikasi' ikut gelap (#1E293B = sama dgn kartu) */
+      --head-bg:#1E293B !important; --head-pad:7px 10px !important;
+      --head-radius:10px !important;
       /* Variabel tema bawaan Streamlit ikut digelapkan */
       --background-color:#0E1117 !important;
       --secondary-background-color:#1A1D24 !important;
@@ -2671,8 +2827,31 @@ if tema == "Gelap":
     [role="option"]:hover, [role="option"][aria-selected="true"] {
       background-color:#2B3245 !important;
     }
-    [data-testid="stApp"] [data-testid="stPopoverBody"] {
-      background-color:#1A1D24 !important; color:#FFFFFF !important;
+    /* RONDE BH: isi popover keluar lewat PORTAL di luar [data-testid="stApp"], selector
+    bersyaratkan stApp tidak pernah cocok -> wadah tetap putih. */
+    [data-testid="stPopoverBody"], [data-testid="stApp"] [data-testid="stPopoverBody"] {
+      background-color:#1A1D24 !important; color:#FAFAFA !important;
+    }
+
+    /* RONDE BG: penegas spesifik-sitas — isi popover (daftar online + notifikasi)
+       tidak boleh tertinggal putih/abu terang, juga tidak oleh aturan div umum. */
+    [data-testid="stPopoverBody"] .online-item, [data-testid="stPopoverBody"] .online-kosong,
+    [data-testid="stPopoverBody"] .notif-item, [data-baseweb="popover"] .online-item,
+    [data-baseweb="popover"] .online-kosong, [data-baseweb="popover"] .notif-item {
+      background-color:var(--chip-bg) !important; border-color:var(--chip-border) !important;
+      color:var(--chip-ink) !important;
+    }
+    [data-testid="stPopoverBody"] .notif-item.notif-baru,
+    [data-baseweb="popover"] .notif-item.notif-baru {
+      background-color:var(--chip-bg-baru) !important;
+      border-color:var(--chip-border-baru) !important;
+    }
+    [data-testid="stPopoverBody"] .online-meta, [data-testid="stPopoverBody"] .notif-waktu,
+    [data-baseweb="popover"] .online-meta, [data-baseweb="popover"] .notif-waktu {
+      color:var(--chip-meta) !important;
+    }
+    [data-testid="stPopoverBody"] .notif-titik, [data-baseweb="popover"] .notif-titik {
+      background-color:var(--chip-dot) !important;
     }
 
     /* Teks global putih + caption abu */
@@ -2680,6 +2859,8 @@ if tema == "Gelap":
     td, th, dt, dd, summary {
       color:var(--text-color) !important;
     }
+    /* RONDE BH: caption di dalam popover juga portanya di luar stApp */
+    [data-testid="stCaptionContainer"] p,
     [data-testid="stApp"] [data-testid="stCaptionContainer"] p {
       color:#9FB0CC !important;
     }
@@ -2794,6 +2975,150 @@ if tema == "Gelap":
     [data-testid="stApp"] div[data-testid="stTabs"] button[aria-selected="true"] {
       color:#FFFFFF !important;
     }
+
+    /* ============================================================
+       RONDE BI — Mode Gelap: kotak, teks, dan IKON yang masih putih.
+       Diukur di DOM Streamlit 1.67 betulan (cermin 8599 + CDP), contoh:
+       ikon mic rekam 1.14:1, pill level 1.03:1, menu/toast 1.13:1.
+       Semua aturan hidup HANYA saat Tema=Gelap (blok ini tidak dikirim
+       saat Tema=Terang), jadi Mode Terang tidak berubah sedikit pun.
+       ============================================================ */
+    /* --- Kotak rekam suara (st.audio_input): digelapkan supaya ikon
+       mikrofon putih kontras dan tombolnya tetap bisa ditekan. --- */
+    [data-testid="stApp"] [data-testid="stAudioInput"] > div:not([data-testid]) {
+      background-color:#1E293B !important; border:1px solid #334155 !important; }
+    [data-testid="stApp"] [data-testid="stAudioInputActionButton"] { color:#FFFFFF !important; }
+    [data-testid="stApp"] [data-testid="stAudioInputActionButton"]:hover { color:#FF8A8A !important; }
+    [data-testid="stApp"] [data-testid="stAudioInputWaveformTimeCode"] {
+      background-color:#0F172A !important; color:#E6EAF2 !important; }
+    [data-testid="stApp"] [data-testid="stAudioInputWaveSurfer"] { background-color:#0F172A !important; }
+    [data-testid="stApp"] [data-testid="stAudioInputWaveSurfer"] > div { filter: invert(0.9) hue-rotate(180deg); }
+    /* --- Progres, delta metrik, nilai slider --- */
+    [data-testid="stApp"] [data-testid="stProgressBarTrack"] { background-color:#334155 !important; }
+    [data-testid="stApp"] [data-testid="stMetricDelta"] { background-color:#1E293B !important; }
+    [data-testid="stMetricDeltaIcon-Down"] { color:#FF9AA6 !important; fill:#FF9AA6 !important; }
+    [data-testid="stMetricDeltaIcon-Up"] { color:#6EE7B7 !important; fill:#6EE7B7 !important; }
+    [data-testid="stApp"] [data-testid="stSliderThumbValue"] {
+      background-color:#0B4FA8 !important; color:#FFFFFF !important; }
+    /* --- Tombol menu "⋯" dan isinya (isi keluar lewat portal di body) --- */
+    [data-testid="stApp"] [data-testid="stMenuButtonButton"] {
+      background-color:#1E293B !important; border:1px solid #334155 !important;
+      color:#FFFFFF !important; }
+    [data-testid="stApp"] [data-testid="stMenuButtonButton"] > div { background-color:transparent !important; }
+    [data-testid="stMenuButtonBody"], [data-testid="stMenuButtonBody"] > div {
+      background-color:#1E293B !important; color:#FFFFFF !important;
+      border:1px solid #334155 !important; }
+    [data-testid="stMenuButtonBody"] [data-testid="stMenuButtonListItem"],
+    [data-testid="stMenuButtonBody"] [role="menuitem"] {
+      background-color:#1E293B !important; color:#FFFFFF !important; }
+    [data-testid="stMenuButtonBody"] [data-testid="stMenuButtonListItem"]:hover {
+      background-color:#334155 !important; }
+    /* --- Toast (juganya portal di luar stApp) --- */
+    [data-testid="stToastContainer"], [data-testid="stToast"],
+    [data-testid="stToast"] > div { background-color:#1E293B !important; }
+    [data-testid="stToast"], [data-testid="stToast"] p, [data-testid="stToast"] span {
+      color:#FFFFFF !important; }
+    /* --- Radio & checkbox bentuk React Aria 1.67 (bukan [role] BaseWeb) --- */
+    [data-testid="stApp"] [data-testid="stRadioOption"] > div > div:not([data-testid]) {
+      background-color:#334155 !important; }
+    [data-testid="stApp"] [data-testid="stCheckbox"] label > div:not([data-testid]),
+    [data-testid="stApp"] [data-testid="stCheckbox"] label > div:not([data-testid]) div:not([data-testid]) {
+      background-color:#1E293B !important; border:1px solid #475569 !important; }
+    /* --- Tombol sekunder (mis. "Browse files" unggah berkas) masih abu terang --- */
+    [data-testid="stApp"] button[kind="secondary"], [data-testid="stApp"] [data-testid="stBaseButton-secondary"] {
+      background-color:#1A5276 !important; color:#FFFFFF !important;
+      border:1px solid #2E86C1 !important; }
+    /* --- BI-3: kartu "Akses Terkunci" (app.py:4360) = kotak PUTIH + judul putih --- */
+    [data-testid="stApp"] [style*="background:#fff;border:1px solid #e3ebf7"] {
+      background-color:#1E293B !important; border:1px solid #334155 !important; }
+    [data-testid="stApp"] [style*="background:#fff;border:1px solid #e3ebf7"] p {
+      color:#C7D6EE !important; }
+    [data-testid="stApp"] [style*="background:#fff;border:1px solid #e3ebf7"] b[style*="#b3261e"] {
+      color:#FFB4AB !important; }
+    /* --- BI-3: kotak avatar tanpa foto (:34218 / :34880) lavender terang --- */
+    [data-testid="stApp"] [style*="background:#E0E7FF"] { background-color:#334155 !important; }
+    /* --- Kotak unggah berkas + tombolnya di DALAM PORTAL (di luar stApp) --- */
+    [data-testid="stFileUploaderDropzone"] {
+      background-color:#262730 !important; border:1px solid #3A4152 !important; }
+    [data-testid="stFileUploaderDropzone"] [data-testid="stIconMaterial"],
+    [data-testid="stFileUploaderDropzone"] p,
+    [data-testid="stFileUploaderDropzone"] small { color:#FAFAFA !important; }
+    [data-testid="stPopoverBody"] button[kind="secondary"],
+    [data-testid="stPopoverBody"] [data-testid="stBaseButton-secondary"],
+    [data-testid="stMenuButtonBody"] [data-testid="stBaseButton-secondary"] {
+      background-color:#1A5276 !important; color:#FFFFFF !important;
+      border:1px solid #2E86C1 !important; }
+    /* --- Tombol tutup toast: glyph biru tua di atas toast gelap --- */
+    [data-testid="stToast"] button { background-color:transparent !important;
+      color:#FAFAFA !important; }
+    [data-testid="stToast"] button svg { color:#FAFAFA !important;
+      fill:#FAFAFA !important; }
+    /* --- Tautan: biru gelap Streamlit jadi biru terang yang terbaca --- */
+    [data-testid="stApp"] a { color:#7FB4FF !important; }
+    /* --- Lonceng notifikasi: bulat putih dengan glyph putih --- */
+    [data-testid="stApp"] .st-key-notif_bell [data-testid='stPopover'] button {
+      background-color:#1E293B !important; border-color:#334155 !important; }
+    /* --- Pill level & ikon kartu (putih ketemu putih) --- */
+    [data-testid="stApp"] .lvl-1, [data-testid="stPopoverBody"] .lvl-1 { background-color:#1E293B !important; border-color:#166534 !important;
+      color:#4ADE80 !important; }
+    [data-testid="stApp"] .lvl-2, [data-testid="stPopoverBody"] .lvl-2 { background-color:#1E293B !important; border-color:#92400E !important;
+      color:#FBBF24 !important; }
+    [data-testid="stApp"] .lvl-3, [data-testid="stPopoverBody"] .lvl-3 { background-color:#1E293B !important; border-color:#991B1B !important;
+      color:#FCA5A5 !important; }
+    [data-testid="stApp"] .stat-ico, [data-testid="stPopoverBody"] .stat-ico { background-color:#334155 !important; color:#FFFFFF !important; }
+    [data-testid="stApp"] .act-check, [data-testid="stPopoverBody"] .act-check { background-color:#334155 !important; color:#4ADE80 !important; }
+    [data-testid="stApp"] .chip.green, [data-testid="stPopoverBody"] .chip.green { background-color:#1E293B !important; color:#D1FAE5 !important;
+      border-color:#166534 !important; }
+    [data-testid="stApp"] .bl-desc, [data-testid="stPopoverBody"] .bl-desc { background-color:#1E293B !important; }
+    [data-testid="stApp"] .bl-grid .cell, [data-testid="stPopoverBody"] .bl-grid .cell { background-color:#0F172A !important; }
+    [data-testid="stApp"] .bl-score .cell, [data-testid="stPopoverBody"] .bl-score .cell b, [data-testid="stApp"] .bl-score .cell, [data-testid="stPopoverBody"] .bl-score .cell span { color:#E6EAF2 !important; }
+    [data-testid="stApp"] .bl-chip, [data-testid="stPopoverBody"] .bl-chip { background-color:#1E293B !important; color:#93C5FD !important;
+      border-color:#334155 !important; }
+    [data-testid="stApp"] .bl-info, [data-testid="stPopoverBody"] .bl-info { background-image:none !important; background-color:#0F172A !important;
+      border-color:#334155 !important; color:#E6EAF2 !important; }
+    [data-testid="stApp"] .bl-contoh, [data-testid="stPopoverBody"] .bl-contoh { background-color:#1E293B !important; color:#FDE68A !important;
+      border-color:#4B3F1E !important; }
+    [data-testid="stApp"] .bl-warn, [data-testid="stPopoverBody"] .bl-warn { background-color:#1E293B !important; color:#FDE68A !important;
+      border-color:#5B4A1A !important; border-left:4px solid #F0B400 !important; }
+    [data-testid="stApp"] .bl-ok, [data-testid="stPopoverBody"] .bl-ok { background-color:#1E293B !important; color:#A7F3D0 !important;
+      border-color:#166534 !important; border-left:4px solid #08A979 !important; }
+    [data-testid="stApp"] .bl-level, [data-testid="stPopoverBody"] .bl-level b { color:#FAFAFA !important; }
+    [data-testid="stApp"] .bl-bar, [data-testid="stPopoverBody"] .bl-bar { background-color:#334155 !important; }
+    [data-testid="stApp"] .mini-opsi.benar, [data-testid="stPopoverBody"] .mini-opsi.benar { background-color:#1E293B !important; color:#4ADE80 !important;
+      border-color:#166534 !important; }
+    [data-testid="stApp"] .mini-opsi.salah, [data-testid="stPopoverBody"] .mini-opsi.salah { background-color:#1E293B !important; color:#FCA5A5 !important;
+      border-color:#991B1B !important; }
+    [data-testid="stApp"] .mini-kartu.cocok, [data-testid="stPopoverBody"] .mini-kartu.cocok { background-color:#1E293B !important; color:#4ADE80 !important;
+      border-color:#166534 !important; }
+    /* --- Leaderboard: podium sudah gelap tapi teksnya masih warna terang lama --- */
+    [data-testid="stApp"] .lb-pcard.first, [data-testid="stPopoverBody"] .lb-pcard.first { color:#FDE68A !important; }
+    [data-testid="stApp"] .lb-pcard.silver, [data-testid="stPopoverBody"] .lb-pcard.silver { color:#DBE7FF !important; }
+    [data-testid="stApp"] .lb-pcard.bronze, [data-testid="stPopoverBody"] .lb-pcard.bronze { color:#FCD9B6 !important; }
+    [data-testid="stApp"] .lb-delta.up, [data-testid="stPopoverBody"] .lb-delta.up { color:#4ADE80 !important; }
+    [data-testid="stApp"] .hero-chip .ico, [data-testid="stPopoverBody"] .hero-chip .ico { color:#FAFAFA !important; }
+    /* --- Sidebar: tombol mode aktif masih pil biru muda + teks biru tua --- */
+    [data-testid='stApp'] [data-testid='stSidebar'] .st-key-nav_mode_iqro button[kind='primary'],
+    [data-testid='stApp'] [data-testid='stSidebar'] .st-key-nav_mode_tahsin button[kind='primary'],
+    [data-testid='stApp'] [data-testid='stSidebar'] .st-key-nav_mode_tahfidz button[kind='primary'] {
+      background-color:#1A5276 !important; border:1px solid #2E86C1 !important;
+      color:#FFFFFF !important; box-shadow:none !important; }
+    [data-testid='stApp'] [data-testid='stSidebar'] .st-key-nav_mode_iqro button[kind='primary'] p,
+    [data-testid='stApp'] [data-testid='stSidebar'] .st-key-nav_mode_tahsin button[kind='primary'] p,
+    [data-testid='stApp'] [data-testid='stSidebar'] .st-key-nav_mode_tahfidz button[kind='primary'] p {
+      color:#FFFFFF !important; }
+    /* --- Halaman login: subjudul biru tua di atas kartu gelap --- */
+    [data-testid="stApp"] .login-head p, [data-testid="stPopoverBody"] .login-head p { color:#C7D6EE !important; }
+    /* --- Penegas: gaya inline terang lain yang belum tertangkap aturan lama --- */
+    [style*="background:#f6f9ff"], [style*="background:#eef2f9"],
+    [style*="background:#eaf8f1"], [style*="background:#fdeaea"],
+    [style*="background:#fbfdff"], [style*="background:#fff8e1"],
+    [style*="background:#e3f8ec"], [style*="background:#eef5ff"],
+    [style*="background:#f7f3e8"], [style*="background:#fff6dc"],
+    [style*="background: rgb(246, 249, 255)"], [style*="background: rgb(238, 242, 249)"],
+    [style*="background: rgb(234, 248, 241)"], [style*="background: rgb(253, 234, 234)"],
+    [style*="background: rgb(255, 248, 225)"], [style*="background: rgb(227, 248, 236)"] {
+      background-color:#1E293B !important; color:#FAFAFA !important;
+    }
     </style>"""
 if BAHASA_ARAB:
     _CSS_TEMA += """<style>
@@ -2816,6 +3141,12 @@ st.markdown("""
   --bg-color:#E9EDF2; --input-bg:#ffffff;
   --input-text:#102448; --panel-bg:#ffffff; --border-color:#dbe4f0;
   --heading-color:#102448; --muted-text:#61718d;
+  /* RONDE BG: warna kartu Online/Notifikasi. Nilai Terang = hex lama persis, jadi
+     Mode Terang tidak berubah sedikit pun; Mode Gelap menimpanya di _CSS_TEMA. */
+  --chip-bg:#f7faff; --chip-border:#e8f0fb; --chip-ink:#22314d; --chip-meta:#7a8cab;
+  --chip-bg-baru:#eef6ff; --chip-border-baru:#cfe4ff; --chip-dot:#c6d3e8; --chip-ring:#fff;
+  /* RONDE BH: nilai Terang = render hari ini (tanpa latar, tanpa padding), jadi Mode Terang tidak berubah sedikit pun. */
+  --head-bg:transparent; --head-pad:0; --head-radius:0;
 }
 html, body, [class*="css"] { font-family:'Poppins',sans-serif; }
 h1, h2, h3, h4, h5, h6, .brand h1, .welcome h2, .section-title, .panel h3, .mode-card h3,
@@ -3181,7 +3512,7 @@ button[data-testid="collapsedControl"] { display:flex !important;
 .st-key-fitur_btn_nilai button p::after, .st-key-fitur_btn_quran button p::after,
 .st-key-fitur_btn_ai button p::after { font-size:10px; font-weight:500; color:var(--muted-text);
   margin-top:2px; }
-.st-key-fitur_btn_game button p::before { content:"🎮"; background:#e9f2ff; }
+.st-key-fitur_btn_game button p::before { content:"📖"; background:#e9f2ff; }
 .st-key-fitur_btn_game button p::after { content:"Iqro', Tahsin, Tahfidz"; }
 .st-key-fitur_btn_ujian button p::before { content:"📝"; background:#eaf8f1; }
 .st-key-fitur_btn_ujian button p::after { content:"Evaluasi pemahaman"; }
@@ -4733,8 +5064,10 @@ def _kumpulkan_state() -> dict:
                            or ui.get("mode_pengelola") or "Asli"),
         "nilai_mode": (st.session_state.get("nilai_mode")
                        or ui.get("nilai_mode") or "asli"),
-        "menu": st.session_state.get("menu") or ui.get("menu") or "Dashboard",
-    }
+            "menu": st.session_state.get("menu") or ui.get("menu") or "Dashboard",
+            # RONDE BE: pilihan & posisi halaman Belajar masuk payload (0 SQL, state.ui).
+            **_pref_belajar_carrier(),
+        }
     state["streak"] = {
         "current": max(0, _int_aman((state.get("streak") or {}).get("current"))),
         "longest": max(0, _int_aman((state.get("streak") or {}).get("longest"))),
@@ -4900,6 +5233,11 @@ def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
     st.session_state["_qori_notes"] = copy.deepcopy(state.get("notes") or [])
     _gabung_konunikasi(state, nama)  # RONDE AP: satu implementation untuk 2 jalur
     ui = state.get("ui") or {}
+    # RONDE BE: carrier belajar diambil ulang dari server. Kunci widgetnya sengaja
+    # TIDAK ditulis di sini — menimpa widget yang sedang hidup dilarang Streamlit,
+    # jadi halaman Belajar yang menyamakan kunci widget sesaat sebelum merender.
+    if any(kunci in ui for kunci in _PREF_BELAJAR_BAWAAN):
+        _pref_belajar_isi(ui)
     if ui.get("mode_pengelola") in ("Contoh", "Asli"):
         st.session_state["mode_pengelola"] = "Asli"
     if ui.get("nilai_mode") in ("contoh", "asli"):
@@ -5192,7 +5530,7 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
                 except (TypeError, ValueError):
                     berhasil = status is True
             if not berhasil:
-                errors.append(f"{rpc}: RPC tidak mengonfirmasi hasil game tersimpan.")
+                errors.append("Hasil latihan tidak dikonfirmasi tersimpan oleh server.")
                 remaining = actions[index:]
                 break
         elif rpc == "qori_hasil_ujian_save":
@@ -7646,13 +7984,13 @@ def simpan_hasil_game(nama_siswa, mode, level, benar, total_soal, nilai,
     role = st.session_state.get("user_role")
     if role == "Pengelola":
         if not _mode_tes_aktif():
-            st.error("Pengelola harus mengaktifkan Mode Tes sebelum menyimpan hasil game.")
+            st.error("Pengelola harus mengaktifkan Mode Tes sebelum menyimpan hasil latihan.")
             return {"ok": False, "shared_committed": False}
         is_tes = True
     elif role == "Siswa":
         is_tes = False
     else:
-        st.error("Peran ini tidak diizinkan menyimpan hasil game.")
+        st.error("Peran ini tidak diizinkan menyimpan hasil latihan.")
         return {"ok": False, "shared_committed": False}
 
     username = st.session_state.get("user_username")
@@ -7683,7 +8021,7 @@ def simpan_hasil_game(nama_siswa, mode, level, benar, total_soal, nilai,
     hasil = autosave_supabase()
     canceled = action["action_id"] in (hasil.get("canceled_action_ids") or [])
     if canceled:
-        st.warning("Hasil game tidak disimpan karena sudah termasuk data yang direset.")
+        st.warning("Hasil latihan tidak disimpan karena sudah termasuk data yang direset.")
     elif not hasil.get("ok"):
         if _galat_skema_hasil(hasil.get("error_mentah") or ""):
             # RONDE AR: sama seperti jalur ujian — penolakan skema server = tertahan.
@@ -8386,6 +8724,8 @@ def _reset_pengaturan_terpilih_lokal():
     }
     _tulis_widget_reset_aman(nilai)
     st.session_state["_pref_tampilan"] = dict(_PREFERENSI_TAMPIL_BAWAAN)
+    # §BE: "Reset yang Dipilih" ikut mengosongkan preferensi belajar (bawaan §AV).
+    st.session_state["_pref_belajar"] = _pref_belajar_bersih({})
     st.session_state["_tampilan_aktif"] = {
         "tema": "Terang", "bahasa": "Bahasa Indonesia",
     }
@@ -8534,7 +8874,8 @@ def _terapkan_reset_lokal(clear_state=False):
         for kunci in ("data_tersimpan", "_sig_autosave", "_tampilan_aktif",
                       "tema_aplikasi", "bahasa_aplikasi", "_autosave_failed_sig",
                       "tampilkan_transliterasi_latin", "tampilkan_terjemahan",
-                      "_pref_tampilan", "_pref_tampilan_akun"):
+                      "_pref_tampilan", "_pref_tampilan_akun",
+                      "_pref_belajar", "_pref_belajar_akun"):
             st.session_state.pop(kunci, None)
 
 
@@ -9667,7 +10008,7 @@ def simpan_hasil(tipe: str, mode: str, level: int, benar: int, total: int, xp_aw
         st.session_state[f"belajar_level_{mode}"] = level_baru
     hasil_simpan = save_all_data()
     if not hasil_simpan.get("ok"):
-        st.error("Hasil game sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+        st.error("Hasil latihan sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
                  + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
         return skor, False, False
     st.session_state.pop("_nilai_riwayat_cache", None)
@@ -10107,7 +10448,7 @@ def render_quiz():
 
 def render_start_sesi(tipe: str, mode: str, level: int, jumlah: int,
                       label: str = None, key: str = None, dengan_catatan: bool = True):
-    label = label or ("Mulai Game" if tipe == "game" else "Mulai Ujian")
+    label = label or ("Mulai Latihan" if tipe == "game" else "Mulai Ujian")
     if st.button(f"▶ {label}", type="primary", use_container_width=True, key=key):
         mulai_sesi(tipe, mode, level)
     if not dengan_catatan:
@@ -10222,7 +10563,7 @@ with st.sidebar:
                icon=":material/home:")
     nav_button(T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن") + "  ▾",
                "nav_belajar", "Belajar Ngaji",
-               icon=":material/sports_esports:")
+               icon=":material/menu_book:")
     _kunci_nav = []  # RONDE X: kelas asing -> tombol tetap ada tapi abu-abu
     for mode, slug, ikon_mode in (("Iqro'", "iqro", ":material/menu_book:"),
                                   ("Tahsin", "tahsin", ":material/mic:"),
@@ -10373,7 +10714,8 @@ with st.sidebar:
                             "_pengumuman_supabase_ok", "_notifikasi_supabase_ok"):
             st.session_state.pop(_kunci_sisa, None)
         for _kunci in list(st.session_state.keys()):
-            if _kunci.startswith("set_") or _kunci.startswith("belajar_level_"):
+            if _kunci.startswith(("set_", "belajar_level_", "iqro_",
+                                  "tahfidz_sembunyikan_", "belajar_mode_")):
                 del st.session_state[_kunci]
         st.session_state.pop("tema_aplikasi", None)
         st.session_state.pop("bahasa_aplikasi", None)
@@ -10382,6 +10724,9 @@ with st.sidebar:
         st.session_state.pop("tampilkan_terjemahan", None)
         st.session_state.pop("_pref_tampilan", None)
         st.session_state.pop("_pref_tampilan_akun", None)
+        # §BE: carrier belajar milik akun, bukan milik browser.
+        st.session_state.pop("_pref_belajar", None)
+        st.session_state.pop("_pref_belajar_akun", None)
         st.session_state.data = data_awal()
         st.session_state.pop("menu", None)
         st.session_state.pop("locked_mode", None)
@@ -10407,10 +10752,12 @@ with st.sidebar:
             _status_auto = ('<div class="sb-save">'
                             + opsi_aman(_pesan_perangkat_sementara()) + '</div>')
         else:
+            # RONDE BE: yang dibaca user adalah perintah, bukan tumpukan teks RPC.
+            # Rincian teknis tetap ada di Pengaturan > F. Data & Aplikasi.
             _status_auto = (
                 '<div class="sb-save" style="color:#dc2626;font-weight:700">'
-                + T("Gagal Tersimpan: ", "Save failed: ", "فشل الحفظ: ")
-                + opsi_aman(str(_error_auto)) + '</div>')
+                + T("❌ Gagal Tersimpan - Coba Lagi", "❌ Not saved - Try again",
+                    "❌ لم يتم الحفظ - حاول مجددًا") + '</div>')
     elif st.session_state.get("_autosave_supabase_ok") is True and _terakhir_auto:
         _status_auto = (
             '<div class="sb-save">'
@@ -10588,7 +10935,7 @@ def perbarui_notifikasi(nama: str, peran: str):
             siswa = str(h.get("siswa") or "")
             if siswa in nama_pengelola:
                 continue
-            jenis = {"game": "Game", "materi": "Materi"}.get(h.get("tipe"), "Ujian")
+            jenis = {"game": "Belajar Ngaji", "materi": "Materi"}.get(h.get("tipe"), "Ujian")
             berubah |= tambah_notif(
                 nama,
                 f"aktivitas:{_identitas_hasil(h)}",
@@ -10602,7 +10949,7 @@ def perbarui_notifikasi(nama: str, peran: str):
         for h in hasil:
             if h.get("siswa") != nama:
                 continue
-            jenis = {"game": "Game", "materi": "Materi"}.get(h.get("tipe"), "Ujian")
+            jenis = {"game": "Belajar Ngaji", "materi": "Materi"}.get(h.get("tipe"), "Ujian")
             berubah |= tambah_notif(
                 nama,
                 f"nilai:{_identitas_hasil(h)}",
@@ -10779,26 +11126,26 @@ st.markdown(
     "filter:brightness(1.05);}"
     ".st-key-online_btn [data-testid='stPopover'] button p{font-size:18px !important;"
     "line-height:1;color:#fff !important;}"
-    ".online-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;}"
+    ".online-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;background:var(--head-bg);padding:var(--head-pad);border-radius:var(--head-radius);}"
     ".online-kosong{font-size:13px;font-weight:600;color:var(--muted-text);"
-    "background:#f7faff;border:1px solid #e8f0fb;border-radius:10px;padding:9px 11px;}"
+    "background:var(--chip-bg);border:1px solid var(--chip-border);border-radius:10px;padding:9px 11px;}"
     ".online-item{display:flex;gap:9px;align-items:flex-start;padding:7px 9px;"
-    "border-radius:10px;font-size:12.5px;line-height:1.45;color:#22314d;"
-    "background:#f7faff;border:1px solid #e8f0fb;margin-bottom:6px;}"
+    "border-radius:10px;font-size:12.5px;line-height:1.45;color:var(--chip-ink);"
+    "background:var(--chip-bg);border:1px solid var(--chip-border);margin-bottom:6px;}"
     ".online-avatar{width:30px;height:30px;border-radius:50%;flex:none;object-fit:cover;"
-    "border:2px solid #fff;box-shadow:0 2px 8px #163c7020;background:linear-gradient(135deg,"
+    "border:2px solid var(--chip-ring);box-shadow:0 2px 8px #163c7020;background:linear-gradient(135deg,"
     "#5aa9f5,#0b4fa8);color:#fff;font-size:12px;font-weight:800;display:inline-flex;"
     "align-items:center;justify-content:center;overflow:hidden;}"
-    ".online-meta{font-size:10.5px;color:#7a8cab;margin-top:2px;}"
-    ".notif-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;}"
+    ".online-meta{font-size:10.5px;color:var(--chip-meta);margin-top:2px;}"
+    ".notif-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;background:var(--head-bg);padding:var(--head-pad);border-radius:var(--head-radius);}"
     ".notif-item{display:flex;gap:8px;padding:7px 9px;border-radius:10px;font-size:12.5px;"
-    "line-height:1.45;color:#22314d;background:#f7faff;border:1px solid #e8f0fb;"
+    "line-height:1.45;color:var(--chip-ink);background:var(--chip-bg);border:1px solid var(--chip-border);"
     "margin-bottom:6px;}"
-    ".notif-item.notif-baru{background:#eef6ff;border-color:#cfe4ff;}"
-    ".notif-titik{width:8px;height:8px;border-radius:50%;background:#c6d3e8;margin-top:5px;"
+    ".notif-item.notif-baru{background:var(--chip-bg-baru);border-color:var(--chip-border-baru);}"
+    ".notif-titik{width:8px;height:8px;border-radius:50%;background:var(--chip-dot);margin-top:5px;"
     "flex:none;}"
     ".notif-item.notif-baru .notif-titik{background:#1f6feb;}"
-    ".notif-waktu{font-size:10.5px;color:#7a8cab;margin-top:2px;}"
+    ".notif-waktu{font-size:10.5px;color:var(--chip-meta);margin-top:2px;}"
     ".st-key-topbar_kanan{flex-wrap:nowrap !important;justify-content:flex-end !important;"
     "align-items:center !important;gap:10px !important;}"
     ".st-key-topbar_kanan > div{flex:0 0 auto !important;width:auto !important;"
@@ -11192,9 +11539,9 @@ def page_dashboard():
                 "📊 تقدم الفصل 11 في التعلم")
             + '</h3></div>' + "".join(baris)
             + '<div style="font-size:11.5px;color:#8a97ab;margin-top:6px;line-height:1.5">'
-            + T("Data akan bertambah otomatis setelah siswa menyelesaikan materi / game / ujian.",
-                "Data updates automatically after students finish materials / games / exams.",
-                "تتحدث البيانات تلقائيًا بعد إنهاء الطلاب للمواد / الألعاب / الاختبارات.")
+            + T("Data akan bertambah otomatis setelah siswa menyelesaikan materi / Belajar Ngaji / ujian.",
+                "Data updates automatically after students finish materials / Qur'an learning / exams.",
+                "تتحدث البيانات تلقائيًا بعد إنهاء الطلاب للمواد / تعلم القرآن / الاختبارات.")
             + '</div></div>',
             unsafe_allow_html=True,
         )
@@ -11203,7 +11550,7 @@ def page_dashboard():
         rata_html = (str(rata) if rata is not None else
                      "-<small>" + T("Belum ada nilai", "No scores yet", "لا توجد درجات") + "</small>")
         kotak = [
-            ("🎮", T("Game", "Games", "الألعاب"), f"{len(game)}<small>{kali}</small>", "#eaf8f1"),
+            ("📖", T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن"), f"{len(game)}<small>{kali}</small>", "#eaf8f1"),
             ("📝", T("Ujian", "Exam", "اختبار"), f"{len(ujian)}<small>{kali}</small>", "#ebf3ff"),
             ("🏆", T("Rata-rata Nilai", "Average Score", "متوسط الدرجات"), rata_html, "#fdf6e6"),
             ("✅", T("Ketuntasan", "Mastery", "الإتمام"), f"{tuntas}%", "#eaf8f1"),
@@ -11265,16 +11612,16 @@ def page_dashboard():
             )
         rows_html = "".join(rows) or (
             '<div class="rank">'
-            + T("Belum ada data - Siswa belum main game.",
-                "No data yet - Students have not played games.",
-                "لا توجد بيانات بعد - لم يلعب الطلاب الألعاب.")
+            + T("Belum ada data - Siswa belum Belajar Ngaji.",
+                "No data yet - Students have not studied the Qur'an.",
+                "لا توجد بيانات بعد - لم يدرس الطلاب القرآن.")
             + '</div>')
         with st.container(key="panel_board"):
             h1, h2 = st.columns([1.6, 1])
             h1.markdown(
                 '<div class="panel-head" style="margin-bottom:8px"><h3>'
-                + T("🏆 Leaderboard (Game)", "🏆 Leaderboard (Games)",
-                    "🏆 لوحة المتصدرين (الألعاب)")
+                + T("🏆 Leaderboard (Belajar Ngaji)", "🏆 Leaderboard (Qur'an Learning)",
+                    "🏆 لوحة المتصدرين (تعلم القرآن)")
                 + '</h3></div>',
                 unsafe_allow_html=True,
             )
@@ -11295,7 +11642,7 @@ def page_dashboard():
             unsafe_allow_html=True)
         kolom_fitur = st.columns(5, gap="small")
         fitur = [
-            ("game", T("Game Interaktif", "Interactive Games", "ألعاب تفاعلية")),
+            ("game", T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن")),
             ("ujian", T("Ujian Online", "Online Exam", "اختبار إلكتروني")),
             ("nilai", T("Analisis Nilai", "Score Analysis", "تحليل الدرجات")),
             ("quran", T("Al-Qur'an Digital", "Digital Qur'an", "القرآن الرقمي")),
@@ -11328,14 +11675,14 @@ def page_dashboard():
                          reverse=True)[:5]
         aktivitas = []
         for h in terbaru:
-            jenis = {"game": T("Game", "Game", "لعبة"),
+            jenis = {"game": T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن"),
                      "materi": T("Materi", "Material", "مادة"),
                      # RONDE AR: hasil_ujian.level sudah integer, jadi baris nilai
                      # manual diberi label "Input Guru" tanpa "(Level n)" kosong.
                      "manual": T("Input Guru", "Teacher input",
                                  "إدخال المعلم")}.get(
                          h["tipe"], T("Ujian", "Exam", "اختبار"))
-            tingkatan = ("" if h["tipe"] == "manual" else
+            tingkatan = ("" if h["tipe"] in ("manual", "game") else   # §BN: log tanpa level
                          T("(Level", "(Level", "(المستوى")
                          + " " + opsi_aman(str(h.get("level") or "")) + ")")
             aktivitas.append(
@@ -11423,7 +11770,7 @@ def simpan_game_cepat(mode: str, skor: int, benar: int = 0,
                     mini.pop("gagal_simpan", None)
                 else:
                     mini["gagal_simpan"] = (
-                        "Hasil game gagal disimpan ke Supabase. Silakan coba kirim kembali.")
+                        "Hasil latihan gagal disimpan ke Supabase. Silakan coba kirim kembali.")
             return not bool(kirim.get("canceled"))
         if isinstance(mini, dict):
             mini["_hasil_remote_tersimpan"] = True
@@ -11435,7 +11782,7 @@ def simpan_game_cepat(mode: str, skor: int, benar: int = 0,
                      + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
             if isinstance(mini, dict):
                 mini["gagal_simpan"] = (
-                    "Hasil game sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                    "Hasil latihan sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
                     + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
             return False
         if isinstance(mini, dict):
@@ -11465,7 +11812,7 @@ def simpan_game_cepat(mode: str, skor: int, benar: int = 0,
     if not hasil_simpan.get("ok"):
         if isinstance(mini, dict):
             mini["gagal_simpan"] = (
-                "Hasil game sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
+                "Hasil latihan sudah tersimpan di Supabase, tetapi autosave QORI gagal: "
                 + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
         st.error("Gagal Tersimpan: "
                  + str(hasil_simpan.get("error") or "Supabase tidak tersedia."))
@@ -11725,7 +12072,7 @@ def render_mini_game():
     else:
         st.caption("Poin per jawaban benar: +10 (mudah), +15 (sedang), +20 (sulit) · "
                    "3 nyawa · Hasil hanya disimpan jika Mode Tes aktif.")
-    if st.button("▶ Mulai Mini Game - 10 Ronde", key="mini_start", type="primary",
+    if st.button("▶ Mulai Latihan Mini - 10 Ronde", key="mini_start", type="primary",
                  use_container_width=True):
         mini_reset(mode, game)
         st.rerun()
@@ -28949,7 +29296,8 @@ def _arsip_halaman_iqro():
     return zipfile.ZipFile(io.BytesIO(data), mode="r")
 
 
-JUMLAH_HALAMAN_IQRO = {1: 37, 2: 32, 3: 32, 4: 32, 5: 32, 6: 32}
+# JUMLAH_HALAMAN_IQRO dipindah ke blok carrier §BE (RONDE BE2) supaya tersedia
+# sebelum penangan login; nilainya TIDAK berubah.
 
 
 def _iqro_buku_ke_setor(level, halaman):
@@ -28959,6 +29307,8 @@ def _iqro_buku_ke_setor(level, halaman):
     menjadi isi awal widget, bukan menimpa widget yang sedang hidup.
     """
     st.session_state["iqro_setor_hal_%d" % int(level)] = int(halaman)
+    # §BE: nilai awal selectbox dibaca dari carrier, jadi posisi ini ikut tersimpan.
+    _pref_belajar_tulis("halaman_setor", level, int(halaman))
 
 
 def _halaman_buku_iqro(level: int):
@@ -28967,9 +29317,14 @@ def _halaman_buku_iqro(level: int):
     level = max(1, min(6, int(level)))
     total = jumlah_halaman[level]
     page_key = f"iqro_halaman_{level}"
-    st.session_state.setdefault(page_key, 1)
+    # §BE: posisi buku ikut tersimpan per jilid & per akun (carrier, bukan kunci basi).
+    _mau_iqro = int(_pref_belajar_nilai("halaman_iqro", level, 1) or 1)
+    if st.session_state.get(page_key) != _mau_iqro:
+        st.session_state[page_key] = _mau_iqro
     halaman = max(1, min(total, int(st.session_state.get(page_key, 1))))
     st.session_state[page_key] = halaman
+    if _pref_belajar_nilai("halaman_iqro", level, 1) != halaman:
+        _pref_belajar_tulis("halaman_iqro", level, halaman)
 
     nama_arsip = f"iqro/jilid_{level}/halaman_{halaman:03d}.jpg"
     try:
@@ -28986,6 +29341,7 @@ def _halaman_buku_iqro(level: int):
         if st.button("⬅️ Sebelumnya", key=f"iqro_prev_{level}",
                      disabled=halaman <= 1, use_container_width=True):
             st.session_state[page_key] = max(1, halaman - 1)
+            _pref_belajar_tulis("halaman_iqro", level, max(1, halaman - 1))
             _iqro_buku_ke_setor(level, max(1, halaman - 1))
             st.rerun()
     with kolom_info:
@@ -28997,6 +29353,7 @@ def _halaman_buku_iqro(level: int):
         if st.button("Berikutnya ➡️", key=f"iqro_next_{level}",
                      disabled=halaman >= total, use_container_width=True):
             st.session_state[page_key] = min(total, halaman + 1)
+            _pref_belajar_tulis("halaman_iqro", level, min(total, halaman + 1))
             _iqro_buku_ke_setor(level, min(total, halaman + 1))
             st.rerun()
 
@@ -29118,25 +29475,37 @@ def page_belajar():
         return
 
     if st.session_state.get("user_role") == "Pengelola":
-        st.session_state.setdefault("belajar_mode_tes", False)
-        st.checkbox("Simpan hasil game percobaan ini ke Supabase (Mode Tes)",
-                    key="belajar_mode_tes")
+        # §BE: Mode Tes ikut tersimpan per akun; carrier menentukan sebelum widget.
+        _mau_tes = bool(_pref_belajar_carrier()["mode_tes"])
+        if st.session_state.get("belajar_mode_tes") != _mau_tes:
+            st.session_state["belajar_mode_tes"] = _mau_tes
+        st.checkbox("Simpan hasil latihan percobaan ini ke Supabase (Mode Tes)",
+                    key="belajar_mode_tes", on_change=_sinkron_preferensi_belajar)
 
     # Radio horizontal berfungsi sebagai tab yang terhubung dua arah dengan sidebar.
     # Key session_state menjaga pilihan tetap aktif saat halaman dirender ulang.
     _kelas_belajar = kelas_siswa()  # RONDE X: None = Pengelola, bebas pindah kelas
     if _kelas_belajar:
         st.session_state["belajar_mode_aktif"] = _kelas_belajar
+        # §BE-11: mode siswa ditentukan kelasnya; carrier mencatat yang SEBENARNYA
+        # tampil supaya state tersimpan tidak menyimpan nilai yang mustahil dipilih.
+        _cb_belajar = _pref_belajar_carrier()
+        if _cb_belajar.get("mode_aktif") != _kelas_belajar:
+            _cb_belajar["mode_aktif"] = _kelas_belajar
     else:
-        st.session_state.setdefault("belajar_mode_aktif", "Iqro'")
+        # §BE: mode belajar terakhir ikut tersimpan per akun.
+        _mau_mode = _pref_belajar_carrier()["mode_aktif"]
+        if st.session_state.get("belajar_mode_aktif") != _mau_mode:
+            st.session_state["belajar_mode_aktif"] = _mau_mode
     mode_terpilih = st.radio(
         "Pilih mode belajar",
         ["Iqro'", "Tahsin", "Tahfidz"],
-        horizontal=True,
-        key="belajar_mode_aktif",
-        label_visibility="collapsed",
-        disabled=_kelas_belajar is not None,
-    )
+            horizontal=True,
+            key="belajar_mode_aktif",
+            label_visibility="collapsed",
+            disabled=_kelas_belajar is not None,
+            on_change=_sinkron_preferensi_belajar,
+        )
     if _kelas_belajar:
         st.caption("🔒 " + T(f"Kelas kamu: {_kelas_belajar}. Kelas lain terkunci.",
                              f"Your class is {_kelas_belajar}. Other classes are locked.",
@@ -29145,26 +29514,34 @@ def page_belajar():
     if mode_terpilih == "Iqro'":
         st.markdown('<div class="section-title">📗 Belajar Buku Iqro\'</div>',
                     unsafe_allow_html=True)
+        # §BE-11: jilid terakhir ikut tersimpan per akun (carrier -> kunci widget).
+        _mau_jilid = int(_pref_belajar_carrier().get("iqro_level") or 1)
+        if st.session_state.get("belajar_ngaji_iqro_level") != _mau_jilid:
+            st.session_state["belajar_ngaji_iqro_level"] = _mau_jilid
         level = st.selectbox("Pilih Level / Jilid Iqro'", list(range(1, 7)),
                              format_func=lambda x: f"Level {x} — Jilid {x}",
-                             key="belajar_ngaji_iqro_level")
+                             key="belajar_ngaji_iqro_level",
+                             on_change=_sinkron_preferensi_belajar)
         _halaman_buku_iqro(int(level))
         st.markdown("### 🎙️ Latihan Membaca Iqro'")
         _hal_iqro = int(st.session_state.get(f"iqro_halaman_{int(level)}", 1) or 1)
         _opts_iqro = list(range(1, JUMLAH_HALAMAN_IQRO[int(level)] + 1))
         _k_hal = "iqro_setor_hal_%d" % int(level)
+        _mau_setor = int(_pref_belajar_nilai("halaman_setor", int(level), _hal_iqro) or 1)
         if _k_hal not in st.session_state:      # nilai awal, bukan menimpa widget hidup
-            st.session_state[_k_hal] = (_hal_iqro if _hal_iqro in _opts_iqro else _opts_iqro[0])
+            st.session_state[_k_hal] = (_mau_setor if _mau_setor in _opts_iqro
+                                        else (_hal_iqro if _hal_iqro in _opts_iqro
+                                              else _opts_iqro[0]))
         _hal_pilih = st.selectbox(
             "Pilih Halaman untuk Setoran", _opts_iqro,
             format_func=lambda _h: "Halaman %d" % int(_h),
             key=_k_hal, on_change=_iqro_setor_ke_buku, args=(int(level),))
         _setor_inline("Iqro", f"Jilid {int(level)} · Halaman {int(_hal_pilih)}")
-        with st.expander("🎮 Latihan Soal Iqro' (fitur game yang sudah ada)"):
+        with st.expander("📖 Latihan Soal Iqro' (fitur Belajar Ngaji yang sudah ada)"):
             label = BELAJAR_LEVEL["Iqro'"][int(level) - 1]
             st.caption(label)
             render_start_sesi("game", "Iqro'", int(level), 20,
-                              label=f"Mulai Game Iqro' Level {level}",
+                              label=f"Mulai Latihan Iqro' Level {level}",
                               key=f"mulai_game_iqro_ngaji_{level}", dengan_catatan=False)
 
     elif mode_terpilih == "Tahsin":
@@ -29172,8 +29549,16 @@ def page_belajar():
                     unsafe_allow_html=True)
         daftar_surah = list(reversed(SURAH_JUZ30))
         opsi = [f"{no} · {nama} ({jumlah} ayat)" for no, nama, jumlah, _ in daftar_surah]
+        # §BE-11: surat Tahsin terakhir dipilih ikut tersimpan per akun.
+        _mau_ts = int(_pref_belajar_carrier().get("tahsin_surah") or 0)
+        _idx_ts = next((_i for _i, _s in enumerate(daftar_surah)
+                        if _int_aman(_s[0], -1) == _mau_ts), None)
+        _opsi_ts = opsi[_idx_ts] if _idx_ts is not None else None
+        if _opsi_ts is not None and st.session_state.get("belajar_ngaji_tahsin_surah") != _opsi_ts:
+            st.session_state["belajar_ngaji_tahsin_surah"] = _opsi_ts
         pilihan = st.selectbox("Pilih surat (An-Nas sampai An-Naba')", opsi,
-                               key="belajar_ngaji_tahsin_surah")
+                               key="belajar_ngaji_tahsin_surah",
+                               on_change=_sinkron_preferensi_belajar)
         nomor = int(pilihan.split("·", 1)[0].strip())
         nama, jumlah, arti = SURAH_INFO[nomor]
         st.markdown(f"**Surah {nama}** · {arti} · {jumlah} ayat")
@@ -29211,14 +29596,14 @@ def page_belajar():
                    label_henti="⏸️ Hentikan Contoh Bacaan", petunjuk=False)
         st.markdown("### 🎙️ Rekam Bacaan Tahsin")
         _setor_inline("Tahsin", f"Surah {nama} · Ayat 1-{jumlah}")
-        with st.expander("🎮 Latihan Soal Tahsin (fitur game yang sudah ada)"):
+        with st.expander("📖 Latihan Soal Tahsin (fitur Belajar Ngaji yang sudah ada)"):
             mode = "Tahsin"
             try:
                 level_tahsin = max(1, min(MAX_LEVEL, int(st.session_state.data.get("progress", {}).get(mode, {}).get("level") or 1)))
             except (TypeError, ValueError):
                 level_tahsin = 1
             render_start_sesi("game", mode, level_tahsin, 20,
-                              label="Mulai Game Tahsin", key="mulai_game_tahsin_ngaji",
+                              label="Mulai Latihan Tahsin", key="mulai_game_tahsin_ngaji",
                               dengan_catatan=False)
 
     else:  # Tahfidz
@@ -29226,14 +29611,28 @@ def page_belajar():
                     unsafe_allow_html=True)
         daftar_surah = list(reversed(SURAH_JUZ30))
         opsi = [f"{no} · {nama} ({jumlah} ayat)" for no, nama, jumlah, _ in daftar_surah]
+        # §BE-11: surat Tahfidz terakhir dipilih ikut tersimpan per akun.
+        _mau_tf = int(_pref_belajar_carrier().get("tahfidz_surah") or 0)
+        _idx_tf = next((_i for _i, _s in enumerate(daftar_surah)
+                        if _int_aman(_s[0], -1) == _mau_tf), None)
+        _opsi_tf = opsi[_idx_tf] if _idx_tf is not None else None
+        if _opsi_tf is not None and st.session_state.get("belajar_ngaji_tahfidz_surah") != _opsi_tf:
+            st.session_state["belajar_ngaji_tahfidz_surah"] = _opsi_tf
         pilihan = st.selectbox("Pilih surat (An-Nas sampai An-Naba')", opsi,
-                               key="belajar_ngaji_tahfidz_surah")
+                               key="belajar_ngaji_tahfidz_surah",
+                               on_change=_sinkron_preferensi_belajar)
         nomor = int(pilihan.split("·", 1)[0].strip())
         nama, jumlah, arti = SURAH_INFO[nomor]
         st.markdown(f"**Surah {nama}** · {arti} · {jumlah} ayat")
 
+        # §BE: "Sembunyikan Ayat" dulu hilang saat refresh; sekarang per surat & akun.
+        _kunci_sembunyi = f"tahfidz_sembunyikan_{nomor}"
+        _mau_sembunyi = bool(_pref_belajar_nilai("sembunyikan_ayat", nomor, False))
+        if st.session_state.get(_kunci_sembunyi) != _mau_sembunyi:
+            st.session_state[_kunci_sembunyi] = _mau_sembunyi
         sembunyikan = st.toggle("🙈 Sembunyikan Ayat", value=False,
-                                key=f"tahfidz_sembunyikan_{nomor}")
+                                key=_kunci_sembunyi,
+                                on_change=_sinkron_preferensi_belajar)
         # Terjemahan tetap tampil sebagai clue, sekalipun teks Arab disembunyikan.
         nama_qori, url_audio = audio_qori("Ausy", nomor)
         st.caption(f"🎙️ Murottal surat oleh {nama_qori}")
@@ -30791,8 +31190,12 @@ def _rekam_bukti_kirim():
 
 def _iqro_setor_ke_buku(level):
     """RONDE AF: memilih halaman setoran ikut memindahkan buku ke halaman itu."""
-    st.session_state["iqro_halaman_%d" % int(level)] = int(
-        st.session_state.get("iqro_setor_hal_%d" % int(level), 1) or 1)
+    _h = int(st.session_state.get("iqro_setor_hal_%d" % int(level), 1) or 1)
+    st.session_state["iqro_halaman_%d" % int(level)] = _h
+    # §BE: posisi buku + halaman setoran disalin ke carrier lalu ditulis ke Supabase.
+    _pref_belajar_tulis("halaman_iqro", level, _h)
+    _pref_belajar_tulis("halaman_setor", level, _h)
+    autosave_supabase()
 
 
 def _setor_inline(kategori, materi):
@@ -32172,9 +32575,9 @@ def page_leaderboard():
 
     if not urut:
         if not pengelola_lb:
-            st.info(T("Belum ada data - Siswa belum main game.",
-                      "No data yet - Student has not played games.",
-                      "لا توجد بيانات بعد - لم يلعب الطالب الألعاب."))
+            st.info(T("Belum ada data - Siswa belum Belajar Ngaji.",
+                      "No data yet - Student has not studied the Qur'an.",
+                      "لا توجد بيانات بعد - لم يدرس الطالب القرآن."))
         else:
             st.info(T("Belum ada siswa yang cocok dengan filter ini.",
                       "No students match this filter.", "لا يوجد طلاب مطابقون لهذه التصفية."))
@@ -34420,11 +34823,11 @@ def page_pengaturan():
                      expanded=_simulasi_lokal_aktif()):
         st.markdown(T(
             "Selama mode simulasi aktif, semua perintah UBAH (autosave, hasil ujian, "
-            "game, progress, rekaman, penilaian, notifikasi, pengaturan, presence) "
+            "latihan, progress, rekaman, penilaian, notifikasi, pengaturan, presence) "
             "ditahan sebelum masuk ke Supabase dan disimpan ke folder lokal "
             f"`{SIMULASI_DIR.name}/`. Operasi baca tetap jalan; data produksi tidak "
             "berubah.",
-            "While simulation is on, every write (autosave, exam results, games, "
+            "While simulation is on, every write (autosave, exam results, practice, "
             "progress, recordings, grading, notifications, settings, presence) is "
             f"blocked before it reaches Supabase and stored locally in `{SIMULASI_DIR.name}/`. "
             "Reads still work and production data stays untouched.",
@@ -34686,8 +35089,8 @@ def page_pengaturan():
             # RONDE AL (Admin saja): satu baris kecil, 0 teks teknis.
             st.caption(_pesan_perangkat_sementara())
         elif error_simpan:
-            st.error(T("Gagal Tersimpan: ", "Save failed: ", "فشل الحفظ: ")
-                     + str(error_simpan))
+            st.error(T("Gagal Tersimpan - Coba Lagi: ", "Not saved - Try again: ",
+                       "لم يتم الحفظ - حاول مجددًا: ") + str(error_simpan))
         elif st.session_state.get("_autosave_supabase_ok") is True and terakhir_auto:
             st.success(T("✅ Tersimpan Otomatis - ", "✅ Autosaved - ",
                          "✅ محفوظ تلقائيًا - ") + _waktu_tampil(terakhir_auto))
