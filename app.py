@@ -1879,6 +1879,8 @@ BANKS = {
 # ---------------------------------------------------------------------------
 # Halaman & CSS
 # ---------------------------------------------------------------------------
+# RONDE BB: toolbar bawaan Streamlit (Deploy / Rerun / menu 3-titik) dimatikan resmi.
+st.set_option("client.toolbarMode", "viewer")
 st.set_page_config(
     page_title="QORI AI | Dashboard",
     page_icon="📖",
@@ -2941,6 +2943,15 @@ header[data-testid="stHeader"] { display:block !important; background:transparen
   pointer-events:none !important; }
 [data-testid="stToolbarActions"] { display:none !important; }
 [data-testid="stDecoration"] { display:none !important; }
+/* ===== RONDE BB: chrome bawaan Streamlit dimatikan; tombol QORI AI tetap utuh =====
+   # hanya test-id milik Streamlit, bukan st.download_button / st.button / blok data ===== */
+#MainMenu, [data-testid="stMainMenu"], [data-testid="stMainMenuList"],
+[data-testid="stAppDeployButton"], [data-testid="stStatusWidget"], footer {
+  display:none !important; }
+/* Badge "Hosted with Streamlit" milik host menempel di pojok kanan bawah viewport,
+   jadi baris terakhir halaman diberi ruang agar tidak ketutup. */
+body:has([data-testid="stMainBlockContainer"]) [data-testid="stMainBlockContainer"],
+[data-testid="stAppViewContainer"] .block-container { padding-bottom:74px !important; }
 /* Tombol buka menu saat sidebar tertutup (mobile & desktop) */
 [data-testid="stSidebarCollapsedControl"], button[data-testid="collapsedControl"],
 [data-testid="stExpandSidebarButton"] { display:flex !important;

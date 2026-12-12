@@ -10,3 +10,6 @@ gatherUsageStats = false
 
 [server]
 headless = true
+
+[client]
+toolbarMode = "viewer"
