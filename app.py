@@ -571,7 +571,7 @@ def _pesan_riset_terkunci() -> str:
 # ---------------------------------------------------------------------------
 # Presence "Siapa yang Online"
 # Tier 1: registry in-process (st.cache_resource) -> selalu hidup, jadi fitur
-#         tetap jalan walau penyimpanan bersama belum dipasang.
+#         tetap jalan walau Supabase belum terpasang.
 # Tier 2: tabel public.qori_online_users di Supabase -> daftar ini terbaca
 #         LINTAS perangkat/instance (localhost dan streamlit.app sekaligus).
 # Fungsi publik sesuai permintaan: update_online() dan get_online_users().
@@ -932,9 +932,10 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
             + f'<div class="online-meta">{baris_dua}</div></div></div>',
             unsafe_allow_html=True,
         )
-    # RONDE S: kehadiran tidak lagi ikut arsip simulasi, jadi caption ini tidak
-    # lagi menyebut mode simulasi untuk daftar online — yang disintesis lokal
-    # sekarang hanya data pekerjaan siswa (nilai, rekaman, pengaturan).
+    # RONDE S: kehadiran TIDAK ikut arsip simulasi; yang disintesis lokal
+    # hanya data pekerjaan siswa (nilai, rekaman, pengaturan).
+    # RONDE BR: caption penjelas dihapus dari tampilan (bukan CSS-hide) -
+    # mesin kehadiran tetap jalan persis seperti sebelumnya.
     if not str(st.session_state.get("supabase_session_token") or ""):
         st.caption(T("Sesi ini belum punya token Supabase, jadi kehadirannya baru "
                      "tercatat di server ini saja dan perangkat lain belum melihat "
@@ -946,19 +947,7 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
                      "لم يحصل هذه الجلسة على رمز Supabase بعد، لذا يُسجَّل حضوره في هذا "
                      "الخادم فقط ولا تراك الأجهزة الأخرى. تختفي الجلسة بعد ٥ دقائق من "
                      "عدم النشاط أو عند تسجيل الخروج."))
-    else:
-        st.caption(T("Kehadiran ditulis dan dibaca dari penyimpanan bersama "
-                     "(Supabase), bukan dari arsip SIMULASI LOKAL: semua tab dan "
-                     "perangkat yang login ke proyek ini saling melihat. Sesi hilang "
-                     "otomatis setelah 5 menit tidak aktif atau saat logout.",
-                     "Presence is written to and read from the shared store (Supabase), "
-                     "never the SIMULASI LOKAL archive, so every tab and device signed "
-                     "into this project sees each other. A session drops after 5 minutes "
-                     "of inactivity or on logout.",
-                     "يُكتب الحضور ويُقرأ من التخزين المشترك (Supabase)، لا من أرشيف "
-                     "المحاكاة المحلية، فترى كل تبويب وجهاز مسجَّل الدخول في هذا "
-                     "المشروع بعضهما. تختفي الجلسة بعد ٥ دقائق من عدم النشاط أو عند "
-                     "تسجيل الخروج."))
+
 
 
 MENU_SLUGS = {
