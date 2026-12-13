@@ -1943,6 +1943,1318 @@ def T(id_text, en_text, ar_text):
 st.session_state["T"] = T
 
 
+# --- RONDE BQ: ANGKA ARAB DI LAYAR (mode Arab SAJA, cuma tampilan) ---
+# Yang dihitung, dikirim ke Supabase, disimpan di session_state, dan dibaca
+# kembali dari database TETAP Latin. Konversi terjadi sedetik sebelum teks
+# masuk ke layar, jadi nama siswa, username, kode Seed (FRISCHA-2611-TAHSIN-L1),
+# nama tabel/RPC (public.qori_rekaman_ngaji), domain equran.id, dan transliterasi
+# Latin tidak ikut berubah. Mode Indonesia/Inggris memakai jalur asli: tidak ada
+# satu byte pun yang berbeda di layar mereka.
+import functools as _functools_bq
+import inspect as _inspect_bq
+import streamlit as _st_bq
+from streamlit.delta_generator import DeltaGenerator as _DG_BQ
+
+ANGKA_ARAB = "٠١٢٣٤٥٦٧٨٩"
+_DIGIT_ARAB = str.maketrans("0123456789", ANGKA_ARAB)
+_TOKEN_LATIN_BQ = re.compile(r"[A-Za-z0-9_.@:/+-]+")
+_ORDINAL_BQ = re.compile(r"^ke-(\d+)$")
+_URL_BQ = re.compile(r"(?:https?://|www\.)[^\s<>\"'|)]+")
+_PECAH_HTML_BQ = re.compile(
+    r"<\s*(style|script)\b.*?</\1\s*>|<[^>]*>"
+    r"|&(?:[A-Za-z][A-Za-z0-9]{1,9}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});",
+    re.S | re.I)
+
+
+def _arab_aktif() -> bool:
+    """Mode Arab dibaca dari SESI yang sedang berjalan, bukan dari dict modul yang
+    memasang tambalan. Streamlit membuat dict modul baru per sesi sedangkan
+    DeltaGenerator cuma ditambal sekali seumur proses: tanpa ini bahasa sesi
+    pertama (umumnya Indonesia) diam-diam membeku untuk semua sesi berikutnya."""
+    try:
+        ss = st.session_state
+        if "_arab_bq" in ss:
+            return bool(ss.get("_arab_bq"))
+        mir = ss.get("_tampilan_aktif") or {}
+        b = str(mir.get("bahasa")
+                or (ss.get("pengaturan_tersimpan") or {}).get("bahasa_aplikasi") or "")
+        if b:
+            return "Arab" in b or "العربية" in b
+    except Exception:  # noqa: BLE001
+        pass
+    # Tanpa konteks sesi (AppTest menghitung ulang label widget setelah run —
+    # st.session_state di sana kosong, bukan error — dan thread latar), pakai
+    # sidik bahasa dari eksekusi terakhir.
+    sidik = getattr(_st_bq, "_bq_sidik", None) or {}
+    if "arab" in sidik:
+        return bool(sidik["arab"])
+    return bool(globals().get("BAHASA_ARAB"))
+
+
+def _digit_arab_teks(nilai) -> str:
+    s = str(nilai)
+    if not any("0" <= c <= "9" for c in s) and "%" not in s:
+        return s
+
+    def tukar(m):
+        g = m.group(0)
+        urut = _ORDINAL_BQ.match(g)
+        if urut:
+            # "ke-67" = urutan Indonesia, bukan kode. Bentuk Arabnya "رقم ٦٧";
+            # kalau dipertahankan "ke-" maka layar menampilkan "سورة ke-٦٧".
+            # Seed (FRISCHA-2611-TAHSIN-L1), nama tabel/RPC, dan versi berkas
+            # tetap diproteksi aturan di bawah.
+            return "رقم " + urut.group(1).translate(_DIGIT_ARAB)
+        if any(c.isalpha() for c in g):
+            return g          # FRISCHA-2611, kendar31, qori_rekaman_ngaji, 11.5px
+        return g.translate(_DIGIT_ARAB)
+
+    # Tautan dipinjam dulu: angka dan %20 di dalam URL harus tetap utuh supaya
+    # tautannya masih bisa disalin/dibuka. Penanda tanpa angka, supaya jalur
+    # digit tidak ikut mengubah penandanya sendiri.
+    pinjam = []
+
+    def simpan(m):
+        pinjam.append(m.group())
+        return "\x00"
+
+    s = _URL_BQ.sub(simpan, s)
+    out = _TOKEN_LATIN_BQ.sub(tukar, s).replace("%", "٪")
+    for tautan in pinjam:
+        out = out.replace("\x00", tautan, 1)
+    return out
+
+
+def arab_angka_html(teks):
+    """Digit + persen + kata Indonesia jadi Arab pada FRAGMEN TEKS saja. Tag,
+    atribut (CSS inline seperti width:33%), blok <style>/<script>, dan entitas
+    HTML (&#x27;) dilewati supaya gaya tampilan tidak pernah ikut berubah."""
+    if not isinstance(teks, str) or not _arab_aktif():
+        return teks
+    if (not any("0" <= c <= "9" for c in teks) and "%" not in teks
+            and not _POLA_KATA_BQ.search(teks)):
+        return teks
+    bagian, i = [], 0
+    for m in _PECAH_HTML_BQ.finditer(teks):
+        bagian.append(_digit_arab_teks(_kata_arab(teks[i:m.start()])))
+        bagian.append(m.group())
+        i = m.end()
+    bagian.append(_digit_arab_teks(_kata_arab(teks[i:])))
+    return "".join(bagian)
+
+
+def angka_arab(nilai, kosong: str = "") -> str:
+    """Helper resmi: 38 -> ٣٨ dan "75%" -> "٧٥٪" di mode Arab; apa adanya jika bukan."""
+    if nilai is None or nilai == "":
+        return kosong
+    return arab_angka_html(str(nilai)) if _arab_aktif() else str(nilai)
+
+
+# Nilai yang dikirim ke Supabase tetap Latin (kontrak kolom/CHECK + data lama),
+# tapi yang dibaca user harus Arab. Peta ini HANYA dipakai di titik tampilan.
+PETA_ARAB = {
+    "Naik Halaman": "الانتقال للصفحة التالية",
+    "Ulangi Halaman": "تحديث الصفحة",
+    "Lulus": "ناجح",
+    "Perlu Perbaikan": "يحتاج تحسينًا",
+    "Belum Hafal": "لم يُحفظ بعد",
+    "Hafal": "محفوظ",
+    "Setor Ulang": "إعادة الإرسال",
+    "Terkirim": "مُرسل",
+    "Menunggu Dinilai": "بانتظار التقييم",
+    "Terkirim - Menunggu Dinilai": "مُرسل - بانتظار التقييم",
+    "Sudah Dinilai": "تم التقييم",
+    "Belum Dinilai": "لم يتم التقييم",
+    "Belum Ada": "لا يوجد بعد",
+    "Dari Kuis": "من الاختبار",
+    "Dari Rekaman": "من التسجيل",
+    "Input Guru": "إدخال المعلم",
+    "Input Manual": "إدخال يدوي",
+    "Ujian": "اختبار",
+    "Ujian Asli": "الامتحان الحقيقي",
+    "Mode Latihan": "وضع التدريب",
+    "Latihan": "تدريب",
+    "Santri": "مقيم",
+    "Non Santri": "غير مقيم",
+    "Laki-laki": "ذكر",
+    "Perempuan": "أنثى",
+    "Iqro": "إقرأ",
+    "Iqro'": "إقرأ",
+    "Iqro' Dasar": "إقرأ أساسي",
+    "Tahsin": "تحسين",
+    "Tahfidz": "تحفيظ",
+    "Kelancaran Huruf": "طلاقة الحروف",
+    "Makhraj": "المخرج",
+    "Tajwid": "التجويد",
+    "Panjang Pendek": "المد والقصر",
+    "Waqof": "الوقف",
+    "Kelancaran Hafalan": "طلاقة الحفظ",
+    "Ayat Berhasil Dihafal": "الآيات المحفوظة",
+    "Jumlah Lupa": "عدد النسيان",
+    "Kelas XI": "الفصل ١١",
+    "Hari ini": "اليوم",
+    "Kemarin": "أمس",
+}
+
+
+def arab_label(nilai):
+    """Terjemah SATU nilai data/kata Indonesia ke Arab (mode Arab saja)."""
+    if not _arab_aktif() or nilai is None:
+        return "" if nilai is None else str(nilai)
+    return PETA_ARAB.get(str(nilai).strip(), str(nilai))
+
+
+# Bulan + nama hari: stempel waktu dibangun dari strftime("%b"/"%A") jadi kata ini
+# datang dari tabel waktu, bukan dari literal yang bisa dibungkus T(). Diganti di
+# jalur tampil SAJA dengan huruf besar di awal, supaya transliterasi Latin
+# ("min sharri", "wannas") dan data tidak ikut tersentuh.
+_BULAN_KATA_BQ = {
+    "Jan": "يناير", "Feb": "فبراير", "Mar": "مارس", "Apr": "أبريل",
+    "Mei": "مايو", "Jun": "يونيو", "Jul": "يوليو",
+    "Agu": "أغسطس", "Ags": "أغسطس", "Aug": "أغسطس", "Sep": "سبتمبر",
+    "Okt": "أكتوبر", "Oct": "أكتوبر", "Nov": "نوفمبر", "Des": "ديسمبر",
+    "Dec": "ديسمبر",
+    "Januari": "يناير", "Februari": "فبراير", "Maret": "مارس",
+    "April": "أبريل", "Juni": "يونيو", "Juli": "يوليو", "Agustus": "أغسطس",
+    "September": "سبتمبر", "Oktober": "أكتوبر", "November": "نوفمبر",
+    "Desember": "ديسمبر",
+}
+_HARI_KATA_BQ = {
+    "Sen": "الاثنين", "Senin": "الاثنين",
+    "Sel": "الثلاثاء", "Selasa": "الثلاثاء",
+    "Rab": "الأربعاء", "Rabu": "الأربعاء",
+    "Kam": "الخميس", "Kamis": "الخميس",
+    "Jum": "الجمعة", "Jumat": "الجمعة", "Jum'at": "الجمعة",
+    "Sab": "السبت", "Sabtu": "السبت",
+    "Min": "الأحد", "Minggu": "الأحد",
+}
+_KATA_LAIN_BQ = {
+    "WIB": "بتوقيت جاكرتا",
+    "Non Santri": "غير مقيم",
+    "Santri": "مقيم",
+    "santri": "مقيم",
+    "Iqro' Dasar": "إقرأ أساسي",
+    "Iqro'": "إقرأ",
+    "Iqro": "إقرأ",
+    "iqro": "إقرأ",
+    "Tahsin": "تحسين",
+    "tahsin": "تحسين",
+    "Tahfidz": "تحفيظ",
+    "tahfidz": "تحفيظ",
+    "Naik Halaman": "الانتقال للصفحة التالية",
+    "Ulangi Halaman": "تحديث الصفحة",
+    "Ujian Asli": "الامتحان الحقيقي",
+    "Mode Latihan": "وضع التدريب",
+    "Dari Kuis": "من الاختبار",
+    "Dari Rekaman": "من التسجيل",
+    "Belum Ada": "لا يوجد بعد",
+    "Sudah Dinilai": "تم التقييم",
+    "Belum Dinilai": "لم يتم التقييم",
+    "dari": "من", "Dari": "من",
+    "Halaman": "الصفحة", "halaman": "الصفحة",
+    "Jilid": "الجزء", "jilid": "الجزء",
+    "Level": "المستوى", "level": "المستوى",
+    "Kelas XI": "الفصل ١١",
+    "Kelas": "الفصل", "kelas": "الفصل",
+    # Nama qori + kota + sifat bacaan: hanya dipakai sebagai teks tampilan,
+    # bukan sebagai kunci audio (audio_qori memakai "Ausy" yang lebih pendek).
+    "Abdurrahman Al Ausy": "عبد الرحمن العوسي",
+    "Mishary Rashid Alafasy": "مشاري راشد العفاسي",
+    "Abdul Basit Abdul Samad": "عبد الباسط عبد الصمد",
+    "Saud Al-Shuraim": "سعود الشريم",
+    "Maher Al-Muaiqly": "ماهر المعيقلي",
+    "Mekkah": "مكة", "Mesir": "مصر", "Kuwait": "الكويت",
+    "Cocok Pemula": "مناسب للمبتدئين",
+    "Cocok Belajar Tajwid": "مناسب لتعلم التجويد",
+    "Imam Masjidil Haram": "إمام المسجد الحرام",
+    "Merdu": "عذب", "Tenang": "هادئ", "Viral": "منتشر", "Tartil": "ترتيل",
+    "ayat": "آيات",
+    # Caption riwayat/teks dibangun dengan f-string, jadi kata tunggalnya yang
+    # dipetakan (angka + nama tabel sudah dijaga jalur lain).
+    "sumber": "المصدر", "Sumber": "المصدر",
+    "ditampilkan": "معروضة",
+    "baca": "قراءة", "Baca": "قراءة",
+    "Hal": "صفحة", "Pilih": "اختر", "pilih": "اختر",
+    "per": "لكل", "Per": "لكل",
+    "Mode": "وضع", "Sembunyikan": "إخفاء", "Tampilkan": "إظهار",
+    "orang": "شخصًا", "siswa": "طالبًا",
+    "sampai": "إلى", "suara": "صوت", "Perkembangan": "تطور",
+    "perkembangan": "تطور",
+}
+_PETA_KATA_BQ = dict(_KATA_LAIN_BQ)
+_PETA_KATA_BQ.update(_HARI_KATA_BQ)
+_PETA_KATA_BQ.update(_BULAN_KATA_BQ)
+# Frasa panjang (kalimat UI + nama menu). Ditempatkan di sini supaya halaman yang
+# literalnya berada di DALAM fungsi yang beku (_rekam_suara_siswa, _setor_inline,
+# page_rekaman_siswa) ikut berbahasa Arab TANPA menyentuh kodenya: yang berubah
+# hanya teks yang naik ke layar, nilai widget dan payload Supabase tetap Latin.
+_FRASA_ARAB_BQ = {
+    # --- nama menu (router tetap memakai kunci Latin) ---
+    "Dashboard": "لوحة المعلومات",
+    "Belajar Ngaji": "تعلم القرآن",
+    "Setor Ngaji": "إرسال التلاوة",
+    "Riwayat Rekaman Belajar Ngaji": "سجل تسجيلات تعلم القرآن",
+    "Riwayat Rekaman": "سجل التسجيلات",
+    "Ujian": "الاختبارات",
+    "Nilai & Hasil": "الدرجات والنتائج",
+    "Leaderboard": "لوحة الصدارة",
+    # "Materi" tidak dipetakan di sini: namanya sudah berbahasa Arab lewat T() di
+    # tombol menu, sedangkan entri kata tunggal dipakai untuk judul kolom tabel.
+    "Al-Qur'an (Juz 30)": "القرآن (الجزء ٣٠)",
+    "AI Assistant": "المساعد الذكي",
+    "Data Siswa": "بيانات الطلاب",
+    "Pendaftaran": "التسجيل",
+    "Kelola Pengelola": "إدارة المشرفين",
+    "Pengaturan": "الإعدادات",
+    # --- kalimat rekaman / setor ---
+    "Setor langsung dari halaman ini, tanpa pindah. Materi tersetor:":
+        "أرسل مباشرة من هذه الصفحة دون انتقال. المادة المُرسلة:",
+    "Buku atau ayat di atas tetap tampil.": "الكتاب أو الآية أعلاه يبقى ظاهرًا.",
+    ("Rekaman setoran dilakukan langsung di bawah materi ini, tanpa pindah "
+     "halaman. Guru menilai di halaman"):
+        "يتم تسجيل الإرسال مباشرة أسفل هذه المادة دون انتقال صفحة. يقوم المعلم "
+        "بالتقييم في صفحة",
+    "Riwayat Rekaman dan nilainya otomatis masuk Nilai":
+        "سجل التسجيلات وتدخل الدرجة تلقائيًا إلى",
+    ("Tekan tombol mikrofon, baca materinya sampai selesai, lalu tekan stop. "
+     "Setelah ada rekamannya, tombol"):
+        "اضغط زر الميكروفون، واقرأ المادة حتى تنتهي، ثم اضغط إيقاف. بعد وجود "
+        "التسجيل، يصبح زر",
+    "” aktif.": "” فعالًا.",
+    "Kirim Setoran ke Admin": "إرسال التلاوة إلى المشرف",
+    "Rekaman kosong. Tekan tombol mikrofon dan rekam lagi.":
+        "التسجيل فارغ. اضغط زر الميكروفون وسجّل مجددًا.",
+    "Rekaman kosong": "التسجيل فارغ",
+    "Pilih Halaman untuk Setoran": "اختر الصفحة للإرسال",
+    "Pilih mode belajar": "اختر وضع التعلم",
+    "Rekam Setoran Hafalan": "تسجيل إرسال الحفظ",
+    "Rekam Bacaan Tahsin": "تسجيل قراءة التحسين",
+    "Rekam bacaan kamu": "سجّل تلاوتك",
+    # --- halaman juz 30 ---
+    "Tahfidz — Setoran Hafalan Juz 30": "تحفيظ — إرسال حفظ الجزء ٣٠",
+    "Tahsin — Surat Juz 30": "تحسين — سور الجزء ٣٠",
+    "Tahfidz — Setoran Hafalan": "تحفيظ — إرسال الحفظ",
+    "Tahsin — Surat": "تحسين — سور",
+    "Tampilkan Transliterasi Latin": "إظهار النقل اللاتيني",
+    "Tampilkan Terjemahan": "إظهار الترجمة",
+    "Sembunyikan Ayat": "إخفاء الآيات",
+    "Tampilkan Ayat": "إظهار الآيات",
+    "Putar Murottal": "تشغيل الترتيل",
+    "Hentikan Murottal": "إيقاف الترتيل",
+    "Play Contoh Bacaan": "تشغيل نموذج القراءة",
+    "Hentikan Contoh Bacaan": "إيقاف نموذج القراءة",
+    "Dengarkan contoh murottal": "استمع إلى نموذج الترتيل",
+    "Murottal surat oleh": "ترتيل السورة بصوت",
+    ("Audio surah ini dikendalikan dari tombol Murottal di atas dan tetap jalan "
+     "walau pindah halaman."):
+        "يتم التحكم في ترتيل هذه السورة من زر الترتيل أعلاه ويظل يعمل عند تغيير الصفحة.",
+    ("Teks ayat belum dapat dimuat. Periksa koneksi internet lalu coba lagi."):
+        "لم يتم تحميل نص الآيات. تحقق من الاتصال بالإنترنت ثم أعد المحاولة.",
+    "Kelas kamu:": "فصلك هو",
+    "Kelas lain terkunci.": "الفصول الأخرى مقفلة.",
+    # --- latihan / ujian ---
+    "Latihan Membaca": "تدريب قراءة",
+    "(fitur Belajar Ngaji yang sudah ada)": "(ميزة تعلم القرآن الموجودة)",
+    "Latihan Soal": "تدريب أسئلة",
+    "Mulai Latihan": "ابدأ التدريب",
+    "Mulai Ujian": "ابدأ الاختبار",
+    "selesai Ujian": "أنهى اختبار",
+    "selesai Materi": "أنهى مادة",
+    "selesai Belajar Ngaji": "أنهى تعلم القرآن",
+    "Ujian Online": "الاختبار الأونلاين",
+    "Latihan": "تدريب",
+    "Berikutnya": "التالي",
+    "Sebelumnya": "السابق",
+    "Halaman berikutnya": "الصفحة التالية",
+    "Halaman sebelumnya": "الصفحة السابقة",
+    "Mulai Latihan Mini - 10 Ronde": "ابدأ التدريب المصغّر - ١٠ جولة",
+    "Ronde": "جولة",
+    # --- riwayat rekaman (admin) ---
+    "Nilai AI & Aksi Guru": "تقييم الذكاء الاصطناعي وإجراء المعلم",
+    "Nilai AI": "تقييم الذكاء الاصطناعي",
+    "Aksi Guru": "إجراء المعلم",
+    "Filter Tanggal": "تصفية التاريخ",
+    "Semua Kelas": "جميع الفصول",
+    "Cari Nama Siswa": "البحث باسم الطالب",
+    "Ketik nama...": "اكتب الاسم...",
+    "Perbarui daftar": "تحديث القائمة",
+    "Status:": "الحالة:",
+    "Dinilai oleh:": "قيّمه:",
+    "Durasi:": "المدة:",
+    "Tanggal:": "التاريخ:",
+    "Sumber:": "المصدر:",
+    "sumber:": "المصدر:",
+    "total": "إجمالي",
+    # judul kolom tabel
+    "Tanggal": "التاريخ",
+    "Status": "الحالة",
+    "Kategori": "الفئة",
+    "Aktivitas": "النشاط",
+    "Predikat": "الوصف",
+    "Sesi": "الجلسة",
+    "Aksi": "الإجراء",
+    "Nama Siswa": "اسم الطالب",
+    "Jumlah Siswa": "عدد الطلاب",
+    "Nama": "الاسم",
+    "nama": "الاسم",
+    "Jumlah": "العدد",
+    "jumlah": "عدد",
+    "Total": "الإجمالي",
+    "Rata-rata": "المتوسط",
+    "rata-rata": "المتوسط",
+    "Keterangan": "ملاحظات",
+    "Catatan": "ملاحظة",
+    "Notifikasi": "إشعارات",
+    # --- nilai, analisis, hall of fame ---
+    "Belum": "لم",
+    "Sudah": "تم",
+    "Aktif": "نشط",
+    "Tidak Aktif": "غير نشط",
+    "Tidak": "غير",
+    "ya": "نعم",
+    "Ya": "نعم",
+    "Pindah": "منتقل",
+    "Semua": "الكل",
+    "siswa": "طالبًا",
+    "Siswa": "طالبًا",
+    "murid": "طالبًا",
+    "Hasil": "النتائج",
+    "Nilai": "الدرجة",
+    "nilai": "الدرجة",
+    "Rekaman": "التسجيل",
+    "rekaman": "تسجيل",
+    "Setoran": "الإرسال",
+    "setoran": "إرسال",
+    "Guru": "المعلم",
+    "Materi": "المادة",
+    "materi": "المادة",
+    "Tanda": "علامة",
+    "Waktu": "الوقت",
+    "waktu": "الوقت",
+    "menit": "دقيقة",
+    "detik": "ثانية",
+    "jam": "ساعة",
+    "Hari": "يوم",
+    "hari": "يوم",
+    "Hari ini": "اليوم",
+    "Kemarin": "أمس",
+    "Musim": "موسم",
+    "musim": "موسم",
+    "Tahun": "السنة",
+    "tahun": "سنة",
+    "Belum Hafal": "لم يُحفظ بعد",
+    "Al-Barokah": "البركة",
+    "MA AL-BAROKAH": "مدرسة البركة",
+    "Juz": "الجزء",
+    "juz": "الجزء",
+    "Surat": "سورة",
+    "surat": "سورة",
+    # --- footer / sumber / pengumuman ---
+    "Islamic Learning Management System": "نظام إدارة التعلم الإسلامي",
+    "Belajar Al-Qur'an dengan lebih interaktif": "تعلم القرآن بشكل أكثر تفاعلًا",
+    "Sumber teks:": "مصدر النص:",
+    "Terjemahan: Kementerian Agama RI":
+        "الترجمة: وزارة الشؤون الدينية لجمهورية إندونيسيا",
+    "Kementerian Agama RI": "وزارة الشؤون الدينية الإندونيسية",
+    "Hapus Foto": "حذف الصورة",
+    # Frasa yang dibangun kata-per-kata tidak selalu cukup: "per Minggu" di grafik
+    # berarti أسبوع (bukan الأحد), dan "Nilai rata-rata" = متوسط الدرجات.
+    "Mode Tes": "وضع الاختبار",
+    "Belajar Buku Iqro'": "دراسة كتاب إقرأ",
+    "Rata-rata per Kategori": "المتوسط حسب الفئة",
+    "Rata-rata per Bulan": "المتوسط حسب الشهر",
+    "Nilai rata-rata": "متوسط الدرجات",
+    "per Minggu": "لكل أسبوع",
+    "Per Minggu": "لكل أسبوع",
+    "Minggu Lalu": "الأسبوع الماضي",
+    "Perkembangan Nilaimu per Minggu": "تطور درجاتك لكل أسبوع",
+    "Perkembangan Nilai Kelas XI per Minggu": "تطور درجات الفصل ١١ لكل أسبوع",
+    "Rekaman suara": "تسجيل صوتي",
+    "Pilih surat (An-Nas sampai An-Naba')": "اختر السورة (من الناس إلى النبأ)",
+    "Sembunyikan Transliterasi Latin": "إخفاء النقل اللاتيني",
+    "Tandai Semua Sudah Dibaca": "تحديد الكل كمقروء",
+    "Kirim Pengumuman": "إرسال الإعلان",
+    "Notifikasi Baru": "إشعار جديد",
+    "Selamat": "تهنئة",
+}
+for _kk, _vv in _FRASA_ARAB_BQ.items():
+    _PETA_KATA_BQ.setdefault(_kk, _vv)
+# PETA_ARAB dipakai untuk label utuh (arab_label); kata tunggalnya juga harus
+# bisa terbaca di tengah kalimat ("Perempuan: 12 orang"), jadi ikut dimasukkan
+# ke peta kata. Kunci non-huruf (angka, tanda) sengaja dilewat.
+for _kk, _vv in PETA_ARAB.items():
+    if " " not in _kk and len(_kk) > 2 and ("a" <= _kk[0].lower() <= "z"):
+        _PETA_KATA_BQ.setdefault(_kk, _vv)
+PETA_ARAB.update({k: v for k, v in _FRASA_ARAB_BQ.items() if " " not in k})
+# Nama surat Juz 30: huruf Latinnya cuma muncul sebagai nama surat, jadi aman
+# dipetakan kata-per-kata. Kunci bernilai "Surah ..." ikut kena di semua halaman.
+NAMA_SURAH_AR = {
+    78: "النبأ", 79: "النازعات", 80: "عبس", 81: "التكوير", 82: "الإنفطار",
+    83: "المطففين", 84: "الإنشقاق", 85: "البروج", 86: "الطارق", 87: "الأعلى",
+    88: "الغاشية", 89: "الفجر", 90: "البلد", 91: "الشمس", 92: "الليل",
+    93: "الضحى", 94: "الشرح", 95: "التين", 96: "العلق", 97: "القدر",
+    98: "البينة", 99: "الزلزلة", 100: "العاديات", 101: "القارعة", 102: "التكاثر",
+    103: "العصر", 104: "الهمزة", 105: "الفيل", 106: "قريش", 107: "الماعون",
+    108: "الكوثر", 109: "الكافرون", 110: "النصر", 111: "المسد", 112: "الإخلاص",
+    113: "الفلق", 114: "الناس",
+}
+# Arti (bahasa Indonesia di SURAH_JUZ30) -> glosa Arab, diniilai dari NOMOR
+# suratnya: "Terbelah" dipakai dua surat berbeda (الإنفطار و الإنشقاق).
+ARTI_SURAH_AR = {
+    78: "الخبر العظيم", 79: "الملائكة النازعة", 80: "عبس وجهه", 81: "التكوير",
+    82: "إنفطار السماء", 83: "المطفّفون", 84: "انشقاق السماء", 85: "منازل النجوم",
+    86: "الذي جاء ليلاً", 87: "الأعلى", 88: "الغاشية", 89: "الفجر", 90: "البلد",
+    91: "الشمس", 92: "الليل", 93: "الضحى", 94: "الشرح", 95: "التين",
+    96: "العلق", 97: "القدر", 98: "البينة", 99: "الزلزلة", 100: "الخيل السارحة",
+    101: "القارعة", 102: "التكاثر", 103: "العصر", 104: "الهمّاز", 105: "الفيل",
+    106: "قريش", 107: "الماعون", 108: "الكوثر", 109: "الكافرون", 110: "النصر",
+    111: "اللهب", 112: "الإخلاص", 113: "الفلق", 114: "الناس",
+}
+for _nomor, _ar in NAMA_SURAH_AR.items():
+    _info = SURAH_INFO.get(_nomor)
+    if _info and _info[0]:
+        _PETA_KATA_BQ.setdefault(_info[0], _ar)
+_PETA_KATA_BQ.update({"Surah": "سورة", "surah": "سورة",
+                      "Murottal": "الترتيل", "murottal": "الترتيل",
+                      "Al-Qur'an": "القرآن"})
+# Frasa di PETA_ARAB (jalur label utuh) ternyata tidak selalu terbaca di tengah
+# kalimat, misalnya tombol "Setor Ulang" dan metrik "Ayat Berhasil Dihafal".
+# Sertukan semuanya ke peta kata; pemetaan panjang-menang sudah dijaga
+# _POLA_KATA_BQ. Nilai yang sudah ada tidak ditimpa.
+for _kk, _vv in PETA_ARAB.items():
+    if " " in _kk:
+        _PETA_KATA_BQ.setdefault(_kk, _vv)
+# Kata/frasa UI yang masih muncul di layar saat pemindaian DOM §BQ. HANYA kata
+# label: kata yang juga hidup di dalam teks materi ("tulis", "metode", "soal",
+# "hafalan", "setor", "ulang") atau di dalam pesan teknis ("valid", "bisa",
+# "jumlah") sengaja tidak dipetakan kata-per-kata supaya kalimat Indonesia tidak
+# berubah jadi Arabic-sepotong. Frasanya tetap utuh.
+_BQ_TAMBAHAN = {
+    "Hapus": "حذف", "hapus": "حذف",
+    "Filter": "تصفية", "filter": "تصفية",
+    "Durasi": "المدة", "durasi": "المدة",
+    "Riwayat": "سجل", "riwayat": "سجل",
+    "Ayat": "آية",
+    "Pengiriman": "الإرسال", "pengiriman": "الإرسال",
+    "Riwayat Pengiriman Saya": "سجل إرسالاتي",
+    "Riwayat Pengiriman": "سجل الإرسال",
+    "Tidak bisa dihapus (sudah dinilai)": "لا يمكن الحذف (تم تقييمها)",
+    "Hapus Rekaman": "حذف التسجيل",
+    "Filter Kelas": "تصفية الفصل",
+    "Durasi rekaman": "مدة التسجيل",
+    "Tambah sebagai Pengelola 2": "إضافة كمسؤول ٢",
+}
+# Tambahan gelombang 2 §BQ: hasil `bocor_literal.py` (literal tampilan yang berada
+# DI LUAR cabang T()) disilangkan dengan korpus render mode Arab. Kunci selalu
+# FRASA utuh (bukan kata umum) supaya kalimat Arab tetap nyambung dan teks
+# Indonesia tidak berubah apa pun — konversi ini cuma hidup saat mode Arab.
+_BQ_TAMBAHAN.update({
+    # Status/kesalahan penyimpanan & Supabase
+    "Gagal Tersimpan:": "فشل الحفظ:",
+    "Supabase tidak tersedia.": "Supabase غير متاح.",
+    "RPC Supabase gagal.": "فشل RPC Supabase.",
+    "Supabase gagal.": "فشل Supabase.",
+    "RPC tidak mengonfirmasi data.": "لم يؤكد RPC البيانات.",
+    ". Autosave dihentikan agar data remote tidak tertimpa.":
+        ". أوقف الحفظ التلقائي كي لا تُستبدل البيانات البعيدة.",
+    "Login Supabase berhasil, tetapi profil/progress gagal dimuat. Coba lagi.":
+        "نجح الدخول إلى Supabase لكن تعذّر تحميل الملف الشخصي أو التقدّم. أعد المحاولة.",
+    "Login Supabase berhasil, tetapi data bersama atau pengaturan/state gagal dimuat. Autosave dihentikan agar data lama tidak tertimpa. Coba lagi.":
+        "نجح الدخول إلى Supabase لكن تعذّر تحميل البيانات المشتركة أو الإعدادات؛ أوقف "
+        "الحفظ التلقائي كي لا تُستبدل البيانات القديمة. أعد المحاولة.",
+    "Peran akun Supabase tidak dikenali.": "دور حساب Supabase غير معروف.",
+    "Data pengumuman/notifikasi Supabase gagal dimuat:": "تعذّر تحميل بيانات الإعلانات أو التنبيهات من Supabase:",
+    "Pengaturan/state Supabase gagal dimuat:": "تعذّر تحميل إعدادات Supabase وحالتها:",
+    "Sesi Supabase belum tersedia.": "جلسة Supabase غير متاحة بعد.",
+    "Login Supabase gagal:": "فشل الدخول إلى Supabase:",
+    "Detail:": "التفصيل:",
+    "Peran ini tidak diizinkan menyimpan hasil.": "هذا الدور غير مخوّل بحفظ النتيجة.",
+    "Peran ini tidak diizinkan menyimpan hasil ujian.": "هذا الدور غير مخوّل بحفظ نتيجة الاختبار.",
+    "Peran ini tidak diizinkan menyimpan hasil latihan.": "هذا الدور غير مخوّل بحفظ نتيجة التدريب.",
+    "Hasil ujian tidak disimpan karena sudah termasuk data yang direset.":
+        "لم تُحفظ نتيجة الاختبار لأنها ضمن البيانات التي أُعيد ضبطها.",
+    "Hasil latihan tidak disimpan karena sudah termasuk data yang direset.":
+        "لم تُحفظ نتيجة التدريب لأنها ضمن البيانات التي أُعيد ضبطها.",
+    "Nilai ujian tidak dikirim karena username pengirim kosong.":
+        "لم تُرسل الدرجة لأن اسم المستخدم المرسل فارغ.",
+    "Hasil ujian sudah tersimpan di Supabase, tetapi autosave QORI gagal:":
+        "حُفظت نتيجة الاختبار في Supabase لكن الحفظ التلقائي لـQORI فشل:",
+    "Hasil latihan sudah tersimpan di Supabase, tetapi autosave QORI gagal:":
+        "حُفظت نتيجة التدريب في Supabase لكن الحفظ التلقائي لـQORI فشل:",
+    "Nilai ujian tersimpan, tetapi Data Siswa gagal diperbarui:":
+        "حُفظت الدرجة لكن تعذّر تحديث بيانات الطلاب:",
+    "Gagal menyimpan metadata Leaderboard ke Supabase:": "فشل حفظ بيانات لوحة المتصدرين في Supabase:",
+    "Metadata Leaderboard gagal atau ditolak Supabase; baseline lama tetap digunakan.":
+        "فشلت بيانات لوحة المتصدرين أو رفضها Supabase؛ ما زال الأساس القديم مستخدمًا.",
+    ". Menggunakan cache sesi.": ". يُستخدم تخزين الجلسة المؤقت.",
+    # Kuis / mini-game
+    "🔄 Coba simpan kembali": "🔄 جرّب الحفظ مجددًا",
+    "✖ Batalkan sesi": "✖ ألغِ الجلسة",
+    "Jawaban benar": "إجابات صحيحة",
+    "✅ Tuntas": "✅ اتقن",
+    "📈 Perlu latihan lagi": "📈 يحتاج مزيد تدريب",
+    "Kirim jawaban": "أرسل الإجابة",
+    "✅ Jawaban benar!": "✅ إجابة صحيحة!",
+    "❌ Belum tepat. Jawaban yang benar:": "❌ ليست صحيحة. الإجابة الصحيحة:",
+    "soal. Hasil otomatis masuk ke Nilai & Hasil.":
+        "أسئلة. تُضاف النتيجة تلقائيًا إلى الدرجات والنتائج.",
+    "soal. Hijau = terjawab, kuning = ragu-ragu, abu-abu = belum.":
+        "أسئلة. أخضر = مُجاب، أصفر = متردد، رمادي = لم يُجب.",
+    "soal. Mode coba Pengelola: nilai tidak dimasukkan ke peringkat.":
+        "أسئلة. وضع تجربة المشرف: لا تُدرج الدرجة في الترتيب.",
+    "Mode permainan": "وضع اللعبة",
+    "Belum ada notifikasi.": "لا توجد تنبيهات بعد.",
+    "📢 Buat Pengumuman": "📢 أنشئ إعلانًا",
+    "Isi pengumuman": "نص الإعلان",
+    "Kirim Pengumuman": "أرسل الإعلان",
+    "Isi pengumuman tidak boleh kosong.": "نص الإعلان لا يجوز أن يكون فارغًا.",
+    "Belum ada foto profil. Silakan upload foto JPG/PNG.":
+        "لا توجد صورة شخصية. الرجاء رفع صورة JPG/PNG.",
+    "🎙️ Murottal surat oleh": "🎙️ ترتيل السورة بصوت",
+    "### 🎙️ Rekam Setoran Hafalan": "### 🎙️ سجّل إرسال الحفظ",
+    "▶️ Dengarkan contoh murottal": "▶️ استمع إلى نموذج الترتيل",
+    "⬅️ Sebelumnya": "⬅️ السابق",
+    "Berikutnya ➡️": "التالي ➡️",
+    "🎯 Tangkap huruf:": "🎯 أمسك الحرف:",
+    "Periksa Susunan": "تحقّق من الترتيب",
+    "Belum ada potongan. Klik potongan di atas untuk menyusun.":
+        "لا توجد مقاطع بعد. اضغط مقطعًا أعلاه لإعادة الترتيب.",
+    "Lanjut Ronde Berikutnya": "إلى الجولة التالية",
+    "Pasangan:": "الزوج:",
+    "🔄 Main Lagi / Acak Kartu": "🔄 العب مجددًا / اخلط البطاقات",
+    "▶ Mulai Latihan Mini - 10 Ronde": "▶ ابدأ تدريبًا مصغّرًا - ١٠ جولات",
+    "🎉 Selamat! Kamu Menang!": "🎉 مبروك! لقد فزت!",
+    "Permainan selesai! Skor akhir": "انتهت اللعبة! النتيجة النهائية",
+    "Nyawa habis — jangan menyerah, ayo coba lagi!":
+        "نفدت الأرواح — لا تستسلم، هيا أعد المحاولة!",
+    "⏱️ Sesi memory  ·  ⭐ Skor": "⏱️ جلسة الذاكرة  ·  ⭐ النتيجة",
+    "·  ❤️ Nyawa": "·  ❤️ الأرواح",
+    "·  ⭐ Skor": "·  ⭐ النتيجة",
+    "Ronde": "الجولة",
+    # Perekam & setoran (butir spesifikasi user)
+    "📤 Kirim Setoran ke Admin": "📤 إرسال التلاوة إلى المشرف",
+    "Tekan tombol mikrofon, baca materinya sampai selesai, lalu tekan stop. Setelah ada rekamannya, tombol “Kirim Setoran ke Admin” aktif.":
+        "اضغط زر الميكروفون واقرأ المادة حتى النهاية ثم اضغط إيقاف. بعد وجود تسجيل "
+        "ينشط زر «إرسال التلاوة إلى المشرف».",
+    "Rekaman kosong. Tekan tombol mikrofon dan rekam lagi.":
+        "التسجيل فارغ. اضغط زر الميكروفون وسجّل من جديد.",
+    "Rekaman yang sama sudah pernah dikirim untuk materi ini. Rekam ulang kalau mau mengirim lagi.":
+        "هذا التسجيل نفسه أُرسل لهذه المادة سابقًا. سجّل من جديد إن أردت الإرسال مرة أخرى.",
+    "Setoran dengan rekaman yang sama sudah dikirim. Rekam ulang kalau mau mengirim lagi.":
+        "إرسال بنفس التسجيل سبق إرساله. سجّل من جديد إن أردت الإرسال.",
+    "Rekaman BELUM masuk": "التسجيل لم يصل بعد",
+    "⚠️ Rekaman terkirim, tetapi": "⚠️ أُرسل التسجيل لكن",
+    "Status: Terkirim - Menunggu Dinilai.": "الحالة: أُرسل - بانتظار التقييم.",
+    "✅ Rekaman sudah masuk": "✅ وصل التسجيل",
+    "Mau setor apa?": "ماذا تريد أن ترسل؟",
+    "Materi dipilih: **": "المادة المختارة: **",
+    "** · Kategori: **": "** · الفئة: **",
+    "Daftar ini kosong karena": "هذه القائمة فارغة لأن",
+    "🔄 Perbarui daftar": "🔄 حدّث القائمة",
+    "tanpa logout.": "دون الخروج.",
+    "Ambil ulang isi": "أعد تحميل المحتوى",
+    "Belum ada setoran. Rekaman pertamamu akan muncul di sini.":
+        "لا توجد إرسالات بعد. سيظهر أول تسجيل هنا.",
+    "👤 Dinilai oleh:": "👤 قيّمها:",
+    "📝 **Catatan Guru:**": "📝 **ملاحظات المعلم:**",
+    "⚠️ Penilaian '": "⚠️ التقييم '",
+    "' tersimpan, tetapi": "' محفوظة، لكن",
+    "✅ Penilaian '": "✅ التقييم '",
+    "' tersimpan di": "' محفوظة في",
+    "Belum ada setoran di": "لا توجد إرسالات في",
+    "🔔 Ingatkan Siswa": "🔔 ذكّر الطالب",
+    "Audio tidak tersedia.": "الصوت غير متاح.",
+    "✍️ Nilai AI & Aksi Guru": "✍️ تقييم الذكاء وإجراء المعلم",
+    "Catatan Guru (tulis letak salahnya, misal: makhraj huruf 'ain keliru)":
+        "ملاحظات المعلم (اكتب موضع الخطأ، مثل: مخرج حرف العين خاطئ)",
+    "Penilaian BELUM masuk": "التقييم لم يصل بعد",
+    "tidak ada keterangan.": "لا يوجد توضيح.",
+    "📝 **Catatan Guru terakhir:**": "📝 **آخر ملاحظات المعلم:**",
+    "Nilai AI →": "تقييم الذكاء →",
+    "Buka Setor Ngaji": "افتح إرسال التلاوة",
+    ", penilaian lewat": "، والتقييم عبر",
+    # KUNCI TANPA TITIK DI DEPAN: teks layar aslinya "...qori_rekaman_nilai. Tidak
+    # ada arsip..." — dengan ". " di awal, lookbehind (?<![A-Za-z0-9_']) gagal
+    # karena karakter sebelum titik itu huruf, jadi kunci ini mati sampai §BQ6.
+    "Tidak ada arsip lokal sebagai cadangan: kalau Supabase gagal, setoran dianggap GAGAL dan muncul pesan merah.":
+        "لا يوجد أرشيف محلي كبديل: إذا فشل Supabase يُعتبر الإرسال فاشلًا وتظهر رسالة حمراء.",
+    "tersimpan di arsip lokal (SIMULASI LOKAL).": "محفوظة في الأرشيف المحلي (محاكاة محلية).",
+    "terpasang di Supabase.": "مثبّتة في Supabase.",
+    "Biasa": "عادي",
+    "Semua": "الكل",
+    "Teks surah belum tersedia offline dan koneksi internet tidak aktif. Coba muat ulang.":
+        "نص السورة غير متاح دون اتصال ولا يعمل الإنترنت. أعد المحاولة.",
+    ". Terjemahan: Kementerian Agama RI.": ". الترجمة: وزارة الشؤون الدينية.",
+})
+for _kk, _vv in _BQ_TAMBAHAN.items():
+    _PETA_KATA_BQ.setdefault(_kk, _vv)
+    PETA_ARAB.setdefault(_kk, _vv)
+
+
+def _surah_kartu(nomor, nama, arti, jumlah) -> str:
+    """Baris judul surat. Mode Indonesia/Inggris: persis seperti sebelumnya."""
+    if _arab_aktif():
+        return "**سورة %s** · %s · %s آيات" % (
+            NAMA_SURAH_AR.get(nomor, nama), ARTI_SURAH_AR.get(nomor, arti),
+            angka_arab(jumlah))
+    return f"**Surah {nama}** · {arti} · {jumlah} ayat"
+
+# Gelombang 3 §BQ: label/opsi pendek yang terbukti tampil di layar mode Arab
+# (sweep + korpus render). Opsi radio/selectbox aman: format_func Arab-only
+# (§BQ) hanya mengganti tulisan, nilai yang dibaca logika tetap Latin. Blok ini
+# WAJIB di atas _POLA_KATA_BQ: regex-nya dikompilasi dari peta kata di baris
+# berikutnya, jadi kunci yang ditambah setelahnya tidak akan pernah cocok.
+_BQ_TAMBAHAN.update({
+    "Pengelola": "مشرف",
+    "Terang": "فاتح", "Gelap": "داكن",
+    "Kecil": "صغير", "Sedang": "متوسط", "Besar": "كبير", "Sangat Besar": "كبير جدًا",
+    "Lambat (0.75x)": "بطيء (٠٫٧٥×)", "Normal (1x)": "عادي (١×)",
+    "Cepat (1.25x)": "سريع (١٫٢٥×)",
+    "Rekaman Ngaji": "تلاوة مسجّلة",
+    "- Al-Fatihah": "- الفاتحة",
+    "Al-Qur'an": "القرآن الكريم",
+    # Label tingkat/status/profil yang korpus render bukti masih Latin.
+    "Pemula": "مبتدئ", "Menengah": "متوسط", "Lanjutan": "متقدم",
+    "Remedial": "تعزيز", "Lulus": "ناجح", "REMEDIAL": "تعزيز", "LULUS": "ناجح",
+    "✅ LULUS": "✅ ناجح", "📈 REMEDIAL": "📈 تعزيز",
+    "👤 Foto Profil": "👤 الصورة الشخصية",
+    "Upload Foto Profil (JPG/PNG)": "رفع صورة شخصية (JPG/PNG)",
+    "💾 Ganti Foto": "💾 غيّر الصورة",
+    "Halaman ini khusus Pengelola. Siswa dapat membuka halaman Setor Ngaji.":
+        "هذه الصفحة للمشرف فقط، ويمكن للطلاب فتح صفحة إرسال التلاوة.",
+    "Buka Riwayat Rekaman": "افتح سجل التسجيلات",
+    "Gagal memuat metadata Leaderboard dari Supabase:":
+        "تعذّر تحميل بيانات لوحة المتصدرين من Supabase:",
+    "Format:": "صيغة:", "maks": "بحد أقصى",
+    # Gelombang 5 §BQ: sisa TAMPIL>0 dari auditor grep (bukan karangan).
+    "Pengelola harus mengaktifkan Mode Tes sebelum menyimpan hasil ujian.":
+        "يجب على المشرف تفعيل وضع الاختبار قبل حفظ نتيجة الاختبار.",
+    "Pengelola harus mengaktifkan Mode Tes sebelum menyimpan hasil latihan.":
+        "يجب على المشرف تفعيل وضع الاختبار قبل حفظ نتيجة التدريب.",
+    "Username Pengelola tidak tersedia untuk menyimpan Mode Tes.":
+        "اسم مستخدم المشرف غير متاح لحفظ وضع الاختبار.",
+    "Poin per jawaban benar: +10 (mudah), +15 (sedang), +20 (sulit)":
+        "نقاط الإجابة الصحيحة: +10 (سهل)، +15 (متوسط)، +20 (صعب)",
+    "3 nyawa · Hasil hanya disimpan jika Mode Tes aktif.":
+        "٣ أرواح · لا تُحفظ النتيجة إلا إذا كان وضع الاختبار مفعّلًا.",
+    "Belum ada data": "لا توجد بيانات",
+    "Rekaman suara": "تسجيل صوتي",
+    "📢 Assalamu'alaikum anak-anak! Ayo segera setor rekaman ngaji di":
+        "📢 السلام عليكم أطفال! هيا أرسلوا تلاواتكم من",
+    "halaman 🎙️ Setor Ngaji: pilih Iqro' / Tahsin / Tahfidz, pilih materi, rekam bacaanmu, lalu tekan tombol “Kirim Setoran ke Admin”. Terima kasih 🙏":
+        "صفحة 🎙️ إرسال التلاوة: اختر إقرأ أو تحسين أو حفظ، ثم اختر المادة وسجّل "
+        "قراءتك واضغط «إرسال التلاوة إلى المشرف». شكرًا 🙏",
+    # Gelombang 6 §BQ: semua kunci di bawah diambil dari korpus render mode Arab
+    # (bukan daftar karangan) dan sudah dicek ada sebagai literal di app.py, jadi
+    # tidak ada kunci mati. Dua kelompok: kalimat UI yang masih separuh Indonesia,
+    # dan teks materi tajwid/hafalan yang memang tercetak di layar.
+    "Halaman ini khusus siswa. Guru dapat membuka halaman Riwayat Rekaman.":
+        "هذه الصفحة للطلاب فقط، ويمكن للمعلم فتح صفحة سجل التسجيلات.",
+    "Kelola dan nilai semua setoran rekaman siswa di halaman":
+        "أدر وقيّم جميع إيداعات تلاوات الطلاب من صفحة",
+    "Seed / Kode Sesi membuktikan setiap siswa mendapat":
+        "Seed / رمز الجلسة يثبت أن كل طالب يحصل",
+    "paket soal yang diacak berbeda": "على حزمة أسئلة مُخلطة مختلفة",
+    "Seed / Kode Sesi": "Seed / رمز الجلسة",
+    "Satu sumber untuk semua akun": "مصدر واحد لكل الحسابات",
+    "Mau setor apa?": "ماذا تريد أن تسمّع؟",
+    "dengarkan, beri nilai AI, dan tentukan aksi per kategori":
+        "استمع، وأعطِ تقييم الذكاء الاصطناعي، وحدّد الإجراء لكل فئة",
+    "belum dinilai": "لم يُقيَّم بعد",
+    "RPC mengembalikan 0 materi yang valid": "أرجع RPC ٠ مادة صالحة",
+    "RPC mengembalikan 0 soal yang valid": "أرجع RPC ٠ سؤالًا صالحًا",
+    "OPENAI_API_KEY yang valid pada file .env":
+        "مفتاح OPENAI_API_KEY صالح في ملف .env",
+    # Nama topik + surah (daftar seed yang tampil sebagai label/kategori).
+    "Makhraj huruf": "مخارج الحروف",
+    "Makhraj": "المخرج",
+    "Nun Sukun": "النون الساكنة", "Mim Sukun": "الميم الساكنة",
+    "Qalqalah": "القلقلة", "Waqaf": "الوقف", "Mad": "المد",
+    "Harakat (fathah/kasrah/dhammah)": "الحركات (الفتحة والكسرة والضمة)",
+    "Mad (panjang-pendek)": "المد (طويل وقصير)",
+    "Kelancaran hafalan": "طلاقة الحفظ",
+    "Qalqalah & tajwid": "القلقلة وأحكام التجويد",
+    "Dasar": "أساسي",
+    "Al-Fatihah": "الفاتحة", "An-Nas": "الناس", "Al-Falaq": "الفلق",
+    "Al-Ikhlas": "الإخلاص", "Al-Mulk": "الملك",
+    # Iqro' 1-6: judul, deskripsi, dan tips.
+    "Iqro'": "إقرأ",
+    "Mengenal Huruf Hijaiyah": "التعرف على الحروف الهجائية",
+    "Mengenal 29 huruf hijaiyah beserta bentuk tunggalnya, mulai dari alif hingga ya.":
+        "التعرف على ٢٩ حرفًا هجائيًا بأشكالها المفردة، من الألف إلى الياء.",
+    "Huruf bersambung (di awal, tengah, dan akhir kata) serta bacaan mad sederhana.":
+        "الحروف المتصلة (في أول الكلمة ووسطها وآخرها) وأحكام المد البسيطة.",
+    "Makharijul huruf: rongga mulut, bibir, lidah, tenggorokan, dan rongga hidung.":
+        "مخارج الحروف: تجويف الفم، والشفتان، واللسان، والحلق، وتجويف الأنف.",
+    "Latihan 10 menit setiap hari, jangan terburu-buru":
+        "تدرّب ١٠ دقائق كل يوم ولا تستعجل",
+    "Huruf dengan harokat atas (a)": "الحروف بحركة الفتح (a)",
+    "Harakat bawah (i) dan depan (u)": "الحركات الكسر (i) والضم (u)",
+    "Tanwin & Mad": "التنوين والمد",
+    "Nun Sukun & Qalqalah": "النون الساكنة والقلقلة",
+    "Kasrah & Dhommah": "الكسرة والضمة",
+    "Huruf Berharakat Fathah": "الحروف المفتوحة",
+    "Cara Membaca Al-Qur'an": "كيفية قراءة القرآن",
+    "Mengenal huruf Alif sampai Ya, bentuk tunggal":
+        "التعرف على الحروف من الألف إلى الياء مفردة",
+    "Latihan mengenal huruf hijaiyah, harakat, dan membaca bertahap tingkat Iqro' 1–6.":
+        "تمرين على الحروف الهجائية والحركات والقراءة المتدرجة على مستويات إقرأ ١–٦.",
+    # Tajwid 1-6.
+    "Makhraj Huruf Lengkap": "مخارج الحروف كاملة",
+    "Makhraj Halq (Tenggorokan)": "مخرج الحلق",
+    "Tenggorokan atas, tengah, bawah": "أعلى الحلق ووسطه وأسفله",
+    "Gambar makhraj di bawah sangat membantu": "رسم المخارج بالأسفل يساعد كثيرًا",
+    "Idzhar, Idgham, Iqlab, Ikhfa": "الإظهار والإدغام والإقلاب والإخفاء",
+    "Hukum Nun Sukun & Tanwin": "أحكام النون الساكنة والتنوين",
+    "Idgham bila ghunnah": "إدغام بغنة",
+    "Hafalkan huruf Idgham: ي ر م ل و ن": "احفظ حروف الإدغام: ي ر م ل و ن",
+    "Dengung dari hidung 2 harokat": "غنّة من الأنف مقدار حركتين",
+    "Dengung dari hidung untuk tanwin": "غنّة من الأنف في التنوين",
+    "Bacaan panjang 2, 4, 6 harokat": "المد مقدار حركتين أو أربع أو ست حركات",
+    "Mad Thabi'i & Mad Wajib": "المد الطبيعي والمد الواجب",
+    "Mad Thabi'i 2 harokat": "المد الطبيعي حركتان",
+    "Mad Thabi'i": "المد الطبيعي",
+    "Suara panjang dari rongga mulut": "صوت ممدود من تجويف الفم",
+    "Jangan kurang dari 2 harokat": "لا يقل عن حركتين",
+    "Qalqalah Sughra & Kubra": "القلقلة الصغرى والكبرى",
+    "Huruf memantul": "الحروف المقلقلة",
+    "Qalqalah = pantulan": "القلقلة = ارتداد",
+    "Pangkal lidah memantul": "أصل اللسان يرتد",
+    "Kubra saat waqaf lebih kuat": "الكبرى عند الوقف تكون أقوى",
+    "Hukum Mim Sukun": "أحكام الميم الساكنة",
+    "Ikhfa Syafawi, Idgham Mimi, Idzhar Syafawi":
+        "إخفاء شفوي، إدغام مثلي، إظهار شفوي",
+    "Idzhar Syafawi": "الإظهار الشفوي",
+    "Bibir rapat + dengung": "إطباق الشفتين مع الغنّة",
+    "Bedakan mim sukun dan nun sukun": "فرّق بين الميم الساكنة والنون الساكنة",
+    "Waqaf & Ibtida'": "الوقف والابتداء",
+    "وقف - Waqaf": "الوقف",
+    "Waqaf = Berhenti": "الوقف = التوقف",
+    "Berhenti di tempat yang benar": "التوقف في الموضع الصحيح",
+    "Cara berhenti dan memulai bacaan yang benar": "طريقة الوقف والابتداء الصحيحين",
+    "Tanda waqaf: م - لا - ج - صلى": "علامات الوقف: م - لا - ج - صلى",
+    "Ambil nafas dulu sebelum lanjut": "خذ نفسًا قبل المتابعة",
+    "Sughra": "الصغرى", "Kubra": "الكبرى", "Halq": "الحلق",
+    # Tahfidz 1-6.
+    "Target hafalan 1 minggu": "هدف الحفظ في أسبوع",
+    "Ulangi 20x per ayat": "كرر ٢٠ مرة لكل آية",
+    "Hafal 1 ayat, baru lanjut ayat berikutnya": "احفظ آية واحدة ثم انتقل إلى التي تليها",
+    "Hafalan surah ke-67, keutamaan penjaga dari azab kubur":
+        "حفظ سورة ٦٧ وفضل الحفظ من عذاب القبر",
+    "Katakanlah: Aku berlindung kepada Tuhan manusia": "قُلْ أَعُوذُ بِرَبِّ النَّاسِ",
+    "Maha Suci Allah yang di tangan-Nya segala kerajaan":
+        "تَبَارَكَ الَّذِي بِيَدِهِ الْمُلْكُ",
+    "Murojaah setiap pagi 10 menit": "المراجعة كل صباح ١٠ دقائق",
+    "Murojaah": "المراجعة",
+    "Mengulang hafalan lama": "تكرار الحفظ القديم",
+    "Agar hafalan tidak hilang": "كي لا يضيع الحفظ",
+    "Hafalan baru tanpa murojaah = hilang dalam 7 hari":
+        "الحفظ الجديد بلا مراجعة يضيع في ٧ أيام",
+    "Ulangi + Tulis": "التكرار والكتابة",
+    "Cara Menjaga Hafalan": "طريقة الحفاظ على الحفظ",
+    "Cara cepat menghafal: Baca 10x, tutup, tulis, setoran":
+        "طريقة سريعة للحفظ: اقرأ ١٠ مرات، أغلق، اكتب، وسمّع",
+    "Ulangi sampai nempel": "كرر حتى يحكم الحفظ",
+    "1 ayat = 10x baca + 3x tutup": "آية واحدة = ١٠ قراءات + ٣ مرات إغلاق",
+    "Metode Tikrar": "أسلوب التكرار",
+    "Tikrar = Pengulangan": "التكرار = الإعادة",
+    "Jadwal: Baru 30 menit, Lama 60 menit": "الجدول: جديد ٣٠ دقيقة، قديم ٦٠ دقيقة",
+    "Setoran ke teman / guru": "التسميع للزملاء أو المعلم",
+    "Gunakan 1 mushaf yang sama": "استخدم مصحفًا واحدًا ثابتًا",
+    "Jangan ganti-ganti mushaf": "لا تُبدّل المصاحف",
+    "Pengulangan": "التكرار",
+    # Kata umum yang korpus masih temukan berdiri sendiri.
+    "harokat": "الحركات",
+    "huruf hijaiyah": "الحروف الهجائية",
+    "bentuk tunggal": "الشكل المفرد",
+    "tutup": "أغلق", "tulis": "اكتب", "Ulangi": "كرر",
+    "setiap": "كل", "minggu": "أسبوع",
+    "hafalan": "الحفظ", "Hafalan": "الحفظ",
+    "hidung": "الأنف", "bawah": "الأسفل", "tengah": "الوسط",
+    "pantulan": "الارتداد", "huruf": "حرف", "berikutnya": "التالية",
+    # Gelombang 7 §BQ: judul halaman + kalimat pembuka Setor Ngaji, label kelas,
+    # dan kata yang korpus temukan berdiri sendiri.
+    "Setor Rekaman Ngaji": "إرسال التلاوة المسجّلة",
+    "Pilih kategori setoran, pilih materi, rekam bacaanmu, lalu kirim ke guru.":
+        "اختر فئة الإيداع، ثم اختر المادة، وسجّل قراءتك، وأرسلها إلى المعلم.",
+    "Riwayat Setoran Saya": "سجل إيداعاتي",
+    "Kelas XI": "الفصل ١١",
+    "kategori": "فئة",
+    "sudah dinilai": "تم تقييمه",
+})
+for _kk, _vv in _BQ_TAMBAHAN.items():
+    _PETA_KATA_BQ.setdefault(_kk, _vv)
+    PETA_ARAB.setdefault(_kk, _vv)
+
+# Urutan alternatif: frasa panjang menang sebelum kata pendeknya sempat kena.
+# Garis batas ikut mengecualikan "_" dan angka: tanpa itu "rekaman" di dalam
+# nama tabel/RPC (public.qori_rekaman_ngaji) ikut terbawa ke layar.
+_POLA_KATA_BQ = re.compile(
+    r"(?<![A-Za-z0-9_'])(" + "|".join(
+        re.escape(k) for k in sorted(_PETA_KATA_BQ, key=len, reverse=True)) + r")"
+    r"(?![A-Za-z0-9_'])")
+
+
+# Bahasa Arab mendahului bilangan: "Siswa 20" -> "٢٠ طالبًا", bukan "طالبًا ٢٠".
+# Dijalankan SEBELUM peta kata supaya angkanya masih Latin dan ikut jalur digit.
+_BALIK_BQ = [
+    (re.compile(r"\bsiswa\s+(\d+)\b", re.I), r"\1 طالبًا"),
+    (re.compile(r"\btotal\s+(\d+)\b", re.I), r"إجمالي \1"),
+    # "10x membaca" ditulis dengan huruf x sebagai tanda kali: x -> × supaya
+    # angkanya bukan lagi bagian token Latin dan ikut jalur digit. Batasnya
+    # sengaja selektif supaya URL/kode (…?x=, 12x=) tidak ikut patah.
+    (re.compile(r"(?<![0-9A-Za-z_@:/+-])(\d+(?:\.\d+)?)\s*x"
+                r"(?![0-9A-Za-z_.@:/+-])"), r"\1 ×"),
+]
+
+
+_LEWAT_BQ = "\x02"
+
+
+def _bq_biarkan(teks) -> str:
+    """Tandai teks DATA supaya kamus §BQ tidak memotongnya jadi campuran.
+
+    Dipakai untuk terjemahan arti ayat: kalau dibiarkan, "hari Kebangkitan"
+    tampil sebagai "يوم Kebangkitan" — bukan Indonesia, bukan Arab. Angka di
+    dalamnya tetap ikut §BQ karena penggantian digit jalan setelah ini.
+    Tanpa penjaga mode, karakter penanda lolos ke layar mode Indonesia/Inggris
+    karena _kata_arab() tidak pernah dipanggil di sana.
+    """
+    if not _arab_aktif():
+        return str(teks)
+    return _LEWAT_BQ + str(teks).replace(_LEWAT_BQ, "") + _LEWAT_BQ
+
+
+def _kata_arab(s: str) -> str:
+    if _LEWAT_BQ in s:
+        return "".join(b if i % 2 else _kata_arab(b)
+                       for i, b in enumerate(s.split(_LEWAT_BQ)))
+    if not any(("a" <= c <= "z") or ("A" <= c <= "Z") for c in s):
+        return s
+    for _pol, _gan in _BALIK_BQ:
+        s = _pol.sub(_gan, s)
+    out = _POLA_KATA_BQ.sub(lambda m: _PETA_KATA_BQ[m.group(1)], s)
+    # "13 Desember 2026, 10:42" -> koma berganti spasi = koma Arab. "90,70"
+    # (angka berdempetan) sengaja TIDAK disentuh supaya pemisah nilai utuh.
+    if ", " in out:
+        out = out.replace(", ", "، ")
+    return out
+
+
+# Grafik: teks sumbu ditulis Vega dari ANGKA data, jadi tidak bisa diubah lewat
+# jalur teks. Dua tambalan kecil cukup: (1) nama indeks/kolom + nilai kategori
+# dibahasa-arabkan SEBELUM masuk pembuat chart, (2) labelExpr dipasang di config
+# axis lewat _altair_chart yang dipakai ketiga st.*_chart. Nilai numeriknya tetap
+# angka asli, jadi sumbu, skala, dan tooltip tidak berubah bentuk.
+def _bq_label_expr() -> str:
+    e = "datum.label"
+    for i, arab in enumerate("٠١٢٣٤٥٦٧٨٩"):
+        e = "replace(%s,'%d','%s')" % (e, i, arab)
+    return e
+
+
+_BQ_LABEL_EXPR = _bq_label_expr()
+# "Minggu" di peta hari = الأحد (Ahad), tapi sumbu grafik tren = hitungan minggu.
+_BQ_NAMA_GRAFIK = {"Minggu": "الأسبوع"}
+
+
+def _bq_nama_kolom(nama) -> str:
+    s = str(nama)
+    return _BQ_NAMA_GRAFIK.get(s) or arab_angka_html(s)
+
+
+def _bq_chart_data(data):
+    """Salinan ber-Arab untuk st.line_chart / st.bar_chart / st.area_chart.
+    Hanya nama kolom/indeks + nilai string yang diganti; angka dibiarkan angka
+    supaya sumbunya tetap numerik (angkanya ikut labelExpr)."""
+    try:
+        if not _arab_aktif() or data is None:
+            return data
+        import pandas as _pd
+        if isinstance(data, _pd.Series):
+            out = data.copy()
+            vals = [arab_angka_html(v) if isinstance(v, str) else v for v in out.index]
+            out.index = _pd.Index(vals, name=(_bq_nama_kolom(out.index.name)
+                                              if out.index.name is not None else None))
+            if isinstance(out.name, str):
+                out.name = _bq_nama_kolom(out.name)
+            return out
+        if isinstance(data, _pd.DataFrame):
+            out = data.copy()
+            try:
+                vals = [arab_angka_html(v) if isinstance(v, str) else v for v in out.index]
+                out.index = _pd.Index(vals, name=(_bq_nama_kolom(out.index.name)
+                                                  if out.index.name is not None else None))
+            except Exception:  # noqa: BLE001 - MultiIndex dsb. biarkan apa adanya
+                pass
+            judul = [_bq_nama_kolom(c) for c in out.columns]
+            if len(set(judul)) == len(judul):
+                out.columns = judul
+            for c in out.columns:
+                try:
+                    out[c] = out[c].map(
+                        lambda v: arab_angka_html(v) if isinstance(v, str) else v)
+                except Exception:  # noqa: BLE001
+                    pass
+            return out
+        return data
+    except Exception:  # noqa: BLE001 - jangan pernah menggagalkan halaman
+        return data
+
+
+def _bq_alt_arab(chart):
+    try:
+        if not _arab_aktif() or chart is None:
+            return chart
+        return chart.configure_axis(labelExpr=_BQ_LABEL_EXPR)
+    except Exception:  # noqa: BLE001 - chart asing: biarkan seperti adanya
+        return chart
+
+
+_BQ_SPEC = {
+    "dataframe": {"df": True},
+    "line_chart": {"chart": True, "kw": ("x_label", "y_label")},
+    "bar_chart": {"chart": True, "kw": ("x_label", "y_label")},
+    "area_chart": {"chart": True, "kw": ("x_label", "y_label")},
+    "_altair_chart": {"alt": True},
+    "markdown": {"pos": (0,), "kw": ("help",)},
+    "caption": {"pos": (0,), "kw": ("help",)},
+    "error": {"pos": (0,)},
+    "warning": {"pos": (0,)},
+    "info": {"pos": (0,)},
+    "success": {"pos": (0,)},
+    "text": {"pos": (0,)},
+    "title": {"pos": (0,)},
+    "header": {"pos": (0,)},
+    "subheader": {"pos": (0,)},
+    "html": {"pos": (0,)},
+    "toast": {"pos": (0,)},
+    "button": {"pos": (0,), "kw": ("help",)},
+    "download_button": {"pos": (0,), "kw": ("help",)},
+    "form_submit_button": {"pos": (0,), "kw": ("help",)},
+    "menu_button": {"pos": (0,), "kw": ("help",), "menu": True},
+    "popover": {"pos": (0,), "kw": ("help",)},
+    "link_button": {"pos": (0,), "kw": ("help",)},
+    "badge": {"pos": (0,)},
+    "expander": {"pos": (0,)},
+    "tabs": {"list": (0,)},
+    "radio": {"pos": (0,), "kw": ("help",), "fmt": True},
+    "selectbox": {"pos": (0,), "kw": ("help", "placeholder"), "fmt": True},
+    "multiselect": {"pos": (0,), "kw": ("help", "placeholder"), "fmt": True},
+    "select_slider": {"pos": (0,), "kw": ("help",), "fmt": True},
+    "segmented_control": {"pos": (0,), "fmt": True},
+    "toggle": {"pos": (0,), "kw": ("help",)},
+    "checkbox": {"pos": (0,), "kw": ("help",)},
+    "text_input": {"pos": (0,), "kw": ("help", "placeholder")},
+    "text_area": {"pos": (0,), "kw": ("help", "placeholder")},
+    "number_input": {"pos": (0,), "kw": ("help", "placeholder")},
+    "slider": {"pos": (0,), "kw": ("help",)},
+    "date_input": {"pos": (0,), "kw": ("help",)},
+    "datetime_input": {"pos": (0,), "kw": ("help",)},
+    "time_input": {"pos": (0,), "kw": ("help",)},
+    "color_picker": {"pos": (0,), "kw": ("help",)},
+    "metric": {"pos": (0, 1)},          # label + value; delta apa adanya
+    "progress": {"kw": ("text",)},
+    "image": {"kw": ("caption",)},
+    "write": {"varargs": True},
+    # Teks yang juga tampil di layar meski bukan bagian isi: pesan "loading",
+    # petunjuk unggah, dan placeholder kolom cari.
+    "spinner": {"pos": (0,), "kw": ("text",)},
+    "file_uploader": {"pos": (0,), "kw": ("help", "text")},
+    "chat_input": {"kw": ("placeholder",)},
+}
+
+
+def _bq_ubah_teks(nilai):
+    if isinstance(nilai, str):
+        return arab_angka_html(nilai)
+    if isinstance(nilai, bool) or nilai is None:
+        return nilai
+    if isinstance(nilai, (int, float)):
+        return angka_arab(nilai)
+    return nilai
+
+
+def arab_opsan(nilai):
+    """Label SATU opsi radio/selectbox/multiselect. Yang dikirim ke fungsi/hitung
+    tetap nilai aslinya: format_func HANYA mengubah tulisan di layar."""
+    return arab_angka_html(arab_label(nilai))
+
+
+def _bq_sel(v):
+    """Satu sel tabel -> teks Arab. Angka biner/NaN/bool dibiarkan supaya
+    formatting dan tipe kolom tidak dirusak."""
+    if isinstance(v, str):
+        return arab_angka_html(v)
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, float) and v != v:
+        return v
+    if isinstance(v, (int, float)):
+        return angka_arab(v)
+    if hasattr(v, "year") and hasattr(v, "month") and hasattr(v, "day"):
+        return arab_angka_html(str(v))
+    return v
+
+
+def _bq_todo_aman(fn, peta):
+    """Styler dihitung ulang (``_compute``) oleh streamlit SAAT dirender, jadi
+    fungsi .apply/.map bikinan app ikut dipanggil lagi dengan baris yang labelnya
+    sudah Arab. Kalau fungsi itu mencari kolom dengan nama Latin
+    (``row[H["nama"]]``) ia akan KeyError dan seluruh halaman mati. Label baris
+    dipetakan balik ke Latin sebelum dipanggil; hasilnya tetap list CSS sehingga
+    posisi kolom Arab-nya tetap cocok."""
+    def pembungkus(row):
+        try:
+            lbl = list(getattr(row, "index", []))
+            if lbl and all(str(x) in peta for x in lbl):
+                row = row.copy()
+                row.index = [peta[str(x)] for x in lbl]
+        except Exception:  # noqa: BLE001 - biar gaya Latin yang jalan
+            pass
+        return fn(row)
+    return pembungkus
+
+
+def _bq_df_terima(data, cfg):
+    """Tabel (DataFrame / Styler) untuk layar SAJA: isi sel + judul kolom +
+    kolom angka menjadi teks Arab. DataFrame asli, ekspor Excel/PDF, dan payload
+    Supabase tidak disentuh. NumberColumn/ProgressColumn ditukar ke kolom teks
+    karena isinya sudah string Arab; label, lebar, dan help dipertahankan dan
+    kunci config ikut dipetakan supaya tetap cocok dengan judul kolom baru."""
+    if not _arab_aktif():
+        return data, cfg
+    if type(data).__name__ == "Styler":
+        try:
+            import copy as _copy_bq
+            # cfg dipetakan lewat jalur DataFrame supaya NumberColumn -> teks
+            # berlaku juga untuk tabel bergaya (Nilai & Hasil, Data Siswa).
+            arab, cfg_baru = _bq_df_terima(data.data, cfg)
+            if arab is data.data:
+                return data, cfg
+            peta = {str(a): str(b) for a, b in
+                    zip(list(arab.columns), list(data.data.columns))}
+            pembungkus = _copy_bq.deepcopy(data)
+            pembungkus.data = arab
+            # Styler meng-cache index/columns saat dibuat; ctx-nya POSISIONAL,
+            # jadi label harus ikut diganti supaya _update_ctx tidak mencari
+            # 'الاسم' di Index Latin (KeyError) saat _compute.
+            pembungkus.columns = arab.columns
+            pembungkus.index = arab.index
+            todo = []
+            for fun, arg, kw in list(pembungkus._todo):
+                if arg and callable(arg[0]) and peta:
+                    arg = (_bq_todo_aman(arg[0], peta),) + tuple(arg[1:])
+                todo.append((fun, arg, kw))
+            pembungkus._todo = todo
+            return pembungkus, cfg_baru
+        except Exception:  # noqa: BLE001 - biarkan tabel tampil versi Latin
+            return data, cfg
+    if not hasattr(data, "columns") or not hasattr(data, "copy"):
+        return data, cfg
+    try:
+        out = data.copy()
+        # Indeks TIDAK diubah: keempat st.dataframe app ini memakai
+        # hide_index=True, dan mengganti indeks di salinan Styler membuat
+        # pandas mencari label '٠' di RangeIndex -> KeyError '٠' (dibuktikan
+        # probe_bq10.py di Nilai & Hasil + Data Siswa).
+        judul_lama = list(out.columns)
+        punya = set(str(c) for c in judul_lama)
+        judul_baru = []
+        for c in judul_lama:
+            g = arab_angka_html(str(c))
+            if g in punya:                 # jangan sampai melahirkan kolom kembar
+                g = str(c)
+            punya.add(g)
+            judul_baru.append(g)
+        for idx, baru in enumerate(judul_baru):
+            try:
+                kolom = out.iloc[:, idx].map(_bq_sel)
+                try:
+                    out.isetitem(idx, kolom)   # angka -> string tanpa memaksa dtype
+                except (AttributeError, TypeError):
+                    out.iloc[:, idx] = kolom
+            except Exception:  # noqa: BLE001 - kolom aneh dibiarkan apa adanya
+                pass
+        out.columns = judul_baru
+        peta = dict(zip([str(c) for c in judul_lama], judul_baru))
+        cfg_baru = cfg
+        if isinstance(cfg, dict) and cfg:
+            cfg_baru = {}
+            for kunci, nilai in cfg.items():
+                k_baru = peta.get(str(kunci), str(kunci))
+                if isinstance(nilai, dict):
+                    tup = dict(nilai)
+                    tc = dict(tup.get("type_config") or {})
+                    if tc.get("type") in ("number", "progress"):
+                        tc = {"type": "text", "max_chars": None, "validate": None}
+                        tup.pop("default", None)
+                    tup["type_config"] = tc
+                    if tup.get("label") is not None:
+                        tup["label"] = arab_angka_html(str(tup["label"]))
+                    cfg_baru[k_baru] = tup
+                else:
+                    cfg_baru[k_baru] = nilai
+        return out, cfg_baru
+    except Exception:  # noqa: BLE001 - jangan pernah menggagalkan halaman
+        return data, cfg
+
+
+def _bq_pasang():
+    """Pasang konverter di DeltaGenerator DAN di modul streamlit.
+
+    Tambalan di kelas saja ternyata TIDAK cukup: `st.markdown` adalah metode
+    terikat pada singleton yang sudah dibuat saat `import streamlit`, jadi
+    memanggil st.markdown(...) tetap memakai fungsi lama dan layar tidak pernah
+    lewat konverter. Kelas tetap ditambal supaya wadah (c1.selectbox, m2.metric,
+    tab.button) ikut kena; singleton diikat ulang ke pembungkus yang sama.
+    Penanda _qori_ar mencegah pembungkusan ganda pada rerun berikutnya."""
+    pasang = 0
+
+    def ikat_modul(nama, w):
+        try:
+            terikat = getattr(_st_bq, nama, None)
+            if terikat is None or getattr(terikat, "_qori_ar", False):
+                return
+            wadah = getattr(terikat, "__self__", None)
+            if wadah is None:
+                return
+
+            def lewat_st(*a, _w=w, _i=wadah, **k):
+                return _w(_i, *a, **k)
+
+            lewat_st._qori_ar = True
+            setattr(_st_bq, nama, lewat_st)
+        except (TypeError, AttributeError):
+            pass
+
+    for _nm, _sp in _BQ_SPEC.items():
+        asli = getattr(_DG_BQ, _nm, None)
+        if asli is None or not callable(asli):
+            continue
+        if getattr(asli, "_qori_ar", False):
+            ikat_modul(_nm, asli)
+            continue
+        try:
+            params = [p for p in _inspect_bq.signature(asli).parameters if p != "self"]
+        except (TypeError, ValueError):
+            continue
+        pos = tuple(i for i in _sp.get("pos", ()) if i < len(params))
+        kw = set(_sp.get("kw", ())) | {params[i] for i in pos}
+        lst = {params[i] for i in _sp.get("list", ()) if i < len(params)}
+        varargs = bool(_sp.get("varargs"))
+        punya_fmt = bool(_sp.get("fmt"))
+        punya_df = bool(_sp.get("df"))
+        punya_chart = bool(_sp.get("chart"))
+        punya_alt = bool(_sp.get("alt"))
+        punya_menu = bool(_sp.get("menu"))
+
+        def bikin(asli=asli, pos=pos, kw=kw, lst=lst, varargs=varargs,
+                 punya_fmt=punya_fmt, punya_df=punya_df,
+                 punya_chart=punya_chart, punya_alt=punya_alt,
+                 punya_menu=punya_menu):
+            def pembungkus(self, *a, **k):
+                if _arab_aktif():
+                    if punya_chart:
+                        if a:
+                            a = (_bq_chart_data(a[0]),) + tuple(a[1:])
+                        elif k.get("data") is not None:
+                            k = dict(k)
+                            k["data"] = _bq_chart_data(k["data"])
+                    if punya_alt:
+                        if a:
+                            a = (_bq_alt_arab(a[0]),) + tuple(a[1:])
+                        elif k.get("altair_chart") is not None:
+                            k = dict(k)
+                            k["altair_chart"] = _bq_alt_arab(k["altair_chart"])
+                    if punya_df:
+                        if a:
+                            d0, c0 = _bq_df_terima(a[0], k.get("column_config"))
+                            a = (d0,) + tuple(a[1:])
+                            if c0 is not None:
+                                k = dict(k)
+                                k["column_config"] = c0
+                        elif k.get("data") is not None:
+                            d0, c0 = _bq_df_terima(k["data"], k.get("column_config"))
+                            k = dict(k)
+                            k["data"] = d0
+                            if c0 is not None:
+                                k["column_config"] = c0
+                    if punya_menu:
+                        # st.menu_button tidak punya format_func. Opsinya diganti ke
+                        # Arab lalu nilai terpilih dipetakan BALIK ke objek asal, jadi
+                        # `if pilihan == "Data Siswa"` di hilir tetap membaca Latin.
+                        opsi = k.get("options")
+                        ke = None
+                        if opsi is None and len(a) > 1:
+                            opsi, ke = a[1], 1
+                        peta = {} if isinstance(opsi, (list, tuple)) and opsi else None
+                        baru = []
+                        if peta is not None:
+                            for _o in opsi:
+                                _g = _bq_ubah_teks(_o) if isinstance(
+                                    _o, (str, int, float)) else _o
+                                if str(_g) in peta:      # label kembar: jangan diterjemahkan
+                                    peta = None
+                                    break
+                                peta[str(_g)] = _o
+                                baru.append(_g)
+                        if peta:
+                            if ke is None:
+                                k = dict(k)
+                                k["options"] = type(opsi)(baru)
+                            else:
+                                _la = list(a)
+                                _la[ke] = type(opsi)(baru)
+                                a = tuple(_la)
+                            _hasil = asli(self, *a, **k)
+                            return _hasil if _hasil is None else peta.get(
+                                str(_hasil), _hasil)
+                    if varargs:
+                        a = tuple(_bq_ubah_teks(x) if isinstance(
+                            x, (str, int, float)) else x for x in a)
+                    elif pos:
+                        list_a = list(a)
+                        for i in pos:
+                            if i < len(list_a):
+                                list_a[i] = _bq_ubah_teks(list_a[i])
+                        a = tuple(list_a)
+                    for kunci in kw:
+                        if kunci in k:
+                            k[kunci] = _bq_ubah_teks(k[kunci])
+                    for kunci in lst:
+                        if kunci in k and isinstance(k[kunci], (list, tuple)):
+                            k[kunci] = type(k[kunci])([_bq_ubah_teks(x) for x in k[kunci]])
+                    if punya_fmt:
+                        asal = k.get("format_func")
+                        k["format_func"] = ((lambda v, _f=asal: arab_opsan(_f(v)))
+                                            if callable(asal) else arab_opsan)
+                return asli(self, *a, **k)
+            try:
+                pembungkus = _functools_bq.wraps(asli)(pembungkus)
+            except (TypeError, AttributeError):
+                pass
+            pembungkus._qori_ar = True
+            return pembungkus
+        setattr(_DG_BQ, _nm, bikin())
+        ikat_modul(_nm, getattr(_DG_BQ, _nm))
+        pasang += 1
+    try:
+        # Sidik per-sesi: _arab_aktif() membacanya supaya tambalan yang terpasang
+        # sekali seumur proses tetap mengikuti bahasa sesi yang sedang berjalan.
+        arab_sesi = bool(globals().get("BAHASA_ARAB"))
+        st.session_state["_arab_bq"] = arab_sesi
+        # Sidik se-proses: dipakai panggilan di luar ScriptRunContext (AppTest
+        # menghitung ulang label widget setelah run; thread latar belakang).
+        setattr(_st_bq, "_bq_sidik", {"arab": arab_sesi})
+    except Exception:  # noqa: BLE001
+        pass
+    return pasang
+
+
+_BQ_PASANG = _bq_pasang()
+
+
 # --- RONDE AB: KALENDER TANGGAL IKUT SETELAN BAHASA APLIKASI ---
 # st.date_input tidak bisa dilokalkan dari Python: nama bulan/hari pop-up
 # diambil dari locale browser (DateField.*js memakai navigator.language) dan
@@ -7270,10 +8582,18 @@ def _konten_rpc_banner():
     if not belum:
         return
     galat = ", ".join(f"{nama}: {status[nama]}" for nama in belum)
-    st.warning("🟠 Materi / bank soal Supabase belum terbaca (" + galat
-               + "). Aplikasi memakai konten bawaan file, jadi soal bisa berbeda dari "
-                 "yang ada di Supabase. RPC tersebut belum dijalankan di database — "
-                 "jalankan supabase_tahap6_rpc_2026-11-28.sql setelah Anda persetujui.")
+    st.warning("🟠 " + T("Materi / bank soal Supabase belum terbaca (",
+                         "Supabase material / question bank not readable (",
+                         "لم يمكن قراءة المحتوى / بنك أسئلة Supabase (") + galat
+               + "). " + T("Aplikasi memakai konten bawaan file, jadi soal bisa berbeda dari "
+                           "yang ada di Supabase. RPC tersebut belum dijalankan di database — "
+                           "jalankan supabase_tahap6_rpc_2026-11-28.sql setelah Anda persetujui.",
+                           "The app uses its built-in content, so questions may differ from "
+                           "Supabase. That RPC has not been run in the database — run "
+                           "supabase_tahap6_rpc_2026-11-28.sql after you approve it.",
+                           "يستخدم التطبيق محتواه المدمج، لذا قد تختلف الأسئلة عن الموجودة في "
+                           "Supabase. لم تُنفَّذ عملية RPC في قاعدة البيانات بعد — شغّل "
+                           "supabase_tahap6_rpc_2026-11-28.sql بعد موافقتك."))
 
 
 def get_riwayat_hasil(username: str):
@@ -29556,7 +30876,7 @@ def _kartu_ayat_belajar(ayah, tampil_arab=True, tampil_terjemahan=True,
         '　</div>'
     )
     terjemahan_html = (
-        f'<div class="qori-belajar-ayat-terjemahan">{terjemahan}</div>'
+        f'<div class="qori-belajar-ayat-terjemahan">{_bq_biarkan(terjemahan)}</div>'
         if tampil_terjemahan and terjemahan else ""
     )
     latin_html = (
@@ -29635,7 +30955,9 @@ def page_belajar():
         _mau_tes = bool(_pref_belajar_carrier()["mode_tes"])
         if st.session_state.get("belajar_mode_tes") != _mau_tes:
             st.session_state["belajar_mode_tes"] = _mau_tes
-        st.checkbox("Simpan hasil latihan percobaan ini ke Supabase (Mode Tes)",
+        st.checkbox(T("Simpan hasil latihan percobaan ini ke Supabase (Mode Tes)",
+                      "Save this practice attempt to Supabase (Test Mode)",
+                      "حفظ نتيجة هذا التدريب التجريبي إلى Supabase (وضع الاختبار)"),
                     key="belajar_mode_tes", on_change=_sinkron_preferensi_belajar)
 
     # Radio horizontal berfungsi sebagai tab yang terhubung dua arah dengan sidebar.
@@ -29668,18 +30990,22 @@ def page_belajar():
                              f"فصلك هو {_kelas_belajar}. الفصول الأخرى مقفلة."))
 
     if mode_terpilih == "Iqro'":
-        st.markdown('<div class="section-title">📗 Belajar Buku Iqro\'</div>',
+        st.markdown('<div class="section-title">📗 '
+                    + T("Belajar Buku Iqro'", "Iqro' Book Study", "تعلم كتاب إقرأ")
+                    + '</div>',
                     unsafe_allow_html=True)
         # §BE-11: jilid terakhir ikut tersimpan per akun (carrier -> kunci widget).
         _mau_jilid = int(_pref_belajar_carrier().get("iqro_level") or 1)
         if st.session_state.get("belajar_ngaji_iqro_level") != _mau_jilid:
             st.session_state["belajar_ngaji_iqro_level"] = _mau_jilid
-        level = st.selectbox("Pilih Level / Jilid Iqro'", list(range(1, 7)),
-                             format_func=lambda x: f"Level {x} — Jilid {x}",
-                             key="belajar_ngaji_iqro_level",
-                             on_change=_sinkron_preferensi_belajar)
+        level = st.selectbox(T("Pilih Level / Jilid Iqro'", "Choose Iqro' level / volume",
+                              "اختر المستوى / الجزء إقرأ"), list(range(1, 7)),
+                            format_func=lambda x: f"Level {x} — Jilid {x}",
+                            key="belajar_ngaji_iqro_level",
+                            on_change=_sinkron_preferensi_belajar)
         _halaman_buku_iqro(int(level))
-        st.markdown("### 🎙️ Latihan Membaca Iqro'")
+        st.markdown("### 🎙️ " + T("Latihan Membaca Iqro'", "Iqro' Reading Practice",
+                                  "تدريب قراءة إقرأ"))
         _hal_iqro = int(st.session_state.get(f"iqro_halaman_{int(level)}", 1) or 1)
         _opts_iqro = list(range(1, JUMLAH_HALAMAN_IQRO[int(level)] + 1))
         _k_hal = "iqro_setor_hal_%d" % int(level)
@@ -29712,12 +31038,14 @@ def page_belajar():
         _opsi_ts = opsi[_idx_ts] if _idx_ts is not None else None
         if _opsi_ts is not None and st.session_state.get("belajar_ngaji_tahsin_surah") != _opsi_ts:
             st.session_state["belajar_ngaji_tahsin_surah"] = _opsi_ts
-        pilihan = st.selectbox("Pilih surat (An-Nas sampai An-Naba')", opsi,
+        pilihan = st.selectbox(T("Pilih surat (An-Nas sampai An-Naba')",
+                                "Choose a surah (An-Nas to An-Naba')",
+                                "اختر السورة (من الناس إلى النبأ)"), opsi,
                                key="belajar_ngaji_tahsin_surah",
                                on_change=_sinkron_preferensi_belajar)
         nomor = int(pilihan.split("·", 1)[0].strip())
         nama, jumlah, arti = SURAH_INFO[nomor]
-        st.markdown(f"**Surah {nama}** · {arti} · {jumlah} ayat")
+        st.markdown(_surah_kartu(nomor, nama, arti, jumlah))
 
         # §AV: satu kunci per akun untuk semua surat + langsung tulis ke Supabase.
         _jaga_preferensi_tampilan()
@@ -29733,8 +31061,9 @@ def page_belajar():
         nama_qori, url_audio = audio_qori("Ausy", nomor)
         st.caption(f"🎙️ Murottal surat oleh {nama_qori}")
         _an_tombol(url_audio, nama_qori, nomor, key=f"an_audio_tahsin_{nomor}",
-               label_putar="▶️  Putar Murottal",
-               label_henti="⏸️  Hentikan Murottal")
+               label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
+               label_henti=T("⏸️  Hentikan Murottal", "⏸️  Stop Murottal",
+                             "⏸️  إيقاف الترتيل"))
 
         data_surah = ambil_surah(nomor)
         if data_surah and data_surah.get("ayat"):
@@ -29774,12 +31103,14 @@ def page_belajar():
         _opsi_tf = opsi[_idx_tf] if _idx_tf is not None else None
         if _opsi_tf is not None and st.session_state.get("belajar_ngaji_tahfidz_surah") != _opsi_tf:
             st.session_state["belajar_ngaji_tahfidz_surah"] = _opsi_tf
-        pilihan = st.selectbox("Pilih surat (An-Nas sampai An-Naba')", opsi,
+        pilihan = st.selectbox(T("Pilih surat (An-Nas sampai An-Naba')",
+                                "Choose a surah (An-Nas to An-Naba')",
+                                "اختر السورة (من الناس إلى النبأ)"), opsi,
                                key="belajar_ngaji_tahfidz_surah",
                                on_change=_sinkron_preferensi_belajar)
         nomor = int(pilihan.split("·", 1)[0].strip())
         nama, jumlah, arti = SURAH_INFO[nomor]
-        st.markdown(f"**Surah {nama}** · {arti} · {jumlah} ayat")
+        st.markdown(_surah_kartu(nomor, nama, arti, jumlah))
 
         # §BE: "Sembunyikan Ayat" dulu hilang saat refresh; sekarang per surat & akun.
         _kunci_sembunyi = f"tahfidz_sembunyikan_{nomor}"
@@ -29793,8 +31124,9 @@ def page_belajar():
         nama_qori, url_audio = audio_qori("Ausy", nomor)
         st.caption(f"🎙️ Murottal surat oleh {nama_qori}")
         _an_tombol(url_audio, nama_qori, nomor, key=f"an_audio_tahfidz_{nomor}",
-               label_putar="▶️  Putar Murottal",
-               label_henti="⏸️  Hentikan Murottal")
+               label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
+               label_henti=T("⏸️  Hentikan Murottal", "⏸️  Stop Murottal",
+                             "⏸️  إيقاف الترتيل"))
 
         data_surah = ambil_surah(nomor)
         if data_surah and data_surah.get("ayat"):
@@ -33500,8 +34832,9 @@ def page_quran():
         + T("[Ganti di Pengaturan]", "[Change in Settings]", "[التغيير في الإعدادات]")
     )
     _an_tombol(url_audio, nama_qori, nomor, key=f"an_audio_quran_{nomor}",
-               label_putar="▶️  Putar Murottal",
-               label_henti="⏸️  Hentikan Murottal")
+               label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
+               label_henti=T("⏸️  Hentikan Murottal", "⏸️  Stop Murottal",
+                             "⏸️  إيقاف الترتيل"))
     # §AV: dulu tanpa key -> nilainya hilang tiap rerun; sekarang ikut kunci per akun.
     _jaga_preferensi_tampilan()
     tampil_latin = st.toggle(
@@ -33517,7 +34850,7 @@ def page_quran():
             f'<div class="ayah">'
             f'<span class="ayah-no">{ayah["nomorAyat"]}</span>'
             f'<div class="ayah-arab">{ayah["teksArab"]}</div>'
-            f'<p class="ayah-terjemah">{opsi_aman(ayah.get("teksIndonesia", ""))}</p>{latin_html}'
+            f'<p class="ayah-terjemah">{_bq_biarkan(opsi_aman(ayah.get("teksIndonesia", "")))}</p>{latin_html}'
             f'</div>'
         )
     st.markdown(
