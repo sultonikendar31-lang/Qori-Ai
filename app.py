@@ -11393,8 +11393,11 @@ if menu == "Dashboard":
 # ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
+TIPE_SELESAI = ("materi", "game", "ujian", "rekaman")
+
+
 def _dash_nama_kelas():
-    return {rapikan_nama(str(d["nama"])).casefold() for d in LB_SISWA}
+    return _dash_roster_kelas()
 
 
 def _dash_hasil_kelas():
@@ -11403,36 +11406,148 @@ def _dash_hasil_kelas():
             if rapikan_nama(str(h.get("siswa") or "")).casefold() in nama]
 
 
-def _dash_progress_kelas():
-    nama = _dash_nama_kelas()
-    level = {m: 0 for m in MODE_LIST}
-    ref = {str(m["id"]): m for m in _semua_materi()}
-    kur = st.session_state.get("_kurikulum") or {}
-    for pemilik, ids in (kur.get("selesai") or {}).items():
-        if rapikan_nama(str(pemilik)).casefold() not in nama:
+def _dash_roster_kelas():
+    """RONDE BO: nama siswa Kelas XI dari data, bukan daftar tetap.
+
+    LB_SISWA adalah roster 20 siswa madrasah (kolom xp/nilai/hafalan di dalamnya
+    hanyalah contoh demo), dan `data["siswa"]` adalah roster asli dari Supabase.
+    Keduanya digabung supaya siswa yang sudah terdaftar di Supabase tapi belum ada
+    di papan demo tetap dihitung kelasnya.
+    """
+    nama = {rapikan_nama(str(d["nama"])).casefold() for d in LB_SISWA if d.get("nama")}
+    for s in (st.session_state.data.get("siswa") or []):
+        kelas = str(s.get("kelas") or "").strip()
+        if kelas and kelas not in KELAS_OPSI:
             continue
-        for mid in ids or []:
-            mat = ref.get(str(mid))
-            if not mat:
-                continue
-            mode = _mode_dari_kategori(str(mat.get("kategori") or ""))
-            if mode not in level:
-                continue
-            try:
-                level[mode] = max(level[mode], int(mat.get("lv") or 0))
-            except (TypeError, ValueError):
-                continue
-    for h in _dash_hasil_kelas():
-        if str(h.get("tipe")) != "materi":
-            continue
-        mode = _mode_dari_kategori(str(h.get("mode") or ""))
-        if mode not in level:
-            continue
+        kunci = rapikan_nama(str(s.get("nama") or "")).casefold()
+        if kunci:
+            nama.add(kunci)
+    return nama
+
+
+def _dash_nama_login():
+    """RONDE BO: nama siswa yang sedang login; "" untuk Pengelola."""
+    if st.session_state.get("user_role") != "Siswa":
+        return ""
+    nama = str(st.session_state.get("user_name") or "").strip()
+    return nama or str((st.session_state.data.get("profil") or {}).get("nama") or "").strip()
+
+
+def _tanggal_aktivitas(h):
+    """RONDE BO: tanggal WIB sebuah baris riwayat (jam OS server boleh UTC)."""
+    ob = _waktu_objek(h.get("tanggal"))
+    if ob is None:
+        ob = _lb_parse_tanggal(h.get("tanggal"))
+    return ob.date() if ob is not None else None
+
+
+def _urutan_aktivitas(h):
+    """RONDE BO: kunci urut Aktivitas Terbaru, semuanya aware WIB."""
+    return _waktu_objek(h.get("tanggal")) or datetime(1970, 1, 1, tzinfo=WIB)
+
+
+def _level_baris(h):
+    """Angka level 1..MAX_LEVEL dari baris riwayat; 0 kalau baris tidak menyebut level."""
+    teks = str(h.get("level") or "").strip()
+    if str(h.get("tipe")) == "rekaman":
+        # Materi setoran Iqro' berbunyi "Jilid 3 · Halaman 12"; setoran Tahfidz
+        # berbunyi "Surah Al-Fatihah · Ayat 1-7" dan memang tidak ber-level.
+        cocok = re.match(r"^\s*jilid\s*(\d+)", teks, flags=re.IGNORECASE)
+        lv = int(cocok.group(1)) if cocok else 0
+    else:
         try:
-            level[mode] = max(level[mode], int(h.get("level") or 0))
+            lv = int(teks)
         except (TypeError, ValueError):
+            cari = re.search(r"\d+", teks)
+            lv = int(cari.group()) if cari else 0
+    return max(0, min(MAX_LEVEL, lv))
+
+
+def _dash_baris_selesai(baris, mode):
+    return [h for h in baris
+            if str(h.get("tipe")) in TIPE_SELESAI
+            and _mode_dari_kategori(str(h.get("mode") or "")) == mode]
+
+
+def _dash_board_ngaji(baris, nama_kelas=None):
+    """RONDE BO: peringkat dari RATA-RATA nilai Belajar Ngaji, bukan nilai tertinggi.
+
+    Versi lama memakai max(skor) sehingga nilai pertama yang tinggi membeku di
+    papan peringkat dan sesi berikutnya tidak pernah mengubah urutan.
+    """
+    kumpul = {}
+    for h in baris:
+        if str(h.get("tipe")) != "game":
             continue
-    return {m: max(0, min(MAX_LEVEL, lv)) for m, lv in level.items()}
+        nama_h = str(h.get("siswa") or "").strip()
+        kunci = rapikan_nama(nama_h).casefold()
+        if not kunci or (nama_kelas is not None and kunci not in nama_kelas):
+            continue
+        kumpul.setdefault(kunci, {"nama": nama_h, "nilai": []})["nilai"].append(
+            _lb_int(h.get("skor"), 0))
+    papan = [{"nama": v["nama"], "kali": len(v["nilai"]),
+              "rata": round(sum(v["nilai"]) / len(v["nilai"]))}
+             for v in kumpul.values()]
+    papan.sort(key=lambda d: (-d["rata"], -d["kali"], rapikan_nama(str(d["nama"]))))
+    return papan
+
+
+def _dash_progress(baris, total_siswa, nama_fokus=""):
+    """Progress per mode dari data penyelesaian ASLI (materi + ngaji + ujian + setoran).
+
+    Tiap siswa dihitung (jumlah level tuntas unik / MAX_LEVEL); persentase kelas
+    adalah rata-rata seluruh siswa Kelas XI, dan "Level X / 6" adalah level
+    tertinggi yang benar-benar dicapai.
+    """
+    kelas = _dash_nama_kelas()
+    kunci_fokus = rapikan_nama(str(nama_fokus or "")).casefold()
+    ref = {str(m["id"]): m for m in _semua_materi()}
+    selesai = ((st.session_state.get("_kurikulum") or {}).get("selesai") or {})
+    hasil = {}
+    for mode in MODE_LIST:
+        capai = {}
+        for h in _dash_baris_selesai(baris, mode):
+            lv = _level_baris(h)
+            if lv <= 0:
+                continue
+            kunci = rapikan_nama(str(h.get("siswa") or "")).casefold()
+            if kunci_fokus:
+                if kunci != kunci_fokus:
+                    continue
+            elif kunci not in kelas:
+                continue
+            capai.setdefault(kunci, set()).add(lv)
+        for pemilik, ids in selesai.items():
+            kunci = rapikan_nama(str(pemilik)).casefold()
+            if kunci_fokus:
+                if kunci != kunci_fokus:
+                    continue
+            elif kunci not in kelas:
+                continue
+            for mid in ids or []:
+                mat = ref.get(str(mid))
+                if not mat or _mode_dari_kategori(str(mat.get("kategori") or "")) != mode:
+                    continue
+                try:
+                    lv = int(mat.get("lv") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if 0 < lv <= MAX_LEVEL:
+                    capai.setdefault(kunci, set()).add(lv)
+        punya = [v for k, v in capai.items() if not kunci_fokus or k == kunci_fokus]
+        acuan = 1 if kunci_fokus else max(1, int(total_siswa or 0) or 1)
+        tertinggi = max((max(v) for v in punya), default=0)
+        tuntas = sum(len(v) for v in punya)
+        pct = round(tuntas / float(acuan * MAX_LEVEL) * 100) if MAX_LEVEL else 0
+        hasil[mode] = {"lvl": int(tertinggi), "pct": max(0, min(100, int(pct))),
+                       "siswa": len(punya)}
+    return hasil
+
+
+def _dash_progress_kelas():
+    """Kompatibilitas lama: {mode: level tertinggi kelas} — §BO memakai _dash_progress."""
+    return {m: int(d["lvl"]) for m, d in _dash_progress(
+        _dash_hasil_kelas(), len(_dash_nama_kelas())).items()}
 
 
 def page_dashboard():
@@ -11443,17 +11558,35 @@ def page_dashboard():
     # RONDE W: baris sekolah kini elemen ke-3 dari komponen header .dash-greet,
     # jadi tidak bisa lagi tertimpa nama panjang dan pin 📍-nya dibuang.
 
+    # RONDE BO: satu sumber data untuk keempat widget. Pengelola melihat agregat
+    # Kelas XI; siswa yang login hanya melihat datanya sendiri + peringkat kelasnya.
     hasil_kelas = _dash_hasil_kelas()
-    game = [h for h in hasil_kelas if str(h.get("tipe")) == "game"]
-    ujian = [h for h in hasil_kelas if str(h.get("tipe")) in ("ujian", "exam")]
-    skor_semua = [int(h.get("skor") or 0) for h in hasil_kelas]
-    rata = round(sum(skor_semua) / len(skor_semua)) if skor_semua else None
-    tuntas = (round(sum(1 for s in skor_semua if s >= BATAS_TUNTAS) / len(skor_semua) * 100)
-              if skor_semua else 0)
-    hari_ini = datetime.now().date()
+    nama_login = _dash_nama_login()
+    kunci_login = rapikan_nama(nama_login).casefold() if nama_login else ""
+    if kunci_login:
+        baris_dash = [h for h in _riwayat_nilai()
+                      if rapikan_nama(str(h.get("siswa") or "")).casefold() == kunci_login]
+    else:
+        baris_dash = hasil_kelas
+    total_kelas = len(_dash_nama_kelas())
+    game = [h for h in baris_dash if str(h.get("tipe")) == "game"]
+    ujian = [h for h in baris_dash if str(h.get("tipe")) in ("ujian", "exam")]
+    nilai_asli = [_lb_int(h.get("skor"), 0) for h in game + ujian]
+    rata = round(sum(nilai_asli) / len(nilai_asli)) if nilai_asli else None
+    rata_siswa = {}
+    for h in game + ujian:
+        k = rapikan_nama(str(h.get("siswa") or "")).casefold()
+        if k:
+            rata_siswa.setdefault(k, []).append(_lb_int(h.get("skor"), 0))
+    rata_siswa = {k: sum(v) / float(len(v)) for k, v in rata_siswa.items()}
+    if kunci_login:
+        tuntas = 100 if rata_siswa.get(kunci_login, -1) >= BATAS_TUNTAS else 0
+    else:
+        tuntas = (round(sum(1 for v in rata_siswa.values() if v >= BATAS_TUNTAS)
+                        / float(total_kelas) * 100) if total_kelas else 0)
+    hari_ini = _sekarang_wib().date()
     aktif = len({rapikan_nama(str(h.get("siswa") or "")).casefold()
-                 for h in hasil_kelas
-                 if (_lb_parse_tanggal(h.get("tanggal")) or datetime.min).date() == hari_ini})
+                 for h in baris_dash if _tanggal_aktivitas(h) == hari_ini})
 
     hero_sub = T("Belajar Al-Qur'an Lebih Mudah, Interaktif,<br>dan Menyenangkan dengan AI",
                  "Learn the Qur'an Easier, Interactive,<br>and Fun with AI",
@@ -11516,12 +11649,13 @@ def page_dashboard():
 
     p1, p2, p3 = st.columns([1.05, 1.05, 1], gap="small")
     with p1:
-        progres = _dash_progress_kelas()
+        progres = _dash_progress(baris_dash, total_kelas, nama_login)
         baris = []
         kata_level = T("Level", "Level", "المستوى")
         for mode in MODE_LIST:
-            lvl = int(progres.get(mode, 0) or 0)
-            pct = round(lvl / MAX_LEVEL * 100) if MAX_LEVEL else 0
+            info = progres.get(mode) or {}
+            lvl = int(info.get("lvl") or 0)
+            pct = int(info.get("pct") or 0)
             warna = MODE_COLOR[mode] if pct > 0 else "#c3ced9"
             gaya_pct = ' style="color:#9aa7b8"' if pct == 0 else ""
             baris.append(
@@ -11542,6 +11676,17 @@ def page_dashboard():
             + T("Data akan bertambah otomatis setelah siswa menyelesaikan materi / Belajar Ngaji / ujian.",
                 "Data updates automatically after students finish materials / Qur'an learning / exams.",
                 "تتحدث البيانات تلقائيًا بعد إنهاء الطلاب للمواد / تعلم القرآن / الاختبارات.")
+            + '<br>' + (
+                T("Rumus: level yang sudah tuntas / 6 level, dirata-rata dari seluruh siswa Kelas XI."
+                  " Angka \"Level\" adalah level tertinggi yang dicapai kelas.",
+                  "Formula: completed levels / 6, averaged across Class XI students."
+                  " The \"Level\" figure is the highest level the class reached.",
+                  "الصيغة: المستويات المكتملة / ٦، بمتوسط جميع طلاب الفصل ١١."
+                  " رقم \"المستوى\" هو أعلى مستوى وصل إليه الفصل.")
+                if not nama_login else
+                T("Rumus: level yang sudah kamu tuntaskan / 6 level.",
+                  "Formula: your completed levels / 6.",
+                  "الصيغة: مستوياتك المكتملة / ٦."))
             + '</div></div>',
             unsafe_allow_html=True,
         )
@@ -11555,9 +11700,13 @@ def page_dashboard():
             ("🏆", T("Rata-rata Nilai", "Average Score", "متوسط الدرجات"), rata_html, "#fdf6e6"),
             ("✅", T("Ketuntasan", "Mastery", "الإتمام"), f"{tuntas}%", "#eaf8f1"),
             ("👥", T("Total Siswa Kelas XI", "Total Class XI Students", "إجمالي طلاب الفصل 11"),
-             f"{len(LB_SISWA)}<small>" + T("siswa", "students", "طالبًا") + "</small>", "#f2ecff"),
-            ("🟢", T("Siswa Aktif Hari Ini", "Active Students Today", "الطلاب النشطون اليوم"),
-             f"{aktif}<small>" + T("dari", "of", "من") + f" {len(LB_SISWA)}</small>", "#e8f6ff"),
+             f"{total_kelas}<small>" + T("siswa", "students", "طالبًا") + "</small>", "#f2ecff"),
+            ("🟢", (T("Siswa Aktif Hari Ini", "Active Students Today", "الطلاب النشطون اليوم")
+                    if not nama_login else
+                    T("Aktivitas Hari Ini", "Activity Today", "النشاط اليوم")),
+             (f"{aktif}<small>" + T("dari", "of", "من") + f" {total_kelas}</small>"
+              if not nama_login else
+              f"{1 if aktif else 0}<small>" + T("kamu", "you", "أنت") + "</small>"), "#e8f6ff"),
         ]
         stat_html = "".join(
             f'<div class="stat" style="background:{bg}"><div class="stat-ico">{ico}</div>'
@@ -11587,16 +11736,19 @@ def page_dashboard():
         ]
         rows = []
         nama_kelas = _dash_nama_kelas()
-        skor_game = {}
-        for h in hasil_kelas:
-            if str(h.get("tipe")) != "game":
-                continue
-            nama_h = str(h.get("siswa") or "").strip()
-            if rapikan_nama(nama_h).casefold() not in nama_kelas:
-                continue
-            skor_game[nama_h] = max(skor_game.get(nama_h, 0), int(h.get("skor") or 0))
-        daftar_board = sorted(skor_game.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
-        for i, (nama, skor) in enumerate(daftar_board):
+        # RONDE BO: papan peringkat dihitung dari kelas (biar peringkatnya nyata),
+        # lalu siswa yang login hanya melihat barisnya sendiri.
+        papan = _dash_board_ngaji(hasil_kelas, nama_kelas)
+        peringkat = 0
+        if nama_login:
+            daftar_board = [d for d in papan
+                            if rapikan_nama(str(d["nama"])).casefold() == kunci_login]
+            peringkat = next((i + 1 for i, d in enumerate(papan)
+                              if rapikan_nama(str(d["nama"])).casefold() == kunci_login), 0)
+        else:
+            daftar_board = papan[:5]
+        for i, d in enumerate(daftar_board):
+            nama, skor = d["nama"], d["rata"]
             cls = (" me"
                    if rapikan_nama(nama).casefold() == rapikan_nama(profil["nama"]).casefold()
                    else "")
@@ -11610,12 +11762,31 @@ def page_dashboard():
                 f'<span class="rank-name">{opsi_aman(nama)}</span>'
                 f'{nilai_kanan}</div>'
             )
-        rows_html = "".join(rows) or (
-            '<div class="rank">'
-            + T("Belum ada data - Siswa belum Belajar Ngaji.",
-                "No data yet - Students have not studied the Qur'an.",
-                "لا توجد بيانات بعد - لم يدرس الطلاب القرآن.")
-            + '</div>')
+        if nama_login and daftar_board:
+            rows_html = "".join(rows) + (
+                '<div style="font-size:11.5px;color:#8a97ab;margin-top:6px">'
+                + T("Peringkat kamu: ", "Your rank: ", "ترتيبك: ")
+                + f"#{peringkat} "
+                + T("dari", "of", "من") + f" {total_kelas} "
+                + T("siswa Kelas XI", "Class XI students", "طلاب الفصل ١١")
+                + '</div>')
+        elif nama_login and not daftar_board:
+            rows_html = ('<div class="rank">'
+                         + T("Belum ada data - Siswa belum Belajar Ngaji.",
+                             "No data yet - Students have not studied the Qur'an.",
+                             "لا توجد بيانات بعد - لم يدرس الطلاب القرآن.")
+                         + '</div><div style="font-size:11.5px;color:#8a97ab;margin-top:6px">'
+                         + T("Belum masuk peringkat Belajar Ngaji Kelas XI.",
+                             "Not on the Class XI leaderboard yet.",
+                             "لم تظهر في لوحة متصدري الفصل ١١ بعد.")
+                         + '</div>')
+        else:
+            rows_html = "".join(rows) or (
+                '<div class="rank">'
+                + T("Belum ada data - Siswa belum Belajar Ngaji.",
+                    "No data yet - Students have not studied the Qur'an.",
+                    "لا توجد بيانات بعد - لم يدرس الطلاب القرآن.")
+                + '</div>')
         with st.container(key="panel_board"):
             h1, h2 = st.columns([1.6, 1])
             h1.markdown(
@@ -11670,19 +11841,20 @@ def page_dashboard():
                     _tutup_sesi("quiz")
                     st.rerun()
     with f2:
-        terbaru = sorted(hasil_kelas,
-                         key=lambda h: _lb_parse_tanggal(h.get("tanggal")) or datetime.min,
-                         reverse=True)[:5]
+        terbaru = sorted(baris_dash, key=_urutan_aktivitas, reverse=True)[:5]
         aktivitas = []
         for h in terbaru:
             jenis = {"game": T("Belajar Ngaji", "Qur'an Learning", "تعلم القرآن"),
                      "materi": T("Materi", "Material", "مادة"),
+                     # RONDE BO: baris rekaman sebelumnya jatuh ke default "Ujian"
+                     # sehingga setoran suara terbaca sebagai ujian tulis.
+                     "rekaman": T("Rekaman", "Recording", "تسجيل"),
                      # RONDE AR: hasil_ujian.level sudah integer, jadi baris nilai
                      # manual diberi label "Input Guru" tanpa "(Level n)" kosong.
                      "manual": T("Input Guru", "Teacher input",
                                  "إدخال المعلم")}.get(
                          h["tipe"], T("Ujian", "Exam", "اختبار"))
-            tingkatan = ("" if h["tipe"] in ("manual", "game") else   # §BN: log tanpa level
+            tingkatan = ("" if h["tipe"] in ("manual", "game", "rekaman") else   # §BN: log tanpa level
                          T("(Level", "(Level", "(المستوى")
                          + " " + opsi_aman(str(h.get("level") or "")) + ")")
             aktivitas.append(
