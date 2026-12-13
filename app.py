@@ -11671,23 +11671,7 @@ def page_dashboard():
             '<div class="panel"><div class="panel-head"><h3>'
             + T("📊 Progress Belajar Kelas XI", "📊 Class XI Learning Progress",
                 "📊 تقدم الفصل 11 في التعلم")
-            + '</h3></div>' + "".join(baris)
-            + '<div style="font-size:11.5px;color:#8a97ab;margin-top:6px;line-height:1.5">'
-            + T("Data akan bertambah otomatis setelah siswa menyelesaikan materi / Belajar Ngaji / ujian.",
-                "Data updates automatically after students finish materials / Qur'an learning / exams.",
-                "تتحدث البيانات تلقائيًا بعد إنهاء الطلاب للمواد / تعلم القرآن / الاختبارات.")
-            + '<br>' + (
-                T("Rumus: level yang sudah tuntas / 6 level, dirata-rata dari seluruh siswa Kelas XI."
-                  " Angka \"Level\" adalah level tertinggi yang dicapai kelas.",
-                  "Formula: completed levels / 6, averaged across Class XI students."
-                  " The \"Level\" figure is the highest level the class reached.",
-                  "الصيغة: المستويات المكتملة / ٦، بمتوسط جميع طلاب الفصل ١١."
-                  " رقم \"المستوى\" هو أعلى مستوى وصل إليه الفصل.")
-                if not nama_login else
-                T("Rumus: level yang sudah kamu tuntaskan / 6 level.",
-                  "Formula: your completed levels / 6.",
-                  "الصيغة: مستوياتك المكتملة / ٦."))
-            + '</div></div>',
+            + '</h3></div>' + "".join(baris) + '</div>',
             unsafe_allow_html=True,
         )
     with p2:
