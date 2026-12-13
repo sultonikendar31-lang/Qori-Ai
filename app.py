@@ -2027,8 +2027,9 @@ def _digit_arab_teks(nilai) -> str:
 
 def arab_angka_html(teks):
     """Digit + persen + kata Indonesia jadi Arab pada FRAGMEN TEKS saja. Tag,
-    atribut (CSS inline seperti width:33%), blok <style>/<script>, dan entitas
-    HTML (&#x27;) dilewati supaya gaya tampilan tidak pernah ikut berubah."""
+    atribut (CSS inline seperti width:33%), dan entitas HTML (&#x27;) dilewati
+    supaya gaya tampilan tidak pernah ikut berubah. Blok <style> ikut dipetakan
+    HANYA pada nilai content:"…" (teks yang benar-benar dibaca user)."""
     if not isinstance(teks, str) or not _arab_aktif():
         return teks
     if (not any("0" <= c <= "9" for c in teks) and "%" not in teks
@@ -2037,7 +2038,7 @@ def arab_angka_html(teks):
     bagian, i = [], 0
     for m in _PECAH_HTML_BQ.finditer(teks):
         bagian.append(_digit_arab_teks(_kata_arab(teks[i:m.start()])))
-        bagian.append(m.group())
+        bagian.append(_gaya_arab(m.group()))
         i = m.end()
     bagian.append(_digit_arab_teks(_kata_arab(teks[i:])))
     return "".join(bagian)
@@ -2048,6 +2049,35 @@ def angka_arab(nilai, kosong: str = "") -> str:
     if nilai is None or nilai == "":
         return kosong
     return arab_angka_html(str(nilai)) if _arab_aktif() else str(nilai)
+
+
+_CONTENT_BQ = re.compile(r"((?<![-\w])content\s*:\s*)(['\"])(.*?)\2")
+_GAYA_BUKA_BQ = re.compile(r"<\s*style\b", re.I)
+
+
+def arab_css(gaya):
+    """Teks yang ditulis lewat CSS `content:"…"` tetap terbaca mata, tapi bukan
+    bagian dari teks markup — jadi §BQ yang melewati <style> tidak pernah
+    menyentuhnya. Hanya nilai content yang dipetakan; selector, warna, px, dan
+    `justify-content:` tidak berubah satu byte pun."""
+    if not isinstance(gaya, str) or not _arab_aktif():
+        return gaya
+
+    def tukar(m):
+        kutip, isi = m.group(2), m.group(3)
+        if not isi.strip():
+            return m.group()
+        return m.group(1) + kutip + _digit_arab_teks(_kata_arab(isi)) + kutip
+
+    return _CONTENT_BQ.sub(tukar, gaya)
+
+
+def _gaya_arab(blok):
+    """Blok <style> tetap utuh KECUALI nilai `content:"…"`: itulah teks yang
+    dibaca user (caption kartu Dashboard, lencana notifikasi) tapi tidak lewat
+    jalur markup, jadi §BQ tidak pernah menyentuhnya. <script> dan tag biasa
+    tetap dikembalikan apa adanya."""
+    return arab_css(blok) if _GAYA_BUKA_BQ.match(blok) else blok
 
 
 # Nilai yang dikirim ke Supabase tetap Latin (kontrak kolom/CHECK + data lama),
@@ -2781,6 +2811,16 @@ _BQ_TAMBAHAN.update({
     "Kelas XI": "الفصل ١١",
     "kategori": "فئة",
     "sudah dinilai": "تم تقييمه",
+})
+# Gelombang 8 §BQ: caption yang lahir dari CSS `content:"…"` pada kartu fitur
+# Dashboard. arab_css() memakai kamus yang sama, jadi tanpa entri ini labelnya
+# tampil setengah Arab setengah Latin ("الجزء ٣٠ & Navigasi Ayat").
+_BQ_TAMBAHAN.update({
+    "Iqro', Tahsin, Tahfidz": "إقرأ، تحسين، تحفيظ",
+    "Evaluasi pemahaman": "تقييم الفهم",
+    "Progress belajar": "تقدّم التعلّم",
+    "Juz 30 & Navigasi Ayat": "الجزء ٣٠ وتصفّح الآيات",
+    "Tanya Seputar Al-Qur'an & Tajwid": "أسئلة عن القرآن والتجويد",
 })
 for _kk, _vv in _BQ_TAMBAHAN.items():
     _PETA_KATA_BQ.setdefault(_kk, _vv)
@@ -4440,7 +4480,7 @@ if BAHASA_ARAB:
     [data-testid="stSidebar"] .sb-brand { text-align: center; }
     </style>"""
 if _CSS_TEMA:
-    st.markdown(_CSS_TEMA, unsafe_allow_html=True)
+    st.markdown(arab_css(_CSS_TEMA), unsafe_allow_html=True)
 
 st.markdown("""
 <style>
@@ -12546,9 +12586,9 @@ st.markdown(
 )
 # Ulangi tema setelah CSS paksa agar mode Gelap benar-benar menang.
 if _CSS_TEMA:
-    st.markdown(_CSS_TEMA, unsafe_allow_html=True)
+    st.markdown(arab_css(_CSS_TEMA), unsafe_allow_html=True)
 if notif_belum:
-    lencana = str(notif_belum) if notif_belum < 10 else "9+"
+    lencana = angka_arab(str(notif_belum) if notif_belum < 10 else "9+")
     st.markdown(
         "<style>"
         ".st-key-notif_bell [data-testid='stPopover'] button::after{"
@@ -12571,7 +12611,7 @@ def _bulat_online(angka: int, ada_orang_lain: bool, nama_saya: str,
     berada di dalam `if menu == "Dashboard":`.
     """
     with st.container(key="online_btn"):
-        _angka = str(angka) if angka < 10 else "9+"
+        _angka = angka_arab(str(angka) if angka < 10 else "9+")
         _warna = "#22c55e" if ada_orang_lain else "#ef4444"
         st.markdown(
             "<style>"
