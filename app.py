@@ -102,8 +102,9 @@ MATERI_ASSET_DIR = ASSETS / "materi"
 # folder lokal khusus simulasi (data_simulasi/), lalu dijawab dengan balasan
 # sintetis yang bentuknya sama seperti PostgREST supaya alur aplikasi tetap
 # jalan tanpa menulis ke produksi. Operasi BACA tetap diizinkan.
-# Matikan: QORI_SIMULASI_LOKAL=0 di .env / Streamlit Secrets, atau penewel
-# "Simulasi Lokal" di halaman Pengaturan (khusus Pengelola, hanya sesi itu).
+# Matikan: QORI_SIMULASI_LOKAL=0 di .env / Streamlit Secrets. Kotak tampilan
+# penewel per-sesi pernah ada di halaman Pengaturan dan DIHAPUS (RONDE BS);
+# logika penahan tulis di bawah tetap utuh seperti semula.
 # ============================================================
 SIMULASI_DIR = BASE_DIR / "data_simulasi"
 SIMULASI_ENV = "QORI_SIMULASI_LOKAL"
@@ -36335,49 +36336,8 @@ def page_pengaturan():
             "Admin lain sedang mengubah Pengaturan, simpan bergantian ya.",
             "Another admin is editing Settings, please save one at a time.",
             "مدير آخر يعدّل الإعدادات، يرجى الحفظ بالتناوب."))
-    with st.expander("🧪 " + T("Simulasi Lokal — pengaman tulis Supabase",
-                               "Local simulation — Supabase write guard",
-                               "محاكاة محلية — حماية الكتابة"),
-                     expanded=_simulasi_lokal_aktif()):
-        st.markdown(T(
-            "Selama mode simulasi aktif, semua perintah UBAH (autosave, hasil ujian, "
-            "latihan, progress, rekaman, penilaian, notifikasi, pengaturan, presence) "
-            "ditahan sebelum masuk ke Supabase dan disimpan ke folder lokal "
-            f"`{SIMULASI_DIR.name}/`. Operasi baca tetap jalan; data produksi tidak "
-            "berubah.",
-            "While simulation is on, every write (autosave, exam results, practice, "
-            "progress, recordings, grading, notifications, settings, presence) is "
-            f"blocked before it reaches Supabase and stored locally in `{SIMULASI_DIR.name}/`. "
-            "Reads still work and production data stays untouched.",
-            "أثناء المحاكاة تُمنع كل عمليات الكتابة وتُحفظ محليًا."))
-        ukur, ket = st.columns([1, 2])
-        ukur.metric(T("Status", "Status", "الحالة"),
-                    "🧪 ON" if _simulasi_lokal_aktif() else "✍️ OFF")
-        ket.caption(T(
-            f"Tulisan yang ditahan sesi ini: {int(st.session_state.get('_simulasi_ditahan') or 0)}. "
-            f"Jurnal: {SIMULASI_DIR / 'tulis.jsonl'}",
-            f"Writes blocked this session: {int(st.session_state.get('_simulasi_ditahan') or 0)}. "
-            f"Journal: {SIMULASI_DIR / 'tulis.jsonl'}",
-            f"الكتابات الممنوعة في هذه الجلسة: {int(st.session_state.get('_simulasi_ditahan') or 0)}."))
-        if aku_pengelola():
-            st.checkbox(
-                T("Mode Simulasi Lokal (blokir semua tulis ke Supabase)",
-                  "Local simulation mode (block all Supabase writes)",
-                  "وضع المحاكاة المحلي"),
-                key="simulasi_lokal",
-                value=_simulasi_bawaan_aktif() if "simulasi_lokal" not in st.session_state
-                else bool(st.session_state.get("simulasi_lokal")),
-                help=T("Bawaan HIDUP di semua instance. Untuk mematikan permanen, isi "
-                       "QORI_SIMULASI_LOKAL=0 pada .env atau Streamlit Secrets. Perubahan "
-                       "di sini hanya berlaku untuk sesi browser ini.",
-                       "Default ON everywhere. To disable permanently set "
-                       "QORI_SIMULASI_LOKAL=0 in .env or Streamlit Secrets. This switch "
-                       "only affects the current browser session.",
-                       "الإيقاف الدائم بـ QORI_SIMULASI_LOKAL=0."))
-        else:
-            st.caption(T("Pengaturan mode simulasi hanya untuk Pengelola.",
-                         "Only Managers can change the simulation mode.",
-                         "الإعداد للمدير فقط."))
+    # RONDE BS: kotak tampilan penewel mode simulasi DIHAPUS dari halaman ini.
+    # Logika penahan tulis tetap utuh; kendali hanya lewat .env / Secrets.
 
     simpan_cfg = st.session_state.setdefault("pengaturan_tersimpan", {})
     defaults = {
