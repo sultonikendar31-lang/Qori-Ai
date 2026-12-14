@@ -3868,7 +3868,11 @@ def _kumpulkan_pengaturan() -> dict:
         "qori": qori,
         "tema": tema_aktif,
         "bahasa": bahasa_aktif,
-        "level": st.session_state.get("set_mode") or sebelumnya.get("level") or "Tahsin",
+        # RONDE BU: "set_mode" kini memilih HALAMAN awal, bukan mode belajar, jadi
+        # "Dashboard" tidak boleh tersimpan sebagai program. Mode lama tetap dipakai.
+        "level": (st.session_state.get("set_mode")
+                  if st.session_state.get("set_mode") in MODE_LIST
+                  else sebelumnya.get("level")) or "Tahsin",
         "level_iqro": st.session_state.get("set_iqro") or sebelumnya.get("level_iqro") or "Iqro' 3",
         "target": st.session_state.get("set_target", sebelumnya.get("target", 30)),
         "notifikasi": bool(st.session_state.get("set_reminder", sebelumnya.get("notifikasi", True))),
@@ -6393,7 +6397,11 @@ def _kumpulkan_state() -> dict:
     }
     favorites = state.get("favorites") if isinstance(state.get("favorites"), dict) else {}
     state["favorites"] = {
-        "mode": st.session_state.get("set_mode") or favorites.get("mode") or "",
+        # RONDE BU: sama seperti "level" - hanya mode belajar yang sah yang boleh
+        # masuk favorites; "Dashboard" (nama halaman) dilewati.
+        "mode": (st.session_state.get("set_mode")
+                 if st.session_state.get("set_mode") in MODE_LIST
+                 else favorites.get("mode")) or "",
         "materi": list(favorites.get("materi") or []),
     }
     state["notes"] = list(state.get("notes") or [])
@@ -6602,7 +6610,10 @@ def _terapkan_state_supabase(state: dict, preserve_xp: bool = True):
         "Pendaftaran", "Kelola Pengelola", "Pengaturan", "Setor Ngaji",
         "Riwayat Rekaman",
     }
-    if ui.get("menu") in menu_valid:
+    # RONDE BU: masuk ulang selalu mendarat di Dashboard. state.ui.menu memang
+    # halaman terakhir, tapi nilai itu boleh menang saat sesi DIPULIHKAN (reload /
+    # sambung kembali), bukan saat login baru. Benderanya dipasang di cabang login.
+    if ui.get("menu") in menu_valid and not st.session_state.get("_mendarat_dashboard"):
         st.session_state["menu"] = ui["menu"]
     ai = state.get("ai") or {}
     if isinstance(ai, dict):
@@ -8300,7 +8311,10 @@ def _tahap8_settings_dari_rpc(value) -> list[dict]:
 
 _TAHAP8_PEMETAAN_WIDGET = {
     "nama": "set_nama", "sekolah": "set_lembaga", "qori": "set_suara",
-    "level": "set_mode", "level_iqro": "set_iqro", "target": "set_target",
+    # RONDE BU: "level" sengaja TIDAK dipetakan ke "set_mode" lagi. Pilihan widget itu
+    # kini "Dashboard" saja, dan nilai mode lama ("Tahsin" dst.) akan ditolak
+    # st.selectbox karena berada di luar daftarnya. Field "level" tetap disimpan.
+    "level_iqro": "set_iqro", "target": "set_target",
     "notifikasi": "set_reminder", "huruf": "set_huruf",
     "kecepatan": "set_kecepatan", "autoplay": "set_autoplay",
     "tajwid": "set_tajwid", "notif_leader": "set_notif_leader",
@@ -10076,7 +10090,8 @@ def _tulis_widget_reset_aman(nilai):
 def _reset_pengaturan_terpilih_lokal():
     nilai = {
         "set_lembaga": "TPQ Nurul Ilmi",
-        "set_mode": "Tahsin", "set_iqro": "Iqro' 3", "set_target": 30,
+        # RONDE BU: satu-satunya pilihan widget kini "Dashboard".
+        "set_mode": "Dashboard", "set_iqro": "Iqro' 3", "set_target": 30,
         "set_huruf": "Sedang", "set_suara": QORI_LIST[0],
         "set_kecepatan": "Normal (1x)", "set_autoplay": True,
         "set_tajwid": True, "tema_aplikasi": "Terang",
@@ -10649,6 +10664,9 @@ def render_login():
                     st.session_state.user_role = peran
                     st.session_state.data["profil"].update({"nama": nama, "peran": peran})
                     st.session_state.menu = "Dashboard"
+                    # RONDE BU: tahan state.ui.menu (halaman terakhir) selama state
+                    # login dimuat -> masuk ulang selalu mulai dari Dashboard.
+                    st.session_state["_mendarat_dashboard"] = True
                     # RONDE BA: sesi baru = bendera sesi mati lama tidak berlaku lagi.
                     st.session_state.pop("_sesi_perlu_login_ulang", None)
                     st.session_state.pop("quiz", None)
@@ -10678,6 +10696,10 @@ def render_login():
                                      "gagal dimuat. Autosave dihentikan agar data lama tidak tertimpa. "
                                      "Coba lagi.")
                         st.stop()
+                    # RONDE BU: bendera selesai dipakai; Admin & Siswa mendarat di
+                    # Dashboard "Selamat Datang" (kartu mode & menu kiri tetap ada).
+                    st.session_state.pop("_mendarat_dashboard", None)
+                    st.session_state.menu = "Dashboard"
                     _muat_tahap9_supabase()
                     _catat_aktivitas_harian()
                     # Presence: langsung tulis begitu login berhasil (tanpa menunggu rerun).
@@ -36384,7 +36406,8 @@ def page_pengaturan():
         "set_nama": st.session_state.data.get("profil", {}).get("nama") or "Kendar Sultoni",
         "set_lembaga": "TPQ Nurul Ilmi",
         "set_email": st.session_state.data.get("profil", {}).get("email") or "",
-        "set_mode": "Tahsin", "set_iqro": "Iqro' 3", "set_target": 30,
+        # RONDE BU: pilihan halaman awal, bukan lagi daftar mode belajar.
+        "set_mode": "Dashboard", "set_iqro": "Iqro' 3", "set_target": 30,
         "set_huruf": "Sedang", "set_suara": QORI_LIST[0], "set_kecepatan": "Normal (1x)",
         "set_autoplay": True, "set_tajwid": True,
         "set_reminder": True, "set_jam": "19:00", "set_notif_leader": True,
@@ -36490,9 +36513,14 @@ def page_pengaturan():
                        "📚 ب. تفضيلات التعلم")):
         col1, col2 = st.columns(2)
         with col1:
+            # RONDE BU: isinya tinggal "Dashboard" (Iqro'/Tahsin/Tahfidz/Belajar Ngaji
+            # hilang sesuai permintaan). Simpanan lama dijepit lebih dulu karena
+            # st.selectbox menolak nilai session_state di luar daftar opsi.
+            if st.session_state.get("set_mode") != "Dashboard":
+                st.session_state["set_mode"] = "Dashboard"
             st.selectbox(T("Mode Default Saat Buka Aplikasi", "Default Mode on App Start",
                            "الوضع الافتراضي عند فتح التطبيق"),
-                         ["Iqro'", "Tahsin", "Tahfidz", "Belajar Ngaji"], key="set_mode",
+                         ["Dashboard"], key="set_mode",
                          on_change=autosave_supabase)
             st.selectbox(T("Level Iqro' Saat Ini", "Current Iqro' Level", "مستوى إقرأ الحالي"),
                          ["Iqro' 1", "Iqro' 2", "Iqro' 3", "Iqro' 4", "Iqro' 5",
@@ -36505,9 +36533,14 @@ def page_pengaturan():
             st.selectbox(T("Ukuran Huruf Al-Qur'an", "Qur'an Font Size", "حجم خط القرآن"),
                          ["Kecil", "Sedang", "Besar", "Sangat Besar"], key="set_huruf",
                          on_change=autosave_supabase)
+        # RONDE BU: "set_mode" bukan mode belajar lagi, jadi baris ini membaca mode
+        # Belajar sebenarnya dari carrier §BE (selalu salah satu MODE_LIST).
+        _mode_favorit = _pref_belajar_carrier().get("mode_aktif")
+        if _mode_favorit not in MODE_LIST:
+            _mode_favorit = "Tahsin"
         st.info(
             T("Mode favoritmu: ", "Your favorite mode: ", "وضعك المفضل: ")
-            + f"{st.session_state['set_mode']} | "
+            + f"{_mode_favorit} | "
             + T("Target: ", "Target: ", "الهدف: ")
             + f"{st.session_state['set_target']} "
             + T("menit/hari", "minutes/day", "دقيقة/يوم")
