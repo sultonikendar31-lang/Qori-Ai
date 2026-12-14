@@ -319,11 +319,11 @@ def _simulasi_balasan(nama, p):
                  "target": p.get("p_target"), "ok": True}], None
     if nama == "qori_progress_save":
         return [{"ok": True}], None
-    if nama in RESET_RPC_NAMES:
-        return [{"ok": True, "action_id": str(p.get("p_action_id") or ""),
-                 "username": akun, "clear_state": bool(p.get("p_clear_state")),
-                 "reset_siswa": bool(p.get("p_reset_siswa")),
-                 "categories": p.get("p_categories") or [], "created_at": waktu}], None
+    # RONDE BT2: balasan sintetis untuk RESET DIHAPUS. Selama ada, pengaman
+    # simulasi lokal membalas "ok: true" untuk qori_hasil_reset_save /
+    # qori_selective_reset_save, jadi tombol Reset terlihat berhasil padahal
+    # tidak ada satu baris produksi pun yang terhapus. Reset sekarang selalu
+    # lewat jaringan (lihat RESET_TEMBUS); kalau server menolak, pesannya jujur.
     if nama in ("qori_hasil_ujian_save", "qori_hasil_game_save"):
         baris = _simulasi_hasil_row(nama, p)
         with _SIMULASI_LOCK:
@@ -394,6 +394,10 @@ def _simulasi_tahan_rpc(nama, payload):
         return False, (None, None)
     if nama in SIMULASI_TEMBUS:
         # Presence bukan data uji: biarkan lewat ke jaringan (lihat RONDE S).
+        return False, (None, None)
+    if nama in RESET_TEMBUS:
+        # RONDE BT2: "Reset Data boleh tulis/hapus ke Supabase". Pengaman tetap
+        # menahan tulis lain, tetapi operasi reset harus sungguh sampai ke server.
         return False, (None, None)
     _simulasi_catat(nama, payload)
     if nama in SIMULASI_DITOLAK:
@@ -540,6 +544,11 @@ RESET_RPC_NAMES = frozenset({"qori_hasil_reset_save", "qori_selective_reset_save
 # RONDE AM: Riwayat Rekaman memakai RPC SENDIRI, bukan ikut p_categories reset
 # lama yang daftar kategorinya terkunci pada 5 nama.
 RESET_RPC_REKAMAN = "qori_rekaman_reset_semua"
+# RONDE BT2: pengecualian khusus halaman Reset Data. Pengaman simulasi lokal
+# menahan SEMUA tulis lain ke Supabase, tetapi tidak menahan reset, supaya
+# "Reset Nilai & Hasil" benar-benar menghapus baris produksi dan hasilnya
+# bertahan setelah refresh, di perangkat mana pun.
+RESET_TEMBUS = RESET_RPC_NAMES | {RESET_RPC_REKAMAN}
 MODE_COLOR = {"Iqro'": "#08ae7c", "Tahsin": "#1677e8", "Tahfidz": "#9145dc"}
 MODE_ICON = {"Iqro'": "📗", "Tahsin": "🎙️", "Tahfidz": "📚"}
 MODE_DESKRIPSI = {
@@ -5466,7 +5475,10 @@ def _rekaman_reset_supabase():
     ("gagal", pesan)= server menolak dengan alasan asli.
     """
     token = st.session_state.get("supabase_session_token") or ""
-    if _simulasi_lokal_aktif() or not token:
+    # RONDE BT2: pengaman tidak lagi menahan reset, jadi coba dulu ke Supabase.
+    # Fungsi belum terpasang / sesi belum ada tetap jatuh ke mode perangkat lewat
+    # `_galat_supabase_sementara` di bawah, tanpa pesan merah.
+    if not token:
         return "lokal", ""
     hasil, galat = _rpc_konten(RESET_RPC_REKAMAN, {"p_token": token}, timeout=60)
     if galat:
@@ -10185,6 +10197,34 @@ def _reset_terpilih_supabase(categories, checkpoint=None):
     })
     hasil = autosave_supabase()
     reset_terkonfirmasi = action["action_id"] in hasil.get("committed_action_ids", [])
+    # RONDE BT2: qori_selective_reset_save bisa belum terpasang di instance ini
+    # (PGRST202 = fungsi tidak ada, bukan jaringan sementara). Untuk kategori yang
+    # cakupannya sama, alihkan ke RPC reset lama yang SUDAH terpasang supaya Reset
+    # sungguh menghapus di Supabase. Kontrak SQL kedua fungsi ini sama-sama hanya
+    # untuk Pengelola "kendar sultoni", jadi pintu SUPER_ADMIN tidak melonggarkan apa
+    # pun. Kategori pengaturan / riwayat_ai / notifikasi TIDAK dijamin RPC lama, maka
+    # tidak pernah dialihkan.
+    galat = str(hasil.get("error_mentah") or hasil.get("error") or "")
+    boleh_ganti = ("nilai_hasil" in kategori
+                   and not (set(kategori) - {"nilai_hasil", "progress_ujian"})
+                   and str(st.session_state.get("user_username") or "").lower()
+                   in SUPER_ADMIN and _galat_rpc_belum_ada(galat))
+    if not reset_terkonfirmasi and boleh_ganti:
+        print("[QORI BT2] qori_selective_reset_save belum terpasang"
+              " -> pakai qori_hasil_reset_save", flush=True)
+        st.session_state["_autosave_shared_actions"] = [
+            item for item in (st.session_state.get("_autosave_shared_actions") or [])
+            if str(item.get("rpc") or "") != "qori_selective_reset_save"]
+        ganti = _antre_autosave_bersama({
+            "rpc": "qori_hasil_reset_save", "reset_siswa": True, "clear_state": False,
+            "baseline_history_ids": list(dict.fromkeys(
+                _identitas_hasil(row) for row in riwayat_baseline)),
+        })
+        hasil = autosave_supabase()
+        lolos = hasil.get("committed_action_ids", [])
+        reset_terkonfirmasi = (ganti["action_id"] in lolos
+                               or action["action_id"] in lolos)
+        hasil["reset_rpc"] = "qori_hasil_reset_save"
     if hasil.get("ok"):
         st.session_state.pop("_qori_reset_checkpoint", None)
     return {**hasil, "reset_committed": reset_terkonfirmasi, "categories": kategori}
@@ -36560,10 +36600,24 @@ def page_pengaturan():
         terakhir_auto = st.session_state.get("_autosave_last_success") or ""
         error_simpan = (st.session_state.get("_autosave_supabase_error")
                         or st.session_state.get("_settings_supabase_error") or "")
+        # RONDE BT2: `error_simpan` berisi teks RAMAH. Penanda teknis (PGRST202,
+        # HTTP 404/403, "Could not find the function") sudah dibuang _pesan_simpan_tampil,
+        # jadi halaman ini menyimpulkan "gagal" untuk hal yang mustahil berhasil
+        # dicoba ulang - persis tulisan "Gagal Tersimpan - Coba Lagi: Menunggu
+        # perbaikan server..." yang dilaporkan user. Sidebar sudah memakai bendera
+        # §AR; sekarang halaman mengikutinya, dan `_galat_supabase_sementara` ikut
+        # dibaca dari teks MENTAH.
+        galat_asli_bt2 = str(st.session_state.get("_autosave_error_mentah") or "")
+        sementara_bt2 = (_galat_supabase_sementara(error_simpan)
+                         or _galat_supabase_sementara(galat_asli_bt2))
         if st.session_state.get("_autosave_konflik"):
             # RONDE AP: bukan kotak merah, bukan teks RPC mentah.
             st.warning(_pesan_konflik_settings())
-        elif error_simpan and aku_pengelola() and _galat_supabase_sementara(error_simpan):
+        elif error_simpan and st.session_state.get("_autosave_skema_hasil"):
+            # RONDE AR (halaman, bukan cuma sidebar): server menolak skema ->
+            # info, bukan "Gagal Tersimpan".
+            st.info(_pesan_hasil_tertahan())
+        elif error_simpan and aku_pengelola() and sementara_bt2:
             # RONDE AL (Admin saja): satu baris kecil, 0 teks teknis.
             st.caption(_pesan_perangkat_sementara())
         elif error_simpan:
@@ -36826,11 +36880,15 @@ def page_pengaturan():
                                 hasil_reset = (_reset_terpilih_supabase(
                                     kategori_lain_am, checkpoint=snapshot) if kategori_lain_am
                                     else {"ok": True, "reset_committed": True, "categories": []})
-                                tahan_simulasi = (hasil_reset.get("ok")
-                                                  and hasil_reset.get("reset_committed")
-                                                  and _simulasi_lokal_aktif())
+                                # RONDE BT2: reset tidak lagi ditahan pengaman, jadi
+                                # "reset_committed" memang berarti sudah terhapus di
+                                # Supabase -> tahan_simulasi dilepas. Penanda "fungsi
+                                # belum ada" dibaca dari teks MENTAH, karena error yang
+                                # sudah dipangkas jadi pesan ramah tidak mengandung
+                                # PGRST202 lagi sehingga Reset jatuh ke merah palsu.
                                 belum_ada = _galat_supabase_sementara(
-                                    str(hasil_reset.get("error") or "")) or tahan_simulasi
+                                    str(hasil_reset.get("error_mentah")
+                                        or hasil_reset.get("error") or ""))
                                 # RONDE AM: rekaman DIHAPUS TERAKHIR supaya galat asli
                                 # pada kategori lain tidak meninggalkan setengah jalan.
                                 status_rekaman_am = ""
