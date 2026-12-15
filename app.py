@@ -1376,6 +1376,31 @@ VIDEO_YOUTUBE_BAIK = {
     "zV-q4VUjpng": "Surah Al-Mulk 1-12 Pelan & Tartil - NgajiBareng04",
     "-kSSVwAXgWk": "Menghafal Al-Quran Metode Tikrar - achmad akhyar",
     "br81uLeKIiQ": "Tips Murojaah Efektif Harian - Syaikh Khanova Maulana",
+    "80MqjI4CGmw": "Surat Adh-Dhuha Metode Ummi Ulang 10x | Juz 30 | Metode ummi | Hafalan - Dana Arifin",
+    "zqfyQMljpwU": "Lancar Baca Quran Irama Pelan & Santai Surat Al A'la | Latihan Tartil  - Radio Tajwid",
+    "P242jUznm24": "Bacaan Al Quran Merdu Surat Al Alaq - Murottal Juz Amma Anak Perempuan - Sahabat Qurani",
+    "1EF4wdcfRhc": "SURAH AL ASR METODE UMMI 20x | MUROTTAL SURAH AL ASR - Kaliza Official",
+    "dOYI8XXoAKc": "SURAT AL BALAD | Metode Ummi - Semoga Bermanfaat",
+    "56TzOfb9Pyk": "Murotal Anak Surat Al Buruj - Riko The Series (Qur'an Recitation for K - Riko The Series",
+    "vDnfrfuYzF0": "Murotal Anak Surat Al Fajr - Riko The Series (Qur'an Recitation for Ki - Riko The Series",
+    "qss98iNUDDE": "Murotal Anak Surat Al Falaq - Riko The Series (Qur'an Recitation for K - Riko The Series",
+    "ulrD5EhvbmM": "Surat Al-Fil - Muhammad Hadi Assegaf // Murottal - Muhammad Hadi",
+    "woVEgTL9sKc": "Bacaan AlQuran Merdu Surat Al Ghasyiyah -Murottal Juz Amma Anak Peremp - Sahabat Qurani",
+    "xZB8gDYwgAY": "Surat Al Ikhlas Murottal Animasi Bacaan Merdu Metode Ummi Anak 10x unt - Murottal Anak Animasi",
+    "e_WUQKvjhxg": "Surat Al-Insyirah Metode Ummi Ulang 10x | Juz 30 | Metode ummi | Hafal - Dana Arifin",
+    "bADY0I3LL_g": "MUROTAL SURAH AL-KAFIRUN (ORANG-ORANG KAFIR) | METODE UMMI - Ummi Foundation",
+    "YIfjkKGimOc": "SURAH AL KAUTSAR METODE UMMI 20 X | MUROTTAL SURAH AL KAUTSAR - Kaliza Official",
+    "pLuoCO3YR44": "SURAH AL LAHAB METODE UMMI 20 X | MUROTTAL SURAH AL LAHAB - Kaliza Official",
+    "uP759JXr_ic": "Murotal Anak Surat Al Lail - Riko The Series (Qur'an Recitation for Ki - Riko The Series",
+    "R7TbORWplpY": "Surat Al Maun - Muhammad Hadi Assegaf // Murottal - Muhammad Hadi",
+    "JQNzxg5QU6A": "Bacaan Al Quran Merdu Surat Al Qadr - Murottal Juz Amma Anak Perempuan - Sahabat Qurani",
+    "QEvjENV__9I": "Murotal Anak Surat An Naba' - Riko The Series (Qur'an Recitation for K - Riko The Series",
+    "YFWRxAkA5JA": "Surat An-Nas Metode Ummi Ulang 10x - Dana Arifin",
+    "vLffSJaEQMs": "SURAH AN NASR METODE UMMI 20 X | MUROTTAL SURAH AN NASR - Kaliza Official",
+    "S-GPRI-sKgQ": "Murotal Anak Surat Asy Syams - Riko The Series (Qur'an Recitation for  - Riko The Series",
+    "jp3wK4LtcHA": "Murotal Anak Surat At Thariq - Riko The Series (Qur'an Recitation for  - Riko The Series",
+    "qcsF8JeHlSE": "Surat At-Tin Metode Ummi Ulang 10x | Juz 30 | Metode ummi | Hafalan An - Dana Arifin",
+    "Oou3u_ZAQP0": "SURAH AL QURAISY METODE UMMI 20x | MUROTTAL SURAH AL QURAISY #playlist - Kaliza Official",
 }
 
 
@@ -1403,6 +1428,127 @@ VIDEO_PER_MATERI = {
 }
 VIDEO_MATERI = _yt_url("vD_YkumJebc")
 
+# --- RONDE BW: FALLBACK PER KATEGORI + MUROTTAL PER SURAH --------------------
+# Akar bug: baris kurikulum Tahfidz yang id-nya tidak ada di VIDEO_PER_MATERI
+# (mis. "Al-Ghasyiyah, Al-A'la, At-Tariq, Al-Buruj, dan An-Naba'") jatuh ke
+# VIDEO_MATERI = video Hijaiyah. Mulai RONDE BW setiap kategori punya video
+# cadangan sendiri dan materi Tahfidz dicari murottal surahnya lebih dulu.
+# Semua id di VIDEO_PER_SURAH lolos DUA gerbang pada 2026-12-15:
+# youtube.com/oembed HTTP 200 (masih ada DAN boleh di-embed) +
+# playabilityStatus halaman watch = "OK".
+VIDEO_PER_KATEGORI = {
+    "tahfidz": _yt_url("5XHX64w8kC4"),   # Murottal Anak: An-Nas, Al-Falaq, Al-Ikhlas
+    "tajwid": _yt_url("lhVAbd2uZ9M"),    # Belajar Makhraj Huruf Agar Fasih
+    "iqro'": _yt_url("xp8uT5t7xLA"),     # Belajar Baca Iqro' 1
+}
+VIDEO_PER_SURAH = {
+    "ad-dhuha": _yt_url("80MqjI4CGmw"),
+    "al-ala": _yt_url("zqfyQMljpwU"),
+    "al-alaq": _yt_url("P242jUznm24"),
+    "al-asr": _yt_url("1EF4wdcfRhc"),
+    "al-balad": _yt_url("dOYI8XXoAKc"),
+    "al-buruj": _yt_url("56TzOfb9Pyk"),
+    "al-fajr": _yt_url("vDnfrfuYzF0"),
+    "al-falaq": _yt_url("qss98iNUDDE"),
+    "al-fil": _yt_url("ulrD5EhvbmM"),
+    "al-ghasyiyah": _yt_url("woVEgTL9sKc"),
+    "al-ikhlas": _yt_url("xZB8gDYwgAY"),
+    "al-insyirah": _yt_url("e_WUQKvjhxg"),
+    "al-kafirun": _yt_url("bADY0I3LL_g"),
+    "al-kautsar": _yt_url("YIfjkKGimOc"),
+    "al-lahab": _yt_url("pLuoCO3YR44"),
+    "al-lail": _yt_url("uP759JXr_ic"),
+    "al-maun": _yt_url("R7TbORWplpY"),
+    "al-mulk": _yt_url("zV-q4VUjpng"),
+    "al-qadr": _yt_url("JQNzxg5QU6A"),
+    "an-naba": _yt_url("QEvjENV__9I"),
+    "an-nas": _yt_url("YFWRxAkA5JA"),
+    "an-nasr": _yt_url("vLffSJaEQMs"),
+    "asy-syams": _yt_url("S-GPRI-sKgQ"),
+    "at-tariq": _yt_url("jp3wK4LtcHA"),
+    "at-tin": _yt_url("qcsF8JeHlSE"),
+    "quraisy": _yt_url("Oou3u_ZAQP0"),
+}
+# Kunci pencarian (bentuk Indonesia + Arab) per surah, dipakai untuk teks materi.
+VIDEO_SURAH_ALIAS = {
+    "ad-dhuha": ["ad dhuha", "dhuha", "duha", "الضحى"],
+    "al-ala": ["al ala", "الأعلى", "الاعلى"],
+    "al-alaq": ["al alaq", "alaq", "العلق"],
+    "al-asr": ["al asr", "asr", "ashr", "العصر"],
+    "al-balad": ["al balad", "balad", "البلد"],
+    "al-buruj": ["al buruj", "buruj", "البروج"],
+    "al-fajr": ["al fajr", "fajr", "الفجر"],
+    "al-falaq": ["al falaq", "falaq"],
+    "al-fil": ["al fil", "fil", "الفيل"],
+    "al-ghasyiyah": ["al ghasyiyah", "ghasyiyah", "ghasyiah", "gasyiyah", "الغاشية"],
+    "al-ikhlas": ["al ikhlas", "ikhlas"],
+    "al-insyirah": ["al insyirah", "insyirah", "syarh", "الشرح"],
+    "al-kafirun": ["al kafirun", "kafirun", "الكافرون"],
+    "al-kautsar": ["al kautsar", "kautsar", "kausar", "الكوثر"],
+    "al-lahab": ["al lahab", "lahab", "المسد"],
+    "al-lail": ["al lail", "lail", "الليل"],
+    "al-maun": ["al maun", "maun", "الماعون"],
+    "al-mulk": ["al mulk", "mulk", "الملك"],
+    "al-qadr": ["al qadr", "qadr", "qadar", "القدر"],
+    "an-naba": ["an naba", "naba", "النبأ"],
+    "an-nas": ["an nas", "nas", "الناس"],
+    "an-nasr": ["an nasr", "nasr", "النصر"],
+    "asy-syams": ["asy syams", "syams", "shams", "الشمس"],
+    "at-tariq": ["at tariq", "tariq", "thariq", "الطارق"],
+    "at-tin": ["at tin", "tin", "التين"],
+    "quraisy": ["quraisy", "qureish", "quraysh", "قريش"],
+}
+# Nomor surah -> kunci, untuk materi yang kolom "surah"-nya sudah terisi angka.
+VIDEO_SURAH_NOMOR = {
+    67: "al-mulk",
+    78: "an-naba",
+    85: "al-buruj",
+    86: "at-tariq",
+    87: "al-ala",
+    88: "al-ghasyiyah",
+    89: "al-fajr",
+    90: "al-balad",
+    91: "asy-syams",
+    92: "al-lail",
+    93: "ad-dhuha",
+    94: "al-insyirah",
+    95: "at-tin",
+    96: "al-alaq",
+    97: "al-qadr",
+    103: "al-asr",
+    105: "al-fil",
+    106: "quraisy",
+    107: "al-maun",
+    108: "al-kautsar",
+    109: "al-kafirun",
+    110: "an-nasr",
+    111: "al-lahab",
+    112: "al-ikhlas",
+    113: "al-falaq",
+    114: "an-nas",
+}
+# Kata kunci metode hafalan -> video Tahfidz (tetap Tahfidz, bukan Hijaiyah).
+VIDEO_TAHFIDZ_TEKS = [
+    (("murojaah", "murajaah", "muroja'ah", "review hafalan", "menjaga hafalan"),
+     _yt_url("br81uLeKIiQ")),
+    (("tikrar", "tikrir", "metode menghafal", "cara menghafal", "menghafal",
+      "setoran", "ulang 10x", "talqin"), _yt_url("-kSSVwAXgWk")),
+]
+# Kata kunci topik tajwid -> video tajwid yang cocok.
+VIDEO_TAJWID_TEKS = [
+    (("qolqalah", "qalqalah", "pantulan", "memantul"), _yt_url("G_cLJJGtTgk")),
+    # Mim sukun dicek SEBELUM Nun Sukun: "idgham mimi" / "ikhfa syafawi"
+    # adalah hukum mim, tapi kata "idgham"/"ikhfa" ada di kelompok nun.
+    (("mim sukun", "mim mati", "syafawi", "idgham mimi", "ikhfa syafawi"),
+     _yt_url("ADnN9p7Neq4")),
+    (("nun sukun", "nun mati", "tanwin", "idgham", "ikhfa", "iqlab", "izhar"),
+     _yt_url("4powvv57gdY")),
+    (("waqaf", "ibtida", "berhenti membaca"), _yt_url("R23w_Hng-tA")),
+    (("mad ", "mad'", "thabi'i", "wajib muttashil", "harokat panjang", "bacaan panjang"),
+     _yt_url("xQSJPqwn3DY")),
+    (("makhraj", "makharij", "tempat keluar", "fasih"), _yt_url("lhVAbd2uZ9M")),
+]
+
 
 def _id_youtube(tautan):
     """Ambil video id dari watch/youtu.be/embed/shorts/live; kosong kalau bukan
@@ -1412,13 +1558,127 @@ def _id_youtube(tautan):
     return m.group(1) if m else ""
 
 
-def _video_materi(materi_id, tautan=""):
-    """Video untuk satu materi: tautan materi itu sendiri kalau masih hidup,
-    tautan lama yang sudah mati dibuang lalu ganti video materi / default."""
+def _kategori_kunci(kategori):
+    """Kunci kecil untuk VIDEO_PER_KATEGORI; 'Tahsin' dan 'Tajwid' satu jalur."""
+    k = str(kategori or "").strip().casefold().rstrip("'")
+    if k in ("tahfidz", "tahfidhz"):
+        return "tahfidz"
+    if k in ("tajwid", "tahsin", "tajweed"):
+        return "tajwid"
+    if k in ("iqro", "iqra", "iqro'", "belajar"):
+        return "iqro'"
+    return ""
+
+
+def _kata_kunci_video(teks):
+    """Normalisasi teks materi jadi satu baris kata kunci (huruf kecil,
+    apostrof hilang, tanda baca jadi spasi) untuk pencocokan surah/topik."""
+    t = str(teks or "").casefold()
+    for buang in ("'", "`", "\u2018", "\u2019"):
+        t = t.replace(buang, "")
+    for ganti in ("-", "_", ".", ",", ":", ";", "!", "?", "(", ")", "[", "]", "|", "/"):
+        t = t.replace(ganti, " ")
+    t = re.sub(r"\s+", " ", t)
+    t = t.replace("\u00a0", " ")
+    return " " + t.strip() + " "
+
+
+def _video_surah(teks):
+    """Cari nama surah di teks materi (judul/deskripsi/surah) -> murottalnya.
+
+    Yang dipilih adalah surah PALING AWAL disebut, bukan yang aliasnya paling
+    panjang: materi "Al-Ghasyiyah, Al-A'la, At-Tariq" tentang Al-Ghasyiyah."""
+    kunci = _kata_kunci_video(teks)
+    terawal = None
+    for nama, daftar_alias in VIDEO_SURAH_ALIAS.items():
+        for alias in daftar_alias:
+            a = _kata_kunci_video(alias).strip()
+            if not a:
+                continue
+            pos = kunci.find(" " + a + " ")
+            if pos >= 0:
+                kandidat = (pos, -len(a), nama)
+                if terawal is None or kandidat < terawal:
+                    terawal = kandidat
+    return VIDEO_PER_SURAH.get(terawal[2], "") if terawal else ""
+
+
+def _video_teks(teks, peta):
+    """Cocokkan kata kunci metode/topik terhadap teks materi."""
+    kunci = _kata_kunci_video(teks)
+    for kata, url in peta:
+        for k in kata:
+            kk = _kata_kunci_video(k).strip()
+            if kk and (" " + kk + " " in kunci or kk in kunci):
+                return url
+    return ""
+
+
+def _video_level_iqro(teks):
+    """'Iqro 3' / 'Level 3' di judul Iqro' -> video Iqro' level itu juga."""
+    m = re.search(r"iqro\D{0,3}(\d)", _kata_kunci_video(teks))
+    if not m:
+        m = re.search(r"(?:level|lv)\s*(\d)\s*(?:iqro|$)", _kata_kunci_video(teks))
+    if m:
+        return VIDEO_PER_MATERI.get("iqro" + m.group(1), "")
+    return ""
+
+
+# Video bawaan §BV dipetakan ke kategorinya supaya tautan lama yang tersimpan
+# di baris kurikulum (mis. video Hijaiyah yang tertempel di materi Tahfidz)
+# bisa dikenali sebagai SALAH KATEGORI dan diganti.
+VIDEO_KATEGORI_DARI_ID = {}
+for _mid, _url in VIDEO_PER_MATERI.items():
+    VIDEO_KATEGORI_DARI_ID[_id_youtube(_url)] = ("iqro'" if _mid.startswith("iqro")
+                                                 else "tajwid" if _mid.startswith("tajwid")
+                                                 else "tahfidz")
+for _k, _url in VIDEO_PER_KATEGORI.items():
+    VIDEO_KATEGORI_DARI_ID.setdefault(_id_youtube(_url), _k)
+for _url in VIDEO_PER_SURAH.values():
+    VIDEO_KATEGORI_DARI_ID.setdefault(_id_youtube(_url), "tahfidz")
+VIDEO_KATEGORI_DARI_ID[_id_youtube(VIDEO_MATERI)] = "iqro'"
+
+
+def _video_materi(materi_id, tautan="", kategori="", teks="", surah=None):
+    """Video untuk satu materi. Urutan: tautan materi (kalau masih hidup DAN
+    tidak bertentangan dengan kategori materi) -> peta per id -> murottal surah
+    -> kata kunci topik/metode -> cadangan KATEGORI -> cadangan global.
+
+    Cadangan per kategori adalah inti RONDE BW: materi Tahfidz tidak pernah
+    lagi jatuh ke video Mengenal Huruf Hijaiyah."""
     tautan = str(tautan or "").strip()
-    if not tautan or _id_youtube(tautan) in VIDEO_YOUTUBE_MATI:
-        return VIDEO_PER_MATERI.get(str(materi_id)) or VIDEO_MATERI
-    return tautan
+    k = _kategori_kunci(kategori)
+    vid = _id_youtube(tautan)
+    if tautan and not vid:
+        return tautan                                  # berkas video langsung (mp4/Drive)
+    salah_kategori = bool(vid) and bool(k) and VIDEO_KATEGORI_DARI_ID.get(vid) not in (None, k)
+    if tautan and vid not in VIDEO_YOUTUBE_MATI and not salah_kategori:
+        return tautan
+    tetap = VIDEO_PER_MATERI.get(str(materi_id))
+    if tetap:
+        return tetap
+    if k == "tahfidz":
+        try:
+            nom = int(str(surah or "").strip())
+        except Exception:
+            nom = 0
+        for coba in (VIDEO_PER_SURAH.get(VIDEO_SURAH_NOMOR.get(nom, ""), ""),
+                     _video_surah(teks), _video_teks(teks, VIDEO_TAHFIDZ_TEKS),
+                     VIDEO_PER_KATEGORI["tahfidz"]):
+            if coba:
+                return coba
+    if k == "tajwid":
+        # Kata kunci TOPIK didahulukan: materi "Tajwid: Nun Sukun (contoh:
+        # Surah An-Nas)" harus tetap video tajwid, bukan murottal Tahfidz.
+        for coba in (_video_teks(teks, VIDEO_TAJWID_TEKS),
+                     VIDEO_PER_KATEGORI["tajwid"]):   # tanpa murottal: jangan silang
+            if coba:
+                return coba
+    if k == "iqro'":
+        for coba in (_video_level_iqro(teks), VIDEO_PER_KATEGORI["iqro'"]):
+            if coba:
+                return coba
+    return VIDEO_MATERI
 KATEGORI_MATERI = ["Iqro'", "Tajwid", "Tahfidz"]
 NAMA_KATEGORI = {
     "Iqro'": ("Iqro'", "Iqro'", "إقرأ"),
@@ -1430,10 +1690,13 @@ TINGKAT_MATERI = ["Pemula", "Menengah", "Lanjutan", "Semua"]
 
 def _materi(id_, kategori, judul, deskripsi, durasi, level, lv,
             huruf, latin, arti, contoh, makhraj, tips, surah=None):
+    teks_cari = " ".join(str(x or "") for x in (id_, judul, deskripsi, contoh,
+                                                latin, arti, makhraj, tips))
     return {
         "id": id_, "kategori": kategori, "judul": judul, "deskripsi": deskripsi,
         "durasi": durasi, "level": level, "lv": lv, "huruf": huruf, "latin": latin,
-        "arti": arti, "contoh": contoh, "video": _video_materi(id_),
+        "arti": arti, "contoh": contoh,
+        "video": _video_materi(id_, "", kategori, teks_cari, surah),
         "makhraj": makhraj, "tips": tips, "surah": surah, "kustom": False,
     }
 
@@ -7802,6 +8065,11 @@ def _normalisasi_kurikulum(row: dict):
     kategori = _teks_konten(data, "kategori", "mode", "mapel") or "Iqro'"
     if kategori.casefold() == "tahsin":
         kategori = "Tajwid"
+    teks_cari = " ".join([materi_id, judul,
+                          _teks_konten(data, "deskripsi", "konten", "isi"),
+                          _teks_konten(data, "contoh"), _teks_konten(data, "latin"),
+                          _teks_konten(data, "huruf"), _teks_konten(data, "tips"),
+                          str(data.get("surah") or "")])
     return {
         "id": materi_id,
         "kategori": kategori,
@@ -7814,7 +8082,8 @@ def _normalisasi_kurikulum(row: dict):
         "latin": _teks_konten(data, "latin"),
         "arti": _teks_konten(data, "arti"),
         "contoh": _teks_konten(data, "contoh"),
-        "video": _video_materi(materi_id, _teks_konten(data, "video")),
+        "video": _video_materi(materi_id, _teks_konten(data, "video"),
+                               kategori, teks_cari, data.get("surah")),
         "makhraj": _teks_konten(data, "makhraj"),
         "tips": _teks_konten(data, "tips"),
         "surah": data.get("surah"),
@@ -34679,11 +34948,20 @@ def _video_boleh_diembed(vid: str) -> bool:
         return False
 
 
+def _teks_cari_materi(mat):
+    """Satu baris teks untuk mencocokkan surah/topik sebuah materi."""
+    return (" ".join(str(mat.get(x) or "") for x in
+                     ("id", "judul", "deskripsi", "contoh", "latin", "huruf",
+                      "makhraj", "tips")) + " " + str(mat.get("surah") or ""))
+
+
 def _kotak_video_pengucapan(mat, mid):
     """Kotak Video Cara Pengucapan: embed hanya untuk video yang terbukti bisa,
     selain itu tulisan + tombol "Buka di YouTube" (tab baru) + teks penjelasan
     tetap tampil, jadi tidak pernah ada kotak hitam 'Video tidak tersedia'."""
-    tautan = _video_materi(mid, mat.get("video"))
+    teks_cari = _teks_cari_materi(mat)
+    tautan = _video_materi(mid, mat.get("video"), mat.get("kategori"),
+                           teks_cari, mat.get("surah"))
     if not tautan:
         return
     judul_video = T("Video Cara Pengucapan", "Pronunciation Video",
@@ -34774,7 +35052,10 @@ def _kartu_materi(mat, status, selesai):
         st.markdown(f'<div class="mk-box mk-hijau">🧑‍🏫 <b>{T("Tips Guru", "Teacher Tips",
                                                                   "نصائح المعلم")}:</b> '
                     f'{opsi_aman(mat["tips"])}</div>', unsafe_allow_html=True)
-    if mat.get("video"):
+    # Materi berkategori dikenal (Iqro'/Tajwid/Tahfidz) selalu dapat video dari
+    # §BW walau Admin/Guru tidak mengisi link; kategori lain hanya kalau terisi
+    # supaya tidak ada video Hijaiyah nyasar ke materi Bahasa Arab.
+    if mat.get("video") or _kategori_kunci(mat.get("kategori")):
         _kotak_video_pengucapan(mat, mid)
     for i, b in enumerate(mat.get("berkas") or []):
         rel = str(b.get("rel") or "")
