@@ -5061,6 +5061,8 @@ button[data-testid="collapsedControl"] { display:flex !important;
   border:1px solid #ffffff24; color:#d6e5ff !important; text-decoration:none !important;
   font-size:11.5px; font-weight:600; }
 .sb-logout:hover { background:#ffffff12; color:#fff !important; }
+/* RONDE BX: jembatan penyimpanan "Tetap Masuk" tidak boleh memakan tempat. */
+.st-key-bx_jembatan { display:none !important; }
 .sb-mosque { height:70px; margin:14px -14px -16px; }
 .sb-mosque svg { width:100%; height:100%; display:block; }
 .sb-save { font-size:10px; line-height:1.55; color:#9fb4d6; text-align:center;
@@ -5299,6 +5301,13 @@ def aku_super_admin() -> bool:
 # Keluar (_lepas_sesi_tab) dan lewat sesi yang dicabut di server (revoked_at).
 SESI_PEGANGAN_UMUR_DETIK = 0
 
+# RONDE BX: khusus pegangan yang login-nya disetujui lewat kotak centang
+# "Tetap Masuk", umur simpannya 7 hari dan DIGESER setiap kali akun aktif.
+# Pegangan tab biasa (tanpa kotak centang) tetap memakai aturan RONDE BA di atas.
+SESI_INGAT_KUNCI = "qori_sesi"
+SESI_INGAT_UMUR_DETIK = 7 * 24 * 3600
+SESI_INGAT_GESER_DETIK = 300.0
+
 
 def _sesi_tab_store() -> dict:
     """Peta pegangan -> identitas, satu untuk seluruh proses server.
@@ -5353,9 +5362,21 @@ def _sesi_catat(event: str, **isi) -> None:
 def _sesi_disk_baca() -> dict:
     try:
         isi = json.loads(_sesi_disk_path().read_text(encoding="utf-8"))
-        return isi if isinstance(isi, dict) else {}
     except Exception:
         return {}
+    if not isinstance(isi, dict):
+        return {}
+    # RONDE BX: pegangan "Tetap Masuk" hangus 7 hari setelah terakhir aktif.
+    sekarang = time.time()
+    basi = [k for k, v in isi.items()
+            if isinstance(v, dict) and v.get("ingat")
+            and sekarang - float(v.get("waktu") or 0) > SESI_INGAT_UMUR_DETIK]
+    for kunci in basi:
+        isi.pop(kunci, None)
+    if basi:
+        _sesi_disk_tulis(isi)
+        _sesi_catat("ingat_kadaluarsa", jumlah=len(basi))
+    return isi
 
 
 def _sesi_disk_tulis(peta: dict) -> None:
@@ -5379,11 +5400,14 @@ def _pegang_sesi_tab(profil: dict) -> str:
         return ""
     pegangan = secrets.token_hex(16)
     sekarang = time.time()
+    # RONDE BX: default True supaya jalur login yang tidak mengirim flag
+    # (dan perilaku lama) tidak berubah diam-diam.
+    ingat = profil.get("ingat") is not False
     baris = {"token": token, "username": username,
              "nama": str(profil.get("nama") or ""),
              "peran": str(profil.get("peran") or ""),
              "level": str(profil.get("level") or ""),
-             "ua": _sesi_ua(), "waktu": sekarang}
+             "ua": _sesi_ua(), "waktu": sekarang, "ingat": bool(ingat)}
     simpan = _sesi_tab_store()
     with simpan["kunci"]:
         simpan["peta"][pegangan] = baris
@@ -5392,13 +5416,16 @@ def _pegang_sesi_tab(profil: dict) -> str:
                          if sekarang - float(v.get("waktu") or 0)
                          > SESI_PEGANGAN_UMUR_DETIK]:
                 simpan["peta"].pop(basi, None)
-    if baris["level"] == "super_admin":
+    # RONDE BX: dulu hanya super_admin; sekarang SEMUA akun yang minta
+    # "Tetap Masuk" (Admin maupun Siswa) punya salinan di disk.
+    if baris["level"] == "super_admin" or baris["ingat"]:
         peta = {k: v for k, v in _sesi_disk_baca().items()
                 if SESI_PEGANGAN_UMUR_DETIK <= 0
                 or sekarang - float(v.get("waktu") or 0) <= SESI_PEGANGAN_UMUR_DETIK}
         peta[pegangan] = baris
         _sesi_disk_tulis(peta)
     st.session_state["_sesi_pegangan"] = pegangan
+    st.session_state["_sesi_ingat"] = bool(baris["ingat"])
     try:
         st.query_params["sesi"] = pegangan
     except Exception:
@@ -5414,6 +5441,10 @@ def _pulihkan_sesi_tab() -> bool:
         pegangan = str(st.query_params.get("sesi") or "")
     except Exception:
         pegangan = ""
+    if len(pegangan) < 16:
+        # RONDE BX: browser yang sama dikenali dari cookie "qori_sesi" walau
+        # URL-nya polos -> tutup browser lalu buka lagi langsung masuk.
+        pegangan = _bx_kuki_pegangan()
     if len(pegangan) < 16:
         return False
     sekarang = time.time()
@@ -5440,6 +5471,7 @@ def _pulihkan_sesi_tab() -> bool:
     st.session_state.user_role = str(baris.get("peran") or "")
     st.session_state["pengelola_level"] = str(baris.get("level") or "")
     st.session_state["_sesi_pegangan"] = pegangan
+    st.session_state["_sesi_ingat"] = bool(baris.get("ingat", True))
     if not st.session_state.get("menu"):
         st.session_state.menu = "Dashboard"
     if not _muat_data_pengguna_supabase():
@@ -5448,10 +5480,16 @@ def _pulihkan_sesi_tab() -> bool:
         for kunci in ("supabase_session_token", "user_username", "user_name",
                       "user_role", "pengelola_level", "_sesi_pegangan"):
             st.session_state.pop(kunci, None)
+        # RONDE BX: gerbang login membaca st.session_state.user_name sebagai
+        # atribut, jadi kuncinya WAJIB tetap ada (isi "", bukan hilang).
+        st.session_state.user_name = ""
+        st.session_state.user_role = ""
         _sesi_catat("pulih_gagal", akun=str(baris.get("username") or ""))
         return False
     with simpan["kunci"]:
         simpan["peta"][pegangan] = {**baris, "waktu": sekarang}
+    # RONDE BX: 7 hari dihitung dari TERAKHIR AKTIF, salinan disk ikut digeser.
+    _sesi_disk_geser(pegangan)
     # RONDE BA: tab yang dipulihkan punya sesi hidup -> bendera lama dibuang.
     st.session_state.pop("_sesi_perlu_login_ulang", None)
     _sesi_catat("pulih", akun=str(baris.get("username") or ""),
@@ -5463,6 +5501,8 @@ def _pulihkan_sesi_tab() -> bool:
 def _lepas_sesi_tab() -> None:
     """Hapus pegangan saat logout: tab lain dengan akun sama tidak terpengaruh."""
     pegangan = str(st.session_state.pop("_sesi_pegangan", "") or "")
+    st.session_state.pop("_sesi_ingat", None)
+    st.session_state["_bx_lupa"] = True  # RONDE BX: browser ini harus lupa
     akun = " ".join(str(st.session_state.get("user_username") or "").lower().split())
     if pegangan:
         simpan = _sesi_tab_store()
@@ -5477,6 +5517,121 @@ def _lepas_sesi_tab() -> None:
         except Exception:
             pass
     _sesi_catat("keluar", akun=akun)
+
+
+# ---------------------------------------------------------------------------
+# RONDE BX: sekali login harus TETAP di dalam aplikasi - pindah menu, F5,
+# didiamkan lama, sampai browser ditutup lalu dibuka kembali. RONDE U/BA sudah
+# memulihkan tab lewat ?sesi=... di URL, tetapi URL itu hilang ketika browser
+# dibuka lagi dari bookmark tanpa parameter.
+#
+# Streamlit 1.67 tidak punya API penyimpanan milik browser, tetapi cookie dari
+# permintaan awal bisa DIBACA lewat st.context.cookies. Jadi:
+#   tulis    -> st.html (JavaScript di dokumen utama) menyimpan pegangan ke
+#               cookie + localStorage;
+#   baca     -> sisi server membaca cookie, tanpa muat ulang halaman;
+#   cadangan -> kalau cookie tidak sampai (browser memblokir cookie), skrip di
+#               halaman login mengarahkan sekali ke ?sesi=... dan tidak pernah
+#               mengulang percobaan yang sama (anti-loop).
+# Tombol Keluar melepas pegangan server DAN menghapus isi penyimpanan browser.
+# 0 username / 0 sandi / 0 data siswa diubah: yang berubah hanya cara login
+# disimpan.
+# ---------------------------------------------------------------------------
+
+
+def _bx_pegangan_sah(nilai) -> str:
+    """Hanya pegangan hex keluaran secrets.token_hex(16) yang boleh dipakai."""
+    teks = str(nilai or "").strip().lower()
+    if len(teks) != 32 or any(c not in "0123456789abcdef" for c in teks):
+        return ""
+    return teks
+
+
+def _bx_kuki_pegangan() -> str:
+    """Pegangan dari cookie permintaan awal (st.context.cookies, Streamlit 1.67)."""
+    try:
+        return _bx_pegangan_sah(dict(st.context.cookies or {}).get(SESI_INGAT_KUNCI))
+    except Exception:
+        return ""
+
+
+def _bx_skrip(aksi, pegangan=""):
+    """Satu-satunya tempat teks JavaScript penyimpanan sesi ditulis."""
+    pegangan = _bx_pegangan_sah(pegangan)
+    kunci = SESI_INGAT_KUNCI
+    coba = "%s#coba" % kunci
+    if aksi == "lupa":
+        inti = ("try{var K='%s';document.cookie=K+'=;path=/;max-age=0;SameSite=Lax';"
+                "if(location.protocol==='https:'){document.cookie=K+'"
+                "=;path=/;max-age=0;SameSite=Lax;Secure';}"
+                "localStorage.removeItem(K);localStorage.removeItem('%s');}catch(e){}"
+                ) % (kunci, coba)
+    elif aksi == "simpan":
+        inti = ("try{var K='%s',H='%s';if(H){"
+                "var aman=(location.protocol==='https:')?';Secure':'';"
+                "document.cookie=K+'='+H+';path=/;max-age=%d;SameSite=Lax'+aman;"
+                "localStorage.setItem(K,H);localStorage.removeItem('%s');}}catch(e){}"
+                ) % (kunci, pegangan, int(SESI_INGAT_UMUR_DETIK), coba)
+    else:
+        inti = ("try{var K='%s';"
+                "if(!/[?&]sesi=/.test(location.search)){"
+                "var h='';var c=document.cookie.match(/(?:^|; )%s=([0-9a-f]{32})/);"
+                "if(c){h=c[1];}"
+                "if(!h){var s=localStorage.getItem(K)||'';"
+                "if(/^[0-9a-f]{32}$/.test(s)){h=s;}}"
+                "if(/^[0-9a-f]{32}$/.test(h)&&localStorage.getItem('%s')!==h){"
+                "localStorage.setItem('%s',h);"
+                "var q=new URLSearchParams(location.search);q.set('sesi',h);"
+                "location.replace(location.pathname+'?'+q.toString());}}}catch(e){}"
+                ) % (kunci, kunci, coba, coba)
+    return "<script>" + inti + "</script>"
+
+
+def _bx_jembatan(aksi, pegangan=""):
+    """Pasang skrip di wadah sidebar tersembunyi: 0 perubahan tinggi layout."""
+    if aksi == "simpan":
+        pegangan = _bx_pegangan_sah(pegangan)
+        if not pegangan:
+            return
+    else:
+        pegangan = ""
+    try:
+        with st.sidebar.container(key="bx_jembatan"):
+            st.html(_bx_skrip(aksi, pegangan), unsafe_allow_javascript=True)
+    except Exception:
+        pass
+
+
+def _bx_jembatan_sesi():
+    """Perbarui penyimpanan browser pada setiap halaman yang sudah login."""
+    pegangan = _bx_pegangan_sah(st.session_state.get("_sesi_pegangan"))
+    if not pegangan:
+        return
+    if not st.session_state.get("_sesi_ingat", True):
+        _bx_jembatan("lupa")   # kotak centang dimatikan: jangan diingatkan
+        return
+    _bx_jembatan("simpan", pegangan)
+    sekarang = time.time()
+    if sekarang - float(st.session_state.get("_bx_geser") or 0) > SESI_INGAT_GESER_DETIK:
+        st.session_state["_bx_geser"] = sekarang
+        _sesi_disk_geser(pegangan)
+
+
+def _bx_jembatan_pulihkan():
+    """Di halaman login: kenali browser lama, atau lupakan habis tombol Keluar."""
+    if st.session_state.pop("_bx_lupa", False):
+        _bx_jembatan("lupa")
+    else:
+        _bx_jembatan("pulih")
+
+
+def _sesi_disk_geser(pegangan):
+    """Geser waktu terakhir aktif pada salinan disk (7 hari mulai dari sini)."""
+    peta = _sesi_disk_baca()
+    baris = peta.get(pegangan)
+    if isinstance(baris, dict):
+        peta[pegangan] = {**baris, "waktu": time.time()}
+        _sesi_disk_tulis(peta)
 
 
 
@@ -10945,6 +11100,8 @@ def render_login():
                       ":material/lock: كلمة المرور"), type="password",
                     placeholder=T("Masukkan password", "Enter password", "أدخل كلمة المرور"),
                 )
+                # RONDE BY: checkbox "Tetap Masuk" DIHAPUS dari tampilan.
+                # Fungsi tetap hidup: flag dikunci True di penerbitan pegangan.
                 masuk = st.form_submit_button(
                     T("Masuk", "Log in", "دخول"), type="primary", use_container_width=True,
                     icon=":material/arrow_forward:",
@@ -11049,6 +11206,8 @@ def render_login():
                         "token": st.session_state.get("supabase_session_token") or "",
                         "username": username, "nama": nama, "peran": peran,
                         "level": st.session_state.get("pengelola_level") or "",
+                        # RONDE BX: hanya cara login disimpan yang berubah.
+                        "ingat": True,  # RONDE BY: selalu aktif, 0 centangan
                     })
                     hasil_simpan = save_all_data()
                     if not hasil_simpan.get("ok"):
@@ -11073,6 +11232,7 @@ if not st.session_state.user_name:
 _muat_aset_global_supabase()
 if not st.session_state.user_name:
     render_login()
+    _bx_jembatan_pulihkan()  # RONDE BX: kenali browser lama / lupakan habis keluar
     st.stop()
 
 if not _muat_tahap7_supabase():
@@ -12270,6 +12430,7 @@ def nav_button(label: str, key: str, target: str, sub_mode: str | None = None,
 
 
 _an_slot()  # RONDE AN: wadah audio murottal yang bertahan lintas halaman
+_bx_jembatan_sesi()  # RONDE BX: "Tetap Masuk" disimpan di browser ini
 
 with st.sidebar:
     st.markdown(
@@ -12379,8 +12540,24 @@ with st.sidebar:
     elif st.session_state.get("supabase_users_error"):
         st.caption(T("Galat Supabase: ", "Supabase error: ", "خطأ Supabase: ")
                    + opsi_aman(st.session_state["supabase_users_error"]))
-    if st.button(T("Keluar", "Log out", "تسجيل الخروج"), key="logout",
-                 use_container_width=True):
+    # RONDE BX: tombol Keluar WAJIB konfirmasi dulu supaya tidak kepencet.
+    _bx_ya_keluar = False
+    if st.session_state.get("_konfirmasi_keluar"):
+        st.warning(T("Yakin mau keluar?", "Log out?", "تسجيل الخروج؟"))
+        _bx_col_batal, _bx_col_ya = st.columns(2)
+        if _bx_col_batal.button(T("Batal", "Cancel", "إلغاء"), key="logout_batal",
+                                use_container_width=True):
+            st.session_state.pop("_konfirmasi_keluar", None)
+            st.rerun()
+        _bx_ya_keluar = bool(_bx_col_ya.button(
+            T("Ya, Keluar", "Yes, log out", "نعم، خروج"), key="logout_ya",
+            type="primary", use_container_width=True))
+    elif st.button(T("Keluar", "Log out", "تسجيل الخروج"), key="logout",
+                   use_container_width=True):
+        st.session_state["_konfirmasi_keluar"] = True
+        st.rerun()
+    if _bx_ya_keluar:
+        st.session_state.pop("_konfirmasi_keluar", None)
         if st.session_state.get("supabase_session_token") and (
                 st.session_state.get("_autosave_shared_actions")
                 or st.session_state.get("_autosave_failed_sig")):
