@@ -4807,6 +4807,30 @@ if tema == "Gelap":
       background-color:#1E293B !important; color:#FAFAFA !important;
     }
     </style>"""
+elif tema == "Terang":
+    # RONDE BZ: Mode Terang tetap memakai sidebar navy, dan blok brand di
+    # bawah memaksa "[data-testid=stSidebar] * {color:#fff}". Aturan latar
+    # alert hanya ada di blok Gelap, jadi kotak st.warning "Yakin mau keluar?"
+    # (juga success/error/info sidebar) mewarisi latar pastel tema terang +
+    # teks putih: terukur 1,05:1 dan tidak terbaca. Cabang ini hanya untuk
+    # sidebar Mode Terang; kotak di area utama sudah bernilai teks gelap.
+    _CSS_TEMA = """<style>
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"],
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlert"] {
+      background-color:#FFFFFF !important;
+    }
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] p,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] span,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] b,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] strong,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] code,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] small,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlertContainer"] a,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlert"] p,
+    [data-testid="stApp"] [data-testid="stSidebar"] [data-testid="stAlert"] span {
+      color:#102448 !important;
+    }
+    </style>"""
 if BAHASA_ARAB:
     _CSS_TEMA += """<style>
     html, body, .stApp, [data-testid="stSidebar"],
