@@ -1349,7 +1349,76 @@ MATERI = {
 # ---------------------------------------------------------------------------
 # Kurikulum materi lengkap
 # ---------------------------------------------------------------------------
-VIDEO_MATERI = "https://www.youtube.com/watch?v=3h0aGg8w6aA"
+# --- RONDE BV: VIDEO CARA PENGUCAPAN PER MATERI -----------------------------
+# VIDEO_MATERI lama (id 3h0aGg8w6aA) sudah dihapus YouTube: youtube.com/oembed
+# membalas HTTP 404 sehingga kotaknya jadi "Video tidak tersedia". Semua id di
+# bawah dicek satu per satu pada 2026-12-15 lewat DUA probe: youtube.com/oembed
+# harus HTTP 200 (masih ada DAN boleh di-embed) dan playabilityStatus dari
+# halaman watch harus "OK". Probe-nya terbukti membedakan keadaan, bukan cuma
+# "halaman ada": video berhak siar (sorotan liga) dibalas HTTP 401 = embedding
+# dimatikan, video hilang dibalas 404.
+VIDEO_YOUTUBE_MATI = {"3h0aGg8w6aA"}
+VIDEO_YOUTUBE_BAIK = {
+    "vD_YkumJebc": "Mengenal Huruf Hijaiyah (Part 1) - Sunatman Dunia",
+    "xp8uT5t7xLA": "Belajar Baca Iqro' 1 (Hal 1-9) - Belajar Ngaji Iqro",
+    "L45EOtEppac": "Belajar Membaca Iqro' 2 - Belajar Ngaji Iqro",
+    "0-3cJnI9hrE": "Belajar Baca Iqro' 3, Bagian 1 - Belajar Ngaji Iqro",
+    "lAlBmWr8H04": "Belajar Membaca Iqro' 4 - Belajar Ngaji Iqro",
+    "VFqbTVKK77c": "Belajar Membaca Iqro' 5 - Belajar Ngaji Iqro",
+    "QaQXIrs8hwg": "Belajar Membaca Iqro' 6 - Belajar Ngaji Iqro",
+    "lhVAbd2uZ9M": "Belajar Makhraj Huruf Agar Fasih - Belajar Tajwid Pemula",
+    "4powvv57gdY": "Hukum Nun Mati & Tanwin - ALMUSTARI Madrasah Online",
+    "xQSJPqwn3DY": "Mad Thabi'i: Pengertian & Contoh - ALMUSTARI",
+    "G_cLJJGtTgk": "Qalqalah Shugra, Kubra, Akbar - ALMUSTARI",
+    "ADnN9p7Neq4": "Hukum Mim Mati - ALMUSTARI Madrasah Online",
+    "R23w_Hng-tA": "Cara Berwaqaf pada Ayat Panjang - Uda Ridwan",
+    "5XHX64w8kC4": "Murottal Anak: An-Nas, Al-Falaq, Al-Ikhlas (10x) - Zona Putih",
+    "zV-q4VUjpng": "Surah Al-Mulk 1-12 Pelan & Tartil - NgajiBareng04",
+    "-kSSVwAXgWk": "Menghafal Al-Quran Metode Tikrar - achmad akhyar",
+    "br81uLeKIiQ": "Tips Murojaah Efektif Harian - Syaikh Khanova Maulana",
+}
+
+
+def _yt_url(vid):
+    return "https://www.youtube.com/watch?v=" + vid
+
+
+VIDEO_PER_MATERI = {
+    "iqro1": _yt_url("xp8uT5t7xLA"),
+    "iqro2": _yt_url("L45EOtEppac"),
+    "iqro3": _yt_url("0-3cJnI9hrE"),
+    "iqro4": _yt_url("lAlBmWr8H04"),
+    "iqro5": _yt_url("VFqbTVKK77c"),
+    "iqro6": _yt_url("QaQXIrs8hwg"),
+    "tajwid1": _yt_url("lhVAbd2uZ9M"),
+    "tajwid2": _yt_url("4powvv57gdY"),
+    "tajwid3": _yt_url("xQSJPqwn3DY"),
+    "tajwid4": _yt_url("G_cLJJGtTgk"),
+    "tajwid5": _yt_url("ADnN9p7Neq4"),
+    "tajwid6": _yt_url("R23w_Hng-tA"),
+    "tahfidz1": _yt_url("5XHX64w8kC4"),
+    "tahfidz2": _yt_url("zV-q4VUjpng"),
+    "tahfidz3": _yt_url("-kSSVwAXgWk"),
+    "tahfidz4": _yt_url("br81uLeKIiQ"),
+}
+VIDEO_MATERI = _yt_url("vD_YkumJebc")
+
+
+def _id_youtube(tautan):
+    """Ambil video id dari watch/youtu.be/embed/shorts/live; kosong kalau bukan
+    YouTube (berkas video langsung)."""
+    m = re.search(r"(?:v=|youtu\.be/|/embed/|/shorts/|/live/)([0-9A-Za-z_-]{11})",
+                  str(tautan or ""))
+    return m.group(1) if m else ""
+
+
+def _video_materi(materi_id, tautan=""):
+    """Video untuk satu materi: tautan materi itu sendiri kalau masih hidup,
+    tautan lama yang sudah mati dibuang lalu ganti video materi / default."""
+    tautan = str(tautan or "").strip()
+    if not tautan or _id_youtube(tautan) in VIDEO_YOUTUBE_MATI:
+        return VIDEO_PER_MATERI.get(str(materi_id)) or VIDEO_MATERI
+    return tautan
 KATEGORI_MATERI = ["Iqro'", "Tajwid", "Tahfidz"]
 NAMA_KATEGORI = {
     "Iqro'": ("Iqro'", "Iqro'", "إقرأ"),
@@ -1364,7 +1433,7 @@ def _materi(id_, kategori, judul, deskripsi, durasi, level, lv,
     return {
         "id": id_, "kategori": kategori, "judul": judul, "deskripsi": deskripsi,
         "durasi": durasi, "level": level, "lv": lv, "huruf": huruf, "latin": latin,
-        "arti": arti, "contoh": contoh, "video": VIDEO_MATERI,
+        "arti": arti, "contoh": contoh, "video": _video_materi(id_),
         "makhraj": makhraj, "tips": tips, "surah": surah, "kustom": False,
     }
 
@@ -7745,7 +7814,7 @@ def _normalisasi_kurikulum(row: dict):
         "latin": _teks_konten(data, "latin"),
         "arti": _teks_konten(data, "arti"),
         "contoh": _teks_konten(data, "contoh"),
-        "video": _teks_konten(data, "video") or VIDEO_MATERI,
+        "video": _video_materi(materi_id, _teks_konten(data, "video")),
         "makhraj": _teks_konten(data, "makhraj"),
         "tips": _teks_konten(data, "tips"),
         "surah": data.get("surah"),
@@ -34591,6 +34660,72 @@ def _tambah_materi_guru():
             st.rerun()
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def _video_boleh_diembed(vid: str) -> bool:
+    """True hanya kalau YouTube mengonfirmasi video ini ada DAN boleh di-embed.
+    Id yang sudah diverifikasi manual tidak pernah menyentuh jaringan; sisanya
+    (tautan buatan Pengaturan Materi) dicek sekali per id per proses."""
+    if not vid or vid in VIDEO_YOUTUBE_MATI:
+        return False
+    if vid in VIDEO_YOUTUBE_BAIK:
+        return True
+    try:
+        req = Request("https://www.youtube.com/oembed?url="
+                      + quote(_yt_url(vid), safe="") + "&format=json",
+                      headers={"User-Agent": "QORI-AI/1.0"})
+        with urlopen(req, timeout=4) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
+def _kotak_video_pengucapan(mat, mid):
+    """Kotak Video Cara Pengucapan: embed hanya untuk video yang terbukti bisa,
+    selain itu tulisan + tombol "Buka di YouTube" (tab baru) + teks penjelasan
+    tetap tampil, jadi tidak pernah ada kotak hitam 'Video tidak tersedia'."""
+    tautan = _video_materi(mid, mat.get("video"))
+    if not tautan:
+        return
+    judul_video = T("Video Cara Pengucapan", "Pronunciation Video",
+                    "فيديو النطق")
+    st.markdown(f"**🎬 {judul_video}**")
+    vid = _id_youtube(tautan)
+    if not vid:
+        st.video(tautan)
+        st.link_button(T("🔗 Buka Video", "🔗 Open Video", "🔗 افتح الفيديو"),
+                       tautan, use_container_width=True)
+        return
+    if _video_boleh_diembed(vid):
+        st.video(tautan)
+        if vid in VIDEO_YOUTUBE_BAIK:
+            st.caption("🎬 " + VIDEO_YOUTUBE_BAIK[vid])
+    else:
+        st.markdown(
+            '<div class="mk-box mk-kuning">⚠️ <b>'
+            + opsi_aman(T("Video tidak dapat diputar di sini",
+                          "This video cannot be played here",
+                          "لا يمكن تشغيل الفيديو هنا")) + '</b> · '
+            + opsi_aman(T("Silakan buka video langsung di YouTube untuk "
+                          "mendengar contoh pengucapannya.",
+                          "Open the video on YouTube to hear the pronunciation.",
+                          "افتح الفيديو على يوتيوب لسماع طريقة النطق."))
+            + '</div>', unsafe_allow_html=True)
+        penjelasan = (str(mat.get("makhraj") or "").strip()
+                      or str(mat.get("tips") or "").strip()
+                      or str(mat.get("deskripsi") or "").strip()
+                      or str(mat.get("latin") or "").strip()
+                      or str(mat.get("huruf") or "").strip())
+        if penjelasan:
+            st.markdown(
+                '<div class="mk-box mk-biru">🗣️ <b>'
+                + opsi_aman(T("Cara Pengucapan", "Pronunciation",
+                              "طريقة النطق")) + ':</b> '
+                + opsi_aman(penjelasan) + '</div>', unsafe_allow_html=True)
+    st.link_button(T("▶️ Buka di YouTube", "▶️ Open on YouTube",
+                     "▶️ افتح على يوتيوب"), _yt_url(vid),
+                   use_container_width=True)
+
+
 def _kartu_materi(mat, status, selesai):
     mid = mat["id"]
     kat = _bahasa_nama_kategori(mat.get("kategori") or "")
@@ -34640,9 +34775,7 @@ def _kartu_materi(mat, status, selesai):
                                                                   "نصائح المعلم")}:</b> '
                     f'{opsi_aman(mat["tips"])}</div>', unsafe_allow_html=True)
     if mat.get("video"):
-        st.markdown(f"**🎬 {T('Video Cara Pengucapan', 'Pronunciation Video',
-                              'فيديو النطق')}**")
-        st.video(mat["video"])
+        _kotak_video_pengucapan(mat, mid)
     for i, b in enumerate(mat.get("berkas") or []):
         rel = str(b.get("rel") or "")
         aset = _aset_data(rel)
