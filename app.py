@@ -36258,15 +36258,10 @@ def page_quran():
     # Al-Qur'an (Admin & Siswa) atas perintah user. Helper `_juz30_*`,
     # konstanta `_JUZ30_KEY`/`_JUZ30_NOMOR`, CSS §CG #1677E8, sticky guard
     # §CI dibiarkan utuh — perintah §CL = "jangan ubah fungsi Qori/Pengaturan".
-    # Caption pengantar (37 surah An-Naba'→An-Nas) KEMBALI (rollback §CK Edit C).
-    st.caption(
-        T("Memutar 37 surah Juz 30 (An-Naba' → An-Nas) tanpa jeda dengan qori ",
-          "Plays the 37 surahs of Juz 30 (An-Naba' → An-Nas) back-to-back with the ",
-          "تشغيل ٣٧ سورة من الجزء ٣٠ (النبأ → الناس) متصلة بصوت ")
-        + f"**{nama_qori}**"
-        + T(" (Qori Aktif). Tetap jalan walau pindah halaman.",
-            " (active Qori). Keeps playing when you change pages.",
-            " (القارئ النشط). يستمر حتى عند تغيير الصفحة."))
+    # §CN: caption pengantar playlist (turunan §CK Edit C) DIHAPUS atas perintah
+    # user — tersisa baris "Qori Aktif", tombol Putar/Hentikan Murottal, dan
+    # toggle transliterasi latin. Tombol §CL TIDAK dikembalikan; yang hilang
+    # hanya teks keterangan, mesin audio / qori / Pengaturan tetap utuh.
     # §AV: dulu tanpa key -> nilainya hilang tiap rerun; sekarang ikut kunci per akun.
     _jaga_preferensi_tampilan()
     tampil_latin = st.toggle(
