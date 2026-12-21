@@ -13805,6 +13805,75 @@ st.markdown(
 # Ulangi tema setelah CSS paksa agar mode Gelap benar-benar menang.
 if _CSS_TEMA:
     st.markdown(arab_css(_CSS_TEMA), unsafe_allow_html=True)
+# ============================================================================
+# RONDE CO — bulatan (knob) st.toggle dibuat BIRU dan kontras di DUA tema.
+#
+# akar masalah (diukur lewat CDP pada Streamlit 1.67, bukan dugaan):
+#   * `input[role="switch"]` = elemen tersembunyi di dalam <span> 1x1 px.
+#     Seluruh selector RONDE CG (`[role="switch"]`, `[role="switch"] >
+#     div:first-of-type`) karenanya TIDAK PERNAH menempel ke bagian yang
+#     terlihat — CG hanya efektif di tema Terang karena bawaan Streamlit.
+#   * struktur visual asli: label > div(track) > div(knob), dua-duanya tanpa
+#     data-testid. Aturan RONDE BI di `_CSS_TEMA`
+#     (`label > div:not([data-testid]) div:not([data-testid])`)
+#     mewarnai track DAN knob dengan warna yang sama rata, dan blok tema
+#     diulang SETELAH CSS paksa (:13806) -> di mode Gelap knob hilang.
+#     Terukur: track rgb(30,41,59) == knob rgb(30,41,59), OFF dan ON.
+# Perbaikan: selector menarget track + knob sungguhan, ditulis SETELAH pengulangan
+# tema, dan diskop `:has(> label > span > input[role="switch"])` supaya lima
+# st.checkbox asli (kotak centang) tidak ikut berubah warnanya. Tidak ada
+# perubahan fungsi: nilai tetap True/False, key + on_change + autosave utuh.
+# ============================================================================
+if tema == "Gelap":
+    st.markdown("""
+<style>
+/* ===== RONDE CO-GELAP: knob BIRU terang + track ON biru / OFF abu kontras ===== */
+[data-testid="stApp"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]) > label > div:not([data-testid]):first-of-type > div:not([data-testid]),
+[data-testid="stSidebar"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]) > label > div:not([data-testid]):first-of-type > div:not([data-testid]) {
+  background-color: #38A1FF !important;
+  border: 0 !important;
+  opacity: 1 !important;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.92), 0 1px 3px rgba(0,0,0,0.65) !important;
+}
+[data-testid="stApp"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:not(:checked)) > label > div:not([data-testid]):first-of-type,
+[data-testid="stSidebar"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:not(:checked)) > label > div:not([data-testid]):first-of-type {
+  background-color: #3A4152 !important;
+  border: 1px solid #55617A !important;
+  opacity: 1 !important;
+}
+[data-testid="stApp"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:checked) > label > div:not([data-testid]):first-of-type,
+[data-testid="stSidebar"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:checked) > label > div:not([data-testid]):first-of-type {
+  background-color: #1677E8 !important;
+  border: 1px solid #1677E8 !important;
+  opacity: 1 !important;
+}
+</style>
+""", unsafe_allow_html=True)
+else:
+    st.markdown("""
+<style>
+/* ===== RONDE CO-TERANG: knob BIRU + track ON biru / OFF abu terang ===== */
+[data-testid="stApp"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]) > label > div:not([data-testid]):first-of-type > div:not([data-testid]),
+[data-testid="stSidebar"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]) > label > div:not([data-testid]):first-of-type > div:not([data-testid]) {
+  background-color: #1F7FE8 !important;
+  border: 0 !important;
+  opacity: 1 !important;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.95), 0 1px 3px rgba(0,0,0,0.28) !important;
+}
+[data-testid="stApp"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:not(:checked)) > label > div:not([data-testid]):first-of-type,
+[data-testid="stSidebar"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:not(:checked)) > label > div:not([data-testid]):first-of-type {
+  background-color: #C7D2E3 !important;
+  border: 1px solid #A9B7D0 !important;
+  opacity: 1 !important;
+}
+[data-testid="stApp"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:checked) > label > div:not([data-testid]):first-of-type,
+[data-testid="stSidebar"] [data-testid="stCheckbox"]:has(> label > span > input[role="switch"]:checked) > label > div:not([data-testid]):first-of-type {
+  background-color: #1677E8 !important;
+  border: 1px solid #1677E8 !important;
+  opacity: 1 !important;
+}
+</style>
+""", unsafe_allow_html=True)
 # RONDE CE: khusus akun Pengelola. Dropdown "pilih kolom" dan kotak "Type to search"
 # punya Streamlit dirender dengan tema TERANG (config.toml base="light") dan dropdownnya
 # keluar lewat portal di luar [data-testid="stApp"], sementara aturan global mode Gelap
