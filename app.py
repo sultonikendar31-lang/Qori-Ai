@@ -32347,9 +32347,10 @@ def page_belajar():
                                       key="tampilkan_terjemahan",
                                       on_change=_ubah_preferensi_tampilan)
 
-        # Murottal per surat menggunakan Qori Abdurrahman Al-Aus(y),
-        # ditampilkan di atas daftar ayat seperti Al-Qur'an Digital.
-        nama_qori, url_audio = audio_qori("Ausy", nomor)
+        # §CH: murottal per surat ikut qori pilihan user (dulu hardcode "Ausy",
+        # jadi walaupun sudah pilih Mishary di Pengaturan > Suara Qori, Tahsin
+        # tetap bersuara Al-Ausy). Sisa perilaku Tahsin tidak berubah.
+        nama_qori, url_audio = audio_qori(qori_terpilih(), nomor)
         st.caption(f"🎙️ Murottal surat oleh {nama_qori}")
         _an_tombol(url_audio, nama_qori, nomor, key=f"an_audio_tahsin_{nomor}",
                label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
@@ -32412,7 +32413,8 @@ def page_belajar():
                                 key=_kunci_sembunyi,
                                 on_change=_sinkron_preferensi_belajar)
         # Terjemahan tetap tampil sebagai clue, sekalipun teks Arab disembunyikan.
-        nama_qori, url_audio = audio_qori("Ausy", nomor)
+        # §CH: qori Tahfidz ikut pilihan user, sama seperti Tahsin.
+        nama_qori, url_audio = audio_qori(qori_terpilih(), nomor)
         st.caption(f"🎙️ Murottal surat oleh {nama_qori}")
         _an_tombol(url_audio, nama_qori, nomor, key=f"an_audio_tahfidz_{nomor}",
                label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
