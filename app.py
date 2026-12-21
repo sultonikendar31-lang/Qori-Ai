@@ -1649,11 +1649,112 @@ def _an_tekan(url, qori, surah):
 
 
 def _an_slot():
-    """Wadah audio permanen: selalu elemen pertama di sidebar, tidak dibuang saat pindah halaman."""
+    """Wadah audio permanen: selalu elemen pertama di sidebar, tidak dibuang saat pindah halaman.
+    §CG: kalau Juz 30 Full aktif, slot ini menaruh pemutar playlist (satu qori,
+    37 surah An-Naba' → An-Nas, otomatis lanjut tanpa jeda). Slot murottal biasa
+    sengaja dilewati agar dua sumber suara tidak tabrakan."""
+    j30 = _juz30_status()
     d = _an_status()
     with st.sidebar.container(key="qori_slot_audio"):
+        if j30:
+            _juz30_render(j30)
+            return
         if d.get("jalan") and d.get("url"):
             _qori_audio(d["url"], autoplay=True)
+
+
+# ============================================================================
+# RONDE CG — JUZ 30 FULL (satu qori, 37 surah 78→114, lanjut otomatis)
+# ----------------------------------------------------------------------------
+# Streamlit tidak menerima event `ended` dari browser, jadi playlist-nya
+# dijalankan lewat <audio> + <script> kecil yang ditulis ke container permanen
+# `qori_slot_audio` (satu-satunya wadah DOM yang tidak di-remount tiap rerun).
+# Qori dikunci saat tombol ditekan supaya di tengah playlist tidak berpindah
+# suara walau user ganti preferensi di tab lain.
+# ============================================================================
+_JUZ30_KEY = "_juz30_full"
+_JUZ30_NOMOR = list(range(78, 115))  # An-Naba' (78) .. An-Nas (114) = 37 surah
+
+
+def _juz30_daftar_url(qori_pilihan: str) -> list:
+    """URL audio Juz 30 untuk qori terpilih; qori custom (aset) disaring karena
+    hanya surah satuan, bukan 37 surah penuh."""
+    urls = []
+    for n in _JUZ30_NOMOR:
+        _, u = audio_qori(qori_pilihan, n)
+        if not isinstance(u, str) or u.startswith(QORI_KUSTOM_PUL):
+            return []
+        urls.append(u)
+    return urls
+
+
+def _juz30_mulai():
+    """Tombol Putar Juz 30 Full dipencet — kunci qori + daftar URL."""
+    q = qori_terpilih()
+    urls = _juz30_daftar_url(q)
+    if not urls:
+        st.session_state[_JUZ30_KEY] = None
+        return
+    st.session_state[_JUZ30_KEY] = {
+        "qori": q,
+        "urls": urls,
+        "sig": hashlib.sha1("|".join(urls).encode("utf-8")).hexdigest()[:12],
+    }
+    # Jangan ada 2 sumber suara sekaligus: matikan murottal satu-surah kalau ada.
+    d = _an_status()
+    if d.get("jalan"):
+        d["jalan"] = False
+        d["url"] = ""
+        d["qori"] = ""
+        d["surah"] = 0
+        d["wall"] = 0.0
+        st.session_state[AN_AUDIO_KEY] = d
+
+
+def _juz30_henti():
+    """Tombol Hentikan Juz 30 Full dipencet."""
+    st.session_state.pop(_JUZ30_KEY, None)
+
+
+def _juz30_status():
+    """Playlist aktif atau None. Kunci qori yang sama harus tetap dipakai."""
+    d = st.session_state.get(_JUZ30_KEY)
+    if not isinstance(d, dict) or not d.get("urls"):
+        return None
+    # Kalau user mengganti qori di Pengaturan, playlist lama dihentikan —
+    # bukan berganti suara di tengah jalan (itu justru yang membuat "tercampur").
+    if qori_terpilih() != d.get("qori"):
+        st.session_state.pop(_JUZ30_KEY, None)
+        return None
+    return d
+
+
+def _juz30_render(j30: dict):
+    """Embed <audio> + JS pemutar Urutan 78→114 yang otomatis ganti src saat
+    satu surah selesai. st.html dipakai (bukan st.markdown) supaya <script>
+    tidak disanitasi. `data-jz30` flag menjaga agar script yang jalan ulang
+    tidak me-restart audio yang sedang berjalan."""
+    urls_json = json.dumps(j30["urls"])
+    st.html(
+        "<div style='padding:8px 10px;border-radius:10px;background:#0B4FA8;"
+        "color:#fff;font-weight:600;font-size:12px;margin-bottom:4px;'>"
+        "🎧 Juz 30 Full · An-Naba' → An-Nas · "
+        "<span id='jz30-nomor'>78</span>/114</div>"
+        "<audio id='jz30-a' autoplay playsinline "
+        "style='width:100%;height:36px;'></audio>"
+        "<script>(function(){"
+        "var el=document.getElementById('jz30-a');"
+        "if(!el||el.dataset.jz30==='1'){return;}"
+        "el.dataset.jz30='1';"
+        "var U=" + urls_json + ";var i=0;"
+        "var lb=document.getElementById('jz30-nomor');"
+        "function go(){el.src=U[i];var p=el.play();"
+        "if(p&&p.catch)p.catch(function(){});"
+        "if(lb)lb.textContent=String(" + str(_JUZ30_NOMOR[0]) + "+i);}"
+        "el.addEventListener('ended',function(){i++;if(i<U.length){go();}});"
+        "el.addEventListener('error',function(){i++;if(i<U.length){go();}});"
+        "go();})()</script>"
+    )
 
 
 def _an_tombol(url, qori, surah, key, label_putar, label_henti, petunjuk=True):
@@ -5364,6 +5465,53 @@ div[data-testid="stMetric"] label { color:#607492; }
 @media(max-width:900px) {
  .hero h1 {font-size:38px;} .hero-art {font-size:65px; right:2%;}
  .feature-grid {grid-template-columns:repeat(2,1fr);}
+}
+</style>
+""", unsafe_allow_html=True)
+
+# ============================================================================
+# RONDE CG — Toggle st.toggle() solid & jelas di SEMUA akun (Admin + Siswa)
+# dan SEMUA tema (Terang + Gelap).
+#
+# Masalah: Streamlit 1.67 me-render "bulatan" (thumb) toggle pakai
+# `bodyText` (Terang) atau `bgColor` (Gelap) — warnanya gelap dan bercampur
+# dengan track yang juga gelap di Tema Gelap, jadi terlihat transparan/pudar.
+# Aturan RONDE BI di `_CSS_TEMA` (`[data-testid="stCheckbox"] label > div > div`)
+# malah menyamakan warna thumb dengan track (dua-duanya #1E293B) — inilah
+# pemicu utama "bulatannya hilang".
+#
+# Aturan di bawah menimpanya lewat (0,5,1) > (0,4,3) dan TIDAK menyentuh fungsi
+# toggle (nilai tetap True/False, tetap autosave, tetap on_change).
+# ============================================================================
+st.markdown("""
+<style>
+/* ===== RONDE CG: st.toggle() solid (track BIRU/ABU + thumb PUTIH) ===== */
+[data-testid="stApp"] [role="switch"],
+[data-testid="stSidebar"] [role="switch"] {
+  opacity: 1 !important;
+  border: 0 !important;
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,0.10) !important;
+  transition: background-color 150ms ease !important;
+}
+[data-testid="stApp"] [role="switch"][aria-checked="true"],
+[data-testid="stSidebar"] [role="switch"][aria-checked="true"] {
+  background-color: #1677E8 !important;
+}
+[data-testid="stApp"] [role="switch"][aria-checked="false"],
+[data-testid="stSidebar"] [role="switch"][aria-checked="false"] {
+  background-color: #B8C4D9 !important;
+}
+/* Thumb = bulatan PUTIH solid, 100% opacity, ada bayangan tipis.
+   Selector (0,5,1) ditambahkan untuk mengalahkan aturan RONDE BI di `_CSS_TEMA`
+   (0,4,3) yang menyamakan warna thumb dengan track. */
+[data-testid="stApp"] [data-testid="stCheckbox"] [role="switch"] > div:first-of-type,
+[data-testid="stSidebar"] [data-testid="stCheckbox"] [role="switch"] > div:first-of-type,
+[data-testid="stApp"] [role="switch"] > div:first-of-type,
+[data-testid="stSidebar"] [role="switch"] > div:first-of-type {
+  background-color: #FFFFFF !important;
+  opacity: 1 !important;
+  border: 0 !important;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.55) !important;
 }
 </style>
 """, unsafe_allow_html=True)
@@ -9249,6 +9397,14 @@ def _tahap8_terapkan_pengaturan_widget(remote: dict, fields=None):
         if fields is not None and field not in fields:
             continue
         if field not in remote:
+            continue
+        # §CG: qori KEKUNCI di sisi klien — begitu user sudah memilih salah satu
+        # qori yang sah pada sesi ini, nilai remote tidak boleh menimpa pilihan
+        # itu lagi (bias terjadi saat `changed_fields` pasca-autosave memuat
+        # "qori", saat 2 sesi akun sama balapan, atau saat `_qori_merge_base`
+        # basi). Muat awal tetap jalan karena `set_suara` belum ada di
+        # session_state saat itu, sehingga `in qori_opsi()` bernilai False.
+        if field == "qori" and st.session_state.get(kunci) in qori_opsi():
             continue
         if field in ("sekolah", "email") or remote[field] not in (None, ""):
             st.session_state[kunci] = remote[field] if remote[field] is not None else ""
@@ -36046,6 +36202,33 @@ def page_quran():
                label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
                label_henti=T("⏸️  Hentikan Murottal", "⏸️  Stop Murottal",
                              "⏸️  إيقاف الترتيل"))
+    # §CG: tombol Juz 30 Full — 37 surah An-Naba' (78) → An-Nas (114) memakai
+    # qori aktif saat ditekan, lanjut otomatis tanpa jeda, tidak kecampur.
+    _j30 = _juz30_status()
+    if _j30:
+        st.button(
+            "⏹️  " + T("Hentikan Juz 30 Full", "Stop Full Juz 30", "⏹️  إيقاف الجزء ٣٠ كاملاً"),
+            key="cg_juz30_henti", on_click=_juz30_henti)
+        st.caption(
+            "🎧 " + T("Sedang memutar Juz 30 Full · ", "Now playing Full Juz 30 · ",
+                      "🎧 يُشغَّل الجزء ٣٠ كاملاً · ")
+            + f"{nama_qori} · An-Naba' (78) → An-Nas (114). "
+            + T("Qori terkunci selama playlist berjalan.",
+                "The qari is locked while the playlist runs.",
+                "القارئ مثبّت أثناء تشغيل القائمة."))
+    else:
+        st.button(
+            "🎧  " + T("Putar Juz 30 Full (78-114)", "Play Full Juz 30 (78-114)",
+                       "🎧  تشغيل الجزء ٣٠ كاملاً (78-114)"),
+            key="cg_juz30_mulai", on_click=_juz30_mulai)
+        st.caption(
+            T("Memutar 37 surah Juz 30 (An-Naba' → An-Nas) tanpa jeda dengan qori ",
+              "Plays the 37 surahs of Juz 30 (An-Naba' → An-Nas) back-to-back with the ",
+              "تشغيل ٣٧ سورة من الجزء ٣٠ (النبأ → الناس) متصلة بصوت ")
+            + f"**{nama_qori}**"
+            + T(" (Qori Aktif). Tetap jalan walau pindah halaman.",
+                " (active Qori). Keeps playing when you change pages.",
+                " (القارئ النشط). يستمر حتى عند تغيير الصفحة."))
     # §AV: dulu tanpa key -> nilainya hilang tiap rerun; sekarang ikut kunci per akun.
     _jaga_preferensi_tampilan()
     tampil_latin = st.toggle(
