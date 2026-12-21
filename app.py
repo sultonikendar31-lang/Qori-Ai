@@ -36239,27 +36239,19 @@ def page_quran():
                label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
                label_henti=T("⏸️  Hentikan Murottal", "⏸️  Stop Murottal",
                              "⏸️  إيقاف الترتيل"))
-    # §CG: tombol Juz 30 Full — 37 surah An-Naba' (78) → An-Nas (114) memakai
-    # qori aktif saat ditekan, lanjut otomatis tanpa jeda, tidak kecampur.
-    _j30 = _juz30_status()
-    if _j30:
-        st.button(
-            "⏹️  " + T("Hentikan Juz 30 Full", "Stop Full Juz 30", "⏹️  إيقاف الجزء ٣٠ كاملاً"),
-            key="cg_juz30_henti", on_click=_juz30_henti)
-        st.caption(
-            "🎧 " + T("Sedang memutar Juz 30 Full · ", "Now playing Full Juz 30 · ",
-                      "🎧 يُشغَّل الجزء ٣٠ كاملاً · ")
-            + f"{nama_qori} · An-Naba' (78) → An-Nas (114). "
-            + T("Qori terkunci selama playlist berjalan.",
-                "The qari is locked while the playlist runs.",
-                "القارئ مثبّت أثناء تشغيل القائمة."))
-    else:
-        st.button(
-            "🎧  " + T("Putar Juz 30 Full (78-114)", "Play Full Juz 30 (78-114)",
-                       "🎧  تشغيل الجزء ٣٠ كاملاً (78-114)"),
-            key="cg_juz30_mulai", on_click=_juz30_mulai)
-        # §CK: caption pengantar Juz 30 Full (37 surah An-Naba'→An-Nas tanpa
-        # jeda) dibuang atas perintah user; tombol tetap berfungsi.
+    # §CL: tombol playlist Juz 30 (mulai + henti) DIHAPUS total dari halaman
+    # Al-Qur'an (Admin & Siswa) atas perintah user. Helper `_juz30_*`,
+    # konstanta `_JUZ30_KEY`/`_JUZ30_NOMOR`, CSS §CG #1677E8, sticky guard
+    # §CI dibiarkan utuh — perintah §CL = "jangan ubah fungsi Qori/Pengaturan".
+    # Caption pengantar (37 surah An-Naba'→An-Nas) KEMBALI (rollback §CK Edit C).
+    st.caption(
+        T("Memutar 37 surah Juz 30 (An-Naba' → An-Nas) tanpa jeda dengan qori ",
+          "Plays the 37 surahs of Juz 30 (An-Naba' → An-Nas) back-to-back with the ",
+          "تشغيل ٣٧ سورة من الجزء ٣٠ (النبأ → الناس) متصلة بصوت ")
+        + f"**{nama_qori}**"
+        + T(" (Qori Aktif). Tetap jalan walau pindah halaman.",
+            " (active Qori). Keeps playing when you change pages.",
+            " (القارئ النشط). يستمر حتى عند تغيير الصفحة."))
     # §AV: dulu tanpa key -> nilainya hilang tiap rerun; sekarang ikut kunci per akun.
     _jaga_preferensi_tampilan()
     tampil_latin = st.toggle(
