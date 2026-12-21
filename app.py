@@ -4668,11 +4668,11 @@ def _sinkron_preferensi_belajar():
 def _kumpulkan_pengaturan() -> dict:
     mirror = st.session_state.get("_tampilan_aktif", {}) or {}
     sebelumnya = st.session_state.get("data_tersimpan") or {}
-    qori = st.session_state.get("set_suara")
-    if qori not in qori_opsi():
-        qori = sebelumnya.get("qori")
-    if qori not in qori_opsi():
-        qori = QORI_LIST[0]
+    # §CI: SATU-SATUNYA sumber kebenaran = `qori_terpilih()`. Payload
+    # autosave sekarang memakai urutan yang sama persis dengan yang dibaca
+    # SEMUA halaman, jadi tidak mungkin halaman menampilkan Mishary tapi
+    # autosave mengirim Ausy ke server.
+    qori = qori_terpilih()
     tema_aktif = next(
         (v for v in (st.session_state.get("tema_aplikasi"), mirror.get("tema"),
                      sebelumnya.get("tema"), tema)
@@ -4722,11 +4722,44 @@ def _kumpulkan_pengaturan() -> dict:
 
 
 def qori_terpilih() -> str:
+    """§CI: SATU-SATUNYA sumber kebenaran untuk pilihan qori di SEMUA halaman
+    (Al-Qur'an Juz 30, Tahsin, Tahfidz, Ujian, Juz 30 Full, preview tes suara,
+    dst.). Tidak ada lagi call-site yang baca `set_suara` atau hardcode sendiri.
+
+    Urutan:
+      1. `_qori_user_pick` — sentinel yang HANYA ditulis oleh callback
+         selectbox Pengaturan (`_ubah_qori_user`) di sesi ini, jadi
+         remote/autosave/kanonis/rollback tidak bisa menghapunya.
+      2. `set_suara`       — kunci widget selectbox (fallback saat sentinel
+         belum sempat terisi, mis. setelah rollback "Reset yang Dipilih"
+         menulis kunci widget langsung, atau di sesi lama sebelum §CI).
+      3. `data_tersimpan.qori` — nilai server (untuk sesi yang baru login
+         dan belum pernah ganti qori).
+      4. `QORI_LIST[0]` (Mishary) — pengguna yang benar-benar belum pernah
+         memilih sama sekali. "Abdurrahman Al Ausy" TIDAK lagi jadi
+         default senyap; ia hanya muncul kalau user memang menyimpannya.
+    """
+    sticky = st.session_state.get("_qori_user_pick")
+    if sticky in qori_opsi():
+        return sticky
     pilihan = st.session_state.get("set_suara")
     if pilihan in qori_opsi():
         return pilihan
     pilihan = (st.session_state.get("data_tersimpan") or {}).get("qori")
     return pilihan if pilihan in qori_opsi() else QORI_LIST[0]
+
+
+def _ubah_qori_user():
+    """§CI: callback khusus selectbox Pengaturan > Suara Qori.
+
+    Menulis sentinel sticky `_qori_user_pick` (tidak pernah disentuh code
+    path lain) lalu meneruskan ke `autosave_supabase` seperti biasa. Ini
+    yang menjamin "Qori Aktif" di halaman Al-Qur'an/Tahsin/Tahfidz = yang
+    user pilih, walau autosave ke Supabase gagal atau 2 sesi balapan."""
+    pilihan = st.session_state.get("set_suara")
+    if pilihan in qori_opsi():
+        st.session_state["_qori_user_pick"] = pilihan
+    autosave_supabase()
 
 _CSS_TEMA = ""
 if tema == "Gelap":
@@ -9398,13 +9431,17 @@ def _tahap8_terapkan_pengaturan_widget(remote: dict, fields=None):
             continue
         if field not in remote:
             continue
-        # §CG: qori KEKUNCI di sisi klien — begitu user sudah memilih salah satu
-        # qori yang sah pada sesi ini, nilai remote tidak boleh menimpa pilihan
-        # itu lagi (bias terjadi saat `changed_fields` pasca-autosave memuat
-        # "qori", saat 2 sesi akun sama balapan, atau saat `_qori_merge_base`
-        # basi). Muat awal tetap jalan karena `set_suara` belum ada di
-        # session_state saat itu, sehingga `in qori_opsi()` bernilai False.
-        if field == "qori" and st.session_state.get(kunci) in qori_opsi():
+        # §CG+§CI: qori KEKUNCI di sisi klien — begitu user memilih salah
+        # satu qori sah pada sesi ini (lewat sentinel eksklusif
+        # `_qori_user_pick` ATAU lewat kunci widget `set_suara`), nilai
+        # remote tidak boleh menimpa pilihan itu lagi (bias terjadi saat
+        # `changed_fields` pasca-autosave memuat "qori", saat 2 sesi akun
+        # sama balapan, atau saat `_qori_merge_base` basi). Muat awal tetap
+        # jalan karena `_qori_user_pick` belum ditulis dan `set_suara` belum
+        # ada di session_state saat itu, sehingga `in qori_opsi()` False.
+        if field == "qori" and (
+                st.session_state.get("_qori_user_pick") in qori_opsi()
+                or st.session_state.get(kunci) in qori_opsi()):
             continue
         if field in ("sekolah", "email") or remote[field] not in (None, ""):
             st.session_state[kunci] = remote[field] if remote[field] is not None else ""
@@ -32515,7 +32552,7 @@ def _ujian_buat_audio(kategori, materi, n, rng=None):
         ekor = urut[1:]
         rng.shuffle(ekor)
         for surah in ([urut[0]] + ekor)[:n]:
-            _nama, url = audio_qori(st.session_state.get("set_suara") or QORI_LIST[0],
+            _nama, url = audio_qori(qori_terpilih(),
                                     UJIAN_SURAH_NO[surah])
             lain = rng.sample([s for s in daftar if s != surah], 3)
             opsi = [surah] + lain
@@ -37812,7 +37849,7 @@ def page_pengaturan():
             st.selectbox(T("Pilih Suara Qori Laki-laki - Pembaca Al-Qur'an Dunia",
                            "Choose Male Qori Voice - World Qur'an Reciters",
                            "اختر صوت قارئ - قرّاء القرآن العالميون"),
-                         qori_opsi(), key="set_suara", on_change=autosave_supabase)
+                         qori_opsi(), key="set_suara", on_change=_ubah_qori_user)
             st.selectbox(T("Kecepatan Baca", "Reading Speed", "سرعة القراءة"),
                          ["Lambat (0.75x)", "Normal (1x)", "Cepat (1.25x)"], key="set_kecepatan",
                          on_change=autosave_supabase)
@@ -37829,7 +37866,7 @@ def page_pengaturan():
                      "verses while learning Tahsin / Tahfidz / Iqro'.",
                      "أصوات قرّاء أصيلة من جميع أنحاء العالم. هذا الصوت يتلو الآيات أثناء "
                      "تعلم التحسين / التحفيظ / إقرأ."))
-        nama_tes, url_tes = audio_qori(st.session_state["set_suara"], 1)
+        nama_tes, url_tes = audio_qori(qori_terpilih(), 1)
         st.caption(T("🎙️ Sekarang memutar: ", "🎙️ Now playing: ", "🎙️ يُشغَّل الآن: ")
                    + f"{nama_tes} - Al-Fatihah")
         if st.button(T("▶️ Tes Suara Qori - Putar Al-Fatihah",
