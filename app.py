@@ -5586,13 +5586,22 @@ body:has([data-testid="stSidebar"][data-collapsed="true"]) [data-testid="stMainB
   padding-top:84px !important; }
 
 /* ---- Sidebar ---- */
-/* RONDE BC: 278px dikunci HANYA saat sidebar terbuka. Dulu aturan ini berlaku untuk
+/* §CM: sidebar naik. Sebelum §CM (post §CL), tinggi efektif di atas logo =
+   14 (outer padding-top) + 34 (stSidebarHeader min-height untuk collapse
+   button) + 14 (stSidebarContent padding-top) = **62px**. §CM memangkas jadi
+   6 + 0 (header absolute, tidak ambil flow-space) + 2 = **8px**. Collapse
+   button di-float ke kanan-atas sidebar (top:8px right:8px), logo tetap
+   tengah (sb-brand text-align:center) → tidak overlap horizontal. Isi menu
+   di bawah (Dashboard, Belajar Ngaji, Iqro', Tahsin, Tahfidz, Riwayat
+   Rekaman, Ujian, ...) TIDAK diubah: warna, logo, ukuran tulisan, urutan
+   menu, callback navigation — SEMUA BEKU. Berlaku untuk ADMIN dan SISWA.
+   RONDE BC: 278px dikunci HANYA saat sidebar terbuka. Dulu aturan ini berlaku untuk
    kedua state, jadi ketika ditutup (Streamlit menggeser panel ke x=-300) slot flex
    selebar 278px tetap tertinggal sebagai ruang kosong putih di kiri. */
 [data-testid="stSidebar"]:not([data-collapsed="true"]) { background:#0b2a5b !important;
   width:278px !important; min-width:278px !important;
   max-width:278px !important; flex:0 0 278px !important;
-  padding-top:14px !important; }
+  padding-top:6px !important; } /* §CM: 14 → 6 */
 [data-testid="stSidebar"][data-collapsed="true"] { background:transparent !important;
   width:0 !important; min-width:0 !important; max-width:0 !important;
   flex:0 0 0 !important; border:0 !important; padding:0 !important; }
@@ -5611,13 +5620,19 @@ body:has([data-testid="stSidebar"][data-collapsed="true"]) [data-testid="stMainB
     min-width:46px !important; min-height:44px !important; }
   [data-testid="stExpandSidebarButton"] { width:48px !important; height:48px !important; }
 }
-[data-testid="stSidebarHeader"] { display:flex !important; height:auto !important;
-  min-height:34px !important; padding:2px 8px !important;
-  justify-content:flex-end !important; }
+/* §CM: header collapse-button dipindah ke absolute supaya tidak
+   mengambil flow-space (dulu min-height:34px → 34px ruang kosong
+   antara atas sidebar dan logo). Sidebar Streamlit 1.30+ sudah
+   position:fixed → header absolute akan snap ke kotak sidebar. */
+[data-testid="stSidebarHeader"] { position:absolute !important;
+  top:8px !important; right:8px !important; left:auto !important;
+  width:auto !important; height:auto !important; min-height:0 !important;
+  padding:0 !important; display:flex !important;
+  justify-content:flex-end !important; z-index:5; }
 [data-testid="stSidebarCollapseButton"], [data-testid="stSidebarCollapsedControl"],
 button[data-testid="collapsedControl"] { display:flex !important;
   visibility:visible !important; }
-[data-testid="stSidebarContent"] { padding:14px 0 0 !important; }
+[data-testid="stSidebarContent"] { padding:2px 0 0 !important; } /* §CM: 14 → 2 */
 [data-testid="stSidebarContent"] .stAudio, [data-testid="stSidebarContent"] audio { display:none !important; }
 [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding:0 16px 1rem; }
 .sb-brand { text-align:center; padding:0 4px 12px; }
