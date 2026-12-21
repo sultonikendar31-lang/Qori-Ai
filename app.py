@@ -3200,7 +3200,6 @@ _BQ_TAMBAHAN = {
     "Hapus Rekaman": "حذف التسجيل",
     "Filter Kelas": "تصفية الفصل",
     "Durasi rekaman": "مدة التسجيل",
-    "Tambah sebagai Pengelola 2": "إضافة كمسؤول ٢",
 }
 # Tambahan gelombang 2 §BQ: hasil `bocor_literal.py` (literal tampilan yang berada
 # DI LUAR cabang T()) disilangkan dengan korpus render mode Arab. Kunci selalu
@@ -37195,10 +37194,9 @@ def page_pendaftaran():
 
     boleh_ubah = st.session_state.user_role == "Pengelola"
 
-    tab_siswa, tab_admin = st.tabs([
+    tab_siswa = st.tabs([
         "🎓 " + T("Siswa Baru", "New Student", "طالب جديد"),
-        "🛡️ " + T("Admin Baru", "New Admin", "مسؤول جديد"),
-    ])
+    ])[0]
 
     with tab_siswa:
         with st.form("form_pendaftaran_siswa", clear_on_submit=True):
@@ -37284,54 +37282,6 @@ def page_pendaftaran():
                      "The student username is the full name in lowercase.",
                      "اسم المستخدم هو الاسم الكامل بحروف صغيرة."))
 
-    with tab_admin:
-        if not aku_pengelola():
-            st.info(T("Pendaftaran admin hanya tersedia untuk Pengelola.",
-                      "Admin registration is available to Managers only.",
-                      "تسجيل المسؤول متاح للمسؤولين فقط."))
-        else:
-            with st.form("form_pendaftaran_admin", clear_on_submit=True):
-                un_baru = st.text_input(
-                    T("Username (nama lengkap, huruf kecil)",
-                      "Username (full name, lowercase)", "اسم المستخدم"),
-                    key="daftar_admin_uname")
-                pw_baru = st.text_input(
-                    T("Password (minimal 6 karakter)",
-                      "Password (at least 6 characters)", "كلمة المرور"),
-                    type="password", key="daftar_admin_pass")
-                tambah_admin = st.form_submit_button(
-                    "🛡️ " + T("Daftarkan Admin (Pengelola 2)",
-                              "Register Admin (Manager 2)", "تسجيل مسؤول"),
-                    type="primary", key="daftar_admin_btn",
-                    disabled=not boleh_ubah)
-            if tambah_admin:
-                un = " ".join(str(un_baru or "").strip().lower().split())
-                pw = str(pw_baru or "").strip()
-                if not un or not pw:
-                    st.error(T("Username dan password wajib diisi.",
-                               "Username and password are required.",
-                               "اسم المستخدم وكلمة المرور مطلوبان."))
-                elif len(pw) < 6:
-                    st.error(T("Password minimal 6 karakter.",
-                               "Password must be at least 6 characters.",
-                               "كلمة المرور يجب ألا تقل عن 6 أحرف."))
-                elif un in PENGELOLA or un in SISWA_LOGIN:
-                    st.warning(T("Username itu sudah terdaftar. Pakai nama lain.",
-                                 "That username is already registered.",
-                                 "اسم المستخدم مسجل بالفعل."))
-                else:
-                    ok, hasil = daftar_akun_profiles_supabase(
-                        un, rapikan_nama(un), pw, "Pengelola")
-                    if not ok:
-                        st.session_state["_pendaftaran_error"] = (
-                            "Akun admin gagal dibuat: " + str(hasil))
-                    else:
-                        PENGELOLA[un] = ""
-                        st.session_state["_pendaftaran_pesan"] = (
-                            "🛡️ " + T("Admin baru terdaftar sebagai Pengelola 2: ",
-                                       "New admin registered as Manager 2: ",
-                                       "تم تسجيل المسؤول كمدير 2: ") + rapikan_nama(un))
-                    st.rerun()
 
 # ---------------------------------------------------------------------------
 # Kelola Pengelola
@@ -37378,57 +37328,58 @@ def page_kelola_pengelola():
                 "كلمة المرور: •••••• (تُغيَّر أدناه)")
             + '</span></div>', unsafe_allow_html=True)
 
-    tab_tambah, tab_pass, tab_hapus = st.tabs([
-        "➕ " + T("Tambah Pengelola", "Add Manager", "إضافة مدير"),
+    st.markdown('<div class="section-title">➕ '
+                + T("Tambah Pengelola", "Add Manager", "إضافة مدير")
+                + '</div>', unsafe_allow_html=True)
+    with st.form("form_tambah_pengelola", clear_on_submit=True):
+        uname_baru = st.text_input(
+            T("Username (nama lengkap, huruf kecil)",
+              "Username (full name, lowercase)", "اسم المستخدم (الاسم الكامل)"),
+            key="kelola_tambah_uname")
+        pass_baru = st.text_input(T("Password", "Password", "كلمة المرور"),
+                                  type="password", key="kelola_tambah_pass")
+        tambah = st.form_submit_button(
+            "✅ " + T("Simpan Pengelola Baru", "Save New Manager",
+                      "حفظ مدير جديد"),
+            type="primary", key="kelola_tambah_btn")
+    if tambah:
+        un = " ".join(uname_baru.strip().lower().split())
+        if not un or not pass_baru.strip():
+            st.error(T("Username dan password wajib diisi.",
+                       "Username and password are required.",
+                       "اسم المستخدم وكلمة المرور مطلوبان."))
+        elif un in PENGELOLA:
+            st.warning(T("Username itu sudah terdaftar sebagai Pengelola.",
+                         "That username is already registered as a Manager.",
+                         "اسم المستخدم مسجل بالفعل كمدير."))
+        elif un in SISWA_LOGIN:
+            st.warning(T("Username itu dipakai akun Siswa. Pakai nama lain.",
+                         "That username belongs to a Student account. Use another name.",
+                         "اسم المستخدم هذا لحساب طالب. استخدم اسمًا آخر."))
+        else:
+            ok, error = register_user_supabase(un, rapikan_nama(un), pass_baru.strip())
+            if ok:
+                PENGELOLA[un] = ""
+                st.session_state["_kelola_pesan"] = (
+                    T("✅ Pengelola 2 baru ditambahkan ke Supabase: ", 
+                      "✅ New Manager 2 added to Supabase: ",
+                      "✅ تمت إضافة المدير 2 الجديد إلى قاعدة البيانات: ")
+                    + rapikan_nama(un)
+                    + " " + T("(Akses Penuh).", "(Full Access).", "(وصول كامل)."))
+            else:
+                st.session_state["_kelola_error"] = (
+                    "Akun tidak ditambahkan ke Supabase: " + (error or "RPC tidak mengembalikan akun."))
+            st.rerun()
+    st.caption(T("Pengelola baru otomatis masuk level Pengelola 2 (akses penuh, "
+                 "kecuali Rekap Penelitian).",
+                 "New managers are automatically Manager 2 (full access, except the "
+                 "Research Recap).",
+                 "المديرون الجدد تلقائيًا من المستوى 2 (وصول كامل باستثناء ملخص البحث)."))
+
+    tab_pass, tab_hapus = st.tabs([
         "🔑 " + T("Ubah Password", "Change Password", "تغيير كلمة المرور"),
         "🗑️ " + T("Hapus Pengelola", "Remove Manager", "حذف مدير"),
     ])
-
-    with tab_tambah:
-        with st.form("form_tambah_pengelola", clear_on_submit=True):
-            uname_baru = st.text_input(
-                T("Username (nama lengkap, huruf kecil)",
-                  "Username (full name, lowercase)", "اسم المستخدم (الاسم الكامل)"),
-                key="kelola_tambah_uname")
-            pass_baru = st.text_input(T("Password", "Password", "كلمة المرور"),
-                                      type="password", key="kelola_tambah_pass")
-            tambah = st.form_submit_button(
-                "➕ " + T("Tambah sebagai Pengelola 2", "Add as Manager 2",
-                          "إضافة كمدير 2"),
-                type="primary", key="kelola_tambah_btn")
-        if tambah:
-            un = " ".join(uname_baru.strip().lower().split())
-            if not un or not pass_baru.strip():
-                st.error(T("Username dan password wajib diisi.",
-                           "Username and password are required.",
-                           "اسم المستخدم وكلمة المرور مطلوبان."))
-            elif un in PENGELOLA:
-                st.warning(T("Username itu sudah terdaftar sebagai Pengelola.",
-                             "That username is already registered as a Manager.",
-                             "اسم المستخدم مسجل بالفعل كمدير."))
-            elif un in SISWA_LOGIN:
-                st.warning(T("Username itu dipakai akun Siswa. Pakai nama lain.",
-                             "That username belongs to a Student account. Use another name.",
-                             "اسم المستخدم هذا لحساب طالب. استخدم اسمًا آخر."))
-            else:
-                ok, error = register_user_supabase(un, rapikan_nama(un), pass_baru.strip())
-                if ok:
-                    PENGELOLA[un] = ""
-                    st.session_state["_kelola_pesan"] = (
-                        T("✅ Pengelola 2 baru ditambahkan ke Supabase: ", 
-                          "✅ New Manager 2 added to Supabase: ",
-                          "✅ تمت إضافة المدير 2 الجديد إلى قاعدة البيانات: ")
-                        + rapikan_nama(un)
-                        + " " + T("(Akses Penuh).", "(Full Access).", "(وصول كامل)."))
-                else:
-                    st.session_state["_kelola_error"] = (
-                        "Akun tidak ditambahkan ke Supabase: " + (error or "RPC tidak mengembalikan akun."))
-                st.rerun()
-        st.caption(T("Pengelola baru otomatis masuk level Pengelola 2 (akses penuh, "
-                     "kecuali Rekap Penelitian).",
-                     "New managers are automatically Manager 2 (full access, except the "
-                     "Research Recap).",
-                     "المديرون الجدد تلقائيًا من المستوى 2 (وصول كامل باستثناء ملخص البحث)."))
 
     with tab_pass:
         pilihan_pass = sorted(PENGELOLA, key=lambda u: (u not in SUPER_ADMIN, u))
