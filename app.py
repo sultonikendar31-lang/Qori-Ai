@@ -1649,17 +1649,118 @@ def _an_tekan(url, qori, surah):
 
 
 def _an_slot():
-    """Wadah audio permanen: selalu elemen pertama di sidebar, tidak dibuang saat
-    pindah halaman. §CJ: pemutar playlist Juz 30 dihapus — slot ini hanya
-    menaruh murottal satu surah."""
+    """Wadah audio permanen: selalu elemen pertama di sidebar, tidak dibuang saat pindah halaman.
+    §CG: kalau Juz 30 Full aktif, slot ini menaruh pemutar playlist (satu qori,
+    37 surah An-Naba' → An-Nas, otomatis lanjut tanpa jeda). Slot murottal biasa
+    sengaja dilewati agar dua sumber suara tidak tabrakan."""
+    j30 = _juz30_status()
     d = _an_status()
     with st.sidebar.container(key="qori_slot_audio"):
+        if j30:
+            _juz30_render(j30)
+            return
         if d.get("jalan") and d.get("url"):
             _qori_audio(d["url"], autoplay=True)
 
 
+# ============================================================================
+# RONDE CG — JUZ 30 FULL (satu qori, 37 surah 78→114, lanjut otomatis)
+# ----------------------------------------------------------------------------
+# Streamlit tidak menerima event `ended` dari browser, jadi playlist-nya
+# dijalankan lewat <audio> + <script> kecil yang ditulis ke container permanen
+# `qori_slot_audio` (satu-satunya wadah DOM yang tidak di-remount tiap rerun).
+# Qori dikunci saat tombol ditekan supaya di tengah playlist tidak berpindah
+# suara walau user ganti preferensi di tab lain.
+# ============================================================================
+_JUZ30_KEY = "_juz30_full"
+_JUZ30_NOMOR = list(range(78, 115))  # An-Naba' (78) .. An-Nas (114) = 37 surah
+
+
+def _juz30_daftar_url(qori_pilihan: str) -> list:
+    """URL audio Juz 30 untuk qori terpilih; qori custom (aset) disaring karena
+    hanya surah satuan, bukan 37 surah penuh."""
+    urls = []
+    for n in _JUZ30_NOMOR:
+        _, u = audio_qori(qori_pilihan, n)
+        if not isinstance(u, str) or u.startswith(QORI_KUSTOM_PUL):
+            return []
+        urls.append(u)
+    return urls
+
+
+def _juz30_mulai():
+    """Tombol Putar Juz 30 Full dipencet — kunci qori + daftar URL."""
+    q = qori_terpilih()
+    urls = _juz30_daftar_url(q)
+    if not urls:
+        st.session_state[_JUZ30_KEY] = None
+        return
+    st.session_state[_JUZ30_KEY] = {
+        "qori": q,
+        "urls": urls,
+        "sig": hashlib.sha1("|".join(urls).encode("utf-8")).hexdigest()[:12],
+    }
+    # Jangan ada 2 sumber suara sekaligus: matikan murottal satu-surah kalau ada.
+    d = _an_status()
+    if d.get("jalan"):
+        d["jalan"] = False
+        d["url"] = ""
+        d["qori"] = ""
+        d["surah"] = 0
+        d["wall"] = 0.0
+        st.session_state[AN_AUDIO_KEY] = d
+
+
+def _juz30_henti():
+    """Tombol Hentikan Juz 30 Full dipencet."""
+    st.session_state.pop(_JUZ30_KEY, None)
+
+
+def _juz30_status():
+    """Playlist aktif atau None. Kunci qori yang sama harus tetap dipakai."""
+    d = st.session_state.get(_JUZ30_KEY)
+    if not isinstance(d, dict) or not d.get("urls"):
+        return None
+    # Kalau user mengganti qori di Pengaturan, playlist lama dihentikan —
+    # bukan berganti suara di tengah jalan (itu justru yang membuat "tercampur").
+    if qori_terpilih() != d.get("qori"):
+        st.session_state.pop(_JUZ30_KEY, None)
+        return None
+    return d
+
+
+def _juz30_render(j30: dict):
+    """Embed <audio> + JS pemutar Urutan 78→114 yang otomatis ganti src saat
+    satu surah selesai. st.html dipakai (bukan st.markdown) supaya <script>
+    tidak disanitasi. `data-jz30` flag menjaga agar script yang jalan ulang
+    tidak me-restart audio yang sedang berjalan."""
+    urls_json = json.dumps(j30["urls"])
+    st.html(
+        "<div style='padding:8px 10px;border-radius:10px;background:#0B4FA8;"
+        "color:#fff;font-weight:600;font-size:12px;margin-bottom:4px;'>"
+        "🎧 Juz 30 Full · An-Naba' → An-Nas · "
+        "<span id='jz30-nomor'>78</span>/114</div>"
+        "<audio id='jz30-a' autoplay playsinline "
+        "style='width:100%;height:36px;'></audio>"
+        "<script>(function(){"
+        "var el=document.getElementById('jz30-a');"
+        "if(!el||el.dataset.jz30==='1'){return;}"
+        "el.dataset.jz30='1';"
+        "var U=" + urls_json + ";var i=0;"
+        "var lb=document.getElementById('jz30-nomor');"
+        "function go(){el.src=U[i];var p=el.play();"
+        "if(p&&p.catch)p.catch(function(){});"
+        "if(lb)lb.textContent=String(" + str(_JUZ30_NOMOR[0]) + "+i);}"
+        "el.addEventListener('ended',function(){i++;if(i<U.length){go();}});"
+        "el.addEventListener('error',function(){i++;if(i<U.length){go();}});"
+        "go();})()</script>"
+    )
+
+
 def _an_tombol(url, qori, surah, key, label_putar, label_henti, petunjuk=True):
-    """Toggle satu tombol; label dan keterangan dibaca dari session_state."""
+    """Toggle satu tombol; label dan keterangan dibaca dari session_state.
+    §CK: caption dipersingkat jadi "🔊 Sedang diputar: [qori]" saja — suffix
+    Surah/detik/pindah halaman/Klik lagi dibuang atas perintah user."""
     jalan = _an_aktif(url)
     st.button(label_henti if jalan else label_putar, key=key,
               on_click=_an_tekan, args=(url, qori, surah))
@@ -1667,9 +1768,7 @@ def _an_tombol(url, qori, surah, key, label_putar, label_henti, petunjuk=True):
         return
     d = _an_status()
     if jalan:
-        st.caption("🔊 Sedang diputar: %s · Surah %s · ±%d detik - tetap jalan walau "
-                   "pindah halaman. Klik tombol ini lagi untuk berhenti."
-                   % (d.get("qori") or "", d.get("surah") or "", _an_detik(d)))
+        st.caption("🔊 Sedang diputar: %s" % (d.get("qori") or ""))
     elif d.get("jalan") and d.get("url"):
         st.caption("🎧 Yang sedang diputar sekarang: %s · Surah %s. Tombol ini "
                    "menggantikannya saat diklik (tidak ada suara dobel)."
@@ -4624,7 +4723,7 @@ def _kumpulkan_pengaturan() -> dict:
 
 def qori_terpilih() -> str:
     """§CI: SATU-SATUNYA sumber kebenaran untuk pilihan qori di SEMUA halaman
-    (Al-Qur'an Juz 30, Tahsin, Tahfidz, Ujian, preview tes suara,
+    (Al-Qur'an Juz 30, Tahsin, Tahfidz, Ujian, Juz 30 Full, preview tes suara,
     dst.). Tidak ada lagi call-site yang baca `set_suara` atau hardcode sendiri.
 
     Urutan:
@@ -36130,18 +36229,37 @@ def page_quran():
 
     pilihan_qori = qori_terpilih()
     nama_qori, url_audio = audio_qori(pilihan_qori, nomor)
+    # §CK: hanya "Qori Aktif: [nama]" — suffix "| Sesuai Pengaturan > Suara Qori"
+    # dan "| [Ganti di Pengaturan]" dibuang atas perintah user.
     st.markdown(
         "🎙️ *" + T("Qori Aktif:", "Active Qori:", "القارئ النشط:")
-        + f"* {nama_qori} | "
-        + T("Sesuai Pengaturan > Suara Qori | ",
-            "From Settings > Qori Voice | ",
-            "حسب الإعدادات > صوت القارئ | ")
-        + T("[Ganti di Pengaturan]", "[Change in Settings]", "[التغيير في الإعدادات]")
+        + f"* {nama_qori}"
     )
     _an_tombol(url_audio, nama_qori, nomor, key=f"an_audio_quran_{nomor}",
                label_putar=T("▶️  Putar Murottal", "▶️  Play Murottal", "▶️  تشغيل الترتيل"),
                label_henti=T("⏸️  Hentikan Murottal", "⏸️  Stop Murottal",
                              "⏸️  إيقاف الترتيل"))
+    # §CG: tombol Juz 30 Full — 37 surah An-Naba' (78) → An-Nas (114) memakai
+    # qori aktif saat ditekan, lanjut otomatis tanpa jeda, tidak kecampur.
+    _j30 = _juz30_status()
+    if _j30:
+        st.button(
+            "⏹️  " + T("Hentikan Juz 30 Full", "Stop Full Juz 30", "⏹️  إيقاف الجزء ٣٠ كاملاً"),
+            key="cg_juz30_henti", on_click=_juz30_henti)
+        st.caption(
+            "🎧 " + T("Sedang memutar Juz 30 Full · ", "Now playing Full Juz 30 · ",
+                      "🎧 يُشغَّل الجزء ٣٠ كاملاً · ")
+            + f"{nama_qori} · An-Naba' (78) → An-Nas (114). "
+            + T("Qori terkunci selama playlist berjalan.",
+                "The qari is locked while the playlist runs.",
+                "القارئ مثبّت أثناء تشغيل القائمة."))
+    else:
+        st.button(
+            "🎧  " + T("Putar Juz 30 Full (78-114)", "Play Full Juz 30 (78-114)",
+                       "🎧  تشغيل الجزء ٣٠ كاملاً (78-114)"),
+            key="cg_juz30_mulai", on_click=_juz30_mulai)
+        # §CK: caption pengantar Juz 30 Full (37 surah An-Naba'→An-Nas tanpa
+        # jeda) dibuang atas perintah user; tombol tetap berfungsi.
     # §AV: dulu tanpa key -> nilainya hilang tiap rerun; sekarang ikut kunci per akun.
     _jaga_preferensi_tampilan()
     tampil_latin = st.toggle(
