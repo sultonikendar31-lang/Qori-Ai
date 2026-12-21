@@ -1,11 +1,14 @@
-streamlit>=1.40
-pandas>=2.0
-supabase>=2.0
+# QORI AI - kebutuhan untuk Streamlit Community Cloud.
+# Hanya paket yang benar-benar di-import app.py: streamlit, pandas, supabase,
+# dotenv, openai, bcrypt, PIL (Pillow). Excel dibangun sendiri oleh
+# `_xlsx_bytes` (app.py:35133) sehingga openpyxl/reportlab/requests/
+# streamlit-autorefresh TIDAK dipakai dan sengaja tidak dipasang.
+# streamlit dipatok ke versi yang sudah diuji di laptop (1.67.0) supaya
+# perilaku session_state & widget identik dengan versi lokal.
+streamlit==1.67.0
+pandas>=2.0,<3.0
+supabase>=2.0,<3.0
 python-dotenv>=1.0
 openai>=1.0
 bcrypt>=4.0
 Pillow>=10.0
-openpyxl>=3.1
-reportlab
-requests
-streamlit-autorefresh

@@ -7,3 +7,10 @@ __pycache__/
 app.py.BAK*
 *.bak
 
+# Data lokal & arsip simulasi: JANGAN sampai ikut ke repo publik
+# (berisi nama siswa, nilai, rekaman, hash sandi)
+data/
+data_simulasi/
+*.jsonl
+_fake_*.json
+.streamlit/secrets.toml.BAK*

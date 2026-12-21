@@ -586,15 +586,26 @@ def _pesan_riset_terkunci() -> str:
 #         LINTAS perangkat/instance (localhost dan streamlit.app sekaligus).
 # Fungsi publik sesuai permintaan: update_online() dan get_online_users().
 # ---------------------------------------------------------------------------
-# Sesi dianggap online sampai 5 menit tanpa aktivitas, persis seperti build
+# RONDE CC: kehadiran hanya sah selama heartbeat masih datang. 30 detik, bukan
+# 5 menit: tab yang ditutup atau jaringan yang putus langsung jadi Offline.
 # Nilai ini dikirim sebagai p_ttl_detik ke qori_online_touch_save dan
-# qori_online_load, jadi baris di Supabase kedaluwarsa pada batas yang sama.
-ONLINE_TTL_DETIK = 300  # 5 menit, persis seperti build streamlit.app
-# Tulis ke Supabase maximal sekali per 20 detik selama menu tidak berubah,
-# supaya tidak ada jeda jaringan di setiap klik dan kuota API aman.
-ONLINE_JEDA_TULIS_DETIK = 20
-ONLINE_JEDA_BACA_DETIK = 6
-ONLINE_JEDA_ULANG_DETIK = 60
+# qori_online_load, jadi baris di Supabase kedaluwarsa pada batas yang sama
+# (lantai TTL di dalam fungsi SQL-nya juga 30 detik, jadi 0 perubahan SQL).
+ONLINE_TTL_DETIK = 30
+# RONDE CC: heartbeat tab-hidup berdetak tiap ONLINE_JEDA_JANTUNG_DETIK, jadi
+# tulis ke Supabase maksimal sekali per 10 detik. Dua detak yang hilang masih
+# di bawah TTL 30 detik; kuota aman (6 tulis/menit per akun).
+ONLINE_JEDA_TULIS_DETIK = 10
+ONLINE_JEDA_JANTUNG_DETIK = 10.0
+# RONDE CC: umur cache baca (12 d) HARUS lebih besar dari jeda baca ulang
+# (10 d). Sebelum ini cache dibuang setelah 6 detik sementara RPC baru ditahan
+# 60 detik, sehingga daftar Supabase kosong 54 detik dari tiap 60 detik.
+ONLINE_JEDA_BACA_DETIK = 12
+ONLINE_JEDA_ULANG_DETIK = 10
+# Berapa lama "terakhir aktif" seorang yang sudah Offline masih ditampilkan.
+ONLINE_JEJAK_DETIK = 2 * 24 * 3600
+# Panel 👥 disegar ulang sendiri selama tab terbuka (fragment).
+ONLINE_JEDA_PANEL_DETIK = 10.0
 # Jaringan HP sering >6 detik untuk satu RPC. Dulu kegagalan presence menahan
 # percobaan berikutnya selama 60 detik, sehingga satu siswa bisa tidak terlihat
 # jauh lebih lama dari TTL. 15 detik tetap aman untuk kuota.
@@ -605,7 +616,11 @@ ONLINE_TIMEOUT_DETIK = 12
 
 @st.cache_resource(show_spinner=False)
 def _online_store():
-    return {"kunci": threading.Lock(), "sesi": {},
+    # RONDE CC "jejak": kunci_orang -> cap waktu/menu/perangkat terakhir kali
+    # dia terlihat, supaya panel bisa menulis "Terakhir aktif: ..." untuk yang
+    # Offline. Hanya registry proses (tidak pernah ditulis ke berkas); yang
+    # bersama lintas perangkat tetap lewat kolom Supabase.
+    return {"kunci": threading.Lock(), "sesi": {}, "jejak": {},
             "srv": {"waktu": 0.0, "coba": 0.0, "baris": []}}
 
 
@@ -658,6 +673,74 @@ def _label_perangkat() -> str:
     return _perakit_label(peramban, sistem, "Mobile" in ua)[:120]
 
 
+def _kepala_perangkat() -> dict:
+    """Kepala request mentah (nama diubah ke huruf kecil) untuk sidik jari perangkat.
+
+    Dibungkus fungsi supaya bisa ditambal saat uji: AppTest tidak mengirim
+    kepala HTTP, jadi tanpa tambalan kunci perangkat selalu kosong."""
+    try:
+        kepala = dict(st.context.headers or {})
+    except Exception:
+        kepala = {}
+    return {str(k).lower(): str(v or "") for k, v in kepala.items()}
+
+
+def _kunci_perangkat() -> str:
+    """Sidik jari 8 heksa untuk SATU perangkat/browser, bukan untuk satu akun.
+
+    Inilah sebab bug 19:49: presence tidak pernah tahu bahwa 20 akun itu datang
+    dari satu laptop yang sama. Perangkat dianggap sama bila User-Agent,
+    platform, bahasa, dan alamat IP klien-nya sama.
+    """
+    kepala = _kepala_perangkat()
+    bahan = "|".join((
+        kepala.get("user-agent", ""), kepala.get("sec-ch-ua-platform", ""),
+        kepala.get("accept-language", ""),
+        kepala.get("cf-connecting-ip", "") or kepala.get("x-real-ip", "")
+        or kepala.get("x-forwarded-for", "").split(",")[0].strip()))
+    if bahan.strip("|") == "":
+        return ""
+    return hashlib.sha1(bahan.encode("utf-8")).hexdigest()[:8]
+
+
+def _perakarta_key_dari_teks(teks: str) -> str:
+    """Ambil sidik jari dari label yang disimpan "Chrome / Windows (ab12cd34)"."""
+    cocok = re.search(r"\(([0-9a-f]{8})\)\s*$", str(teks or ""))
+    return cocok.group(1) if cocok else ""
+
+
+def _perangkat_kunci(row: dict) -> str:
+    """Kunci perangkat satu baris presence: kolom eksplisit, lalu ekor "(xxxxxxxx)"."""
+    kunci = str(row.get("perangkat_kunci") or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{8}", kunci):
+        return kunci
+    return _perakarta_key_dari_teks(str(row.get("perangkat") or ""))
+
+
+def _label_perangkat_penuh() -> str:
+    """Label + sidik jari, atau "" bila request tidak punya User-Agent.
+
+    Ekor "(xxxxxxxx)" sengaja memakai tanda kurung karena _perakarta_tampil()
+    sudah membuang ekor "(...)" -> tampilan panel sama persis seperti sebelum
+    RONDE CC, tapi barisnya bisa dikelompokkan per perangkat TANPA SQL.
+    Batas 104 supaya tetap utuh di kolom device yang dipotong left(..., 120).
+    """
+    if not (_kepala_perangkat().get("user-agent") or "").strip():
+        return ""
+    label = _label_perangkat()[:104]
+    kunci = _kunci_perangkat()
+    return label + (" (" + kunci + ")" if kunci else "")
+
+
+def _device_kirim() -> str:
+    """Nilai p_device: label sekarang, atau label terakhir sesi ini bila UA hilang."""
+    label = _label_perangkat_penuh()
+    if label:
+        st.session_state["_online_perangkat"] = label
+        return label
+    return str(st.session_state.get("_online_perangkat") or "")
+
+
 def _perangkat_tampil(teks: str) -> str:
     """Label perangkat siap tampil, termasuk baris warisan sebelum RONDE P."""
     t = re.sub(r"\s*\([^)]*\)\s*$", "", str(teks or "").strip())
@@ -683,15 +766,32 @@ def _catat_online(nama: str, peran: str, menu: str, username: str = ""):
         st.session_state["_online_sesi_id"] = id_sesi
     sekarang = time.time()
     simpan = _online_store()
+    perangkat = _label_perangkat_penuh()
+    kunci_jejak = _kunci_online({"username": username, "nama": nama})
     with simpan["kunci"]:
+        lama = simpan["sesi"].get(id_sesi) or {}
+        if not perangkat:
+            # Tanpa User-Agent (AppTest, atau rerun tanpa kepala): jangan timpa
+            # label yang sudah benar dengan label kosong.
+            perangkat = str(lama.get("perangkat") or "")
         simpan["sesi"][id_sesi] = {
             "nama": str(nama).strip(), "peran": str(peran or "").strip(),
             "menu": str(menu or "").strip(), "waktu": sekarang,
             "username": " ".join(str(username or "").lower().split()),
-            "perangkat": _label_perangkat(), "sumber": "lokal"}
+            "perangkat": perangkat,
+            "perangkat_kunci": _perakarta_key_dari_teks(perangkat)
+            or str(lama.get("perangkat_kunci") or ""), "sumber": "lokal"}
         for basi in [k for k, v in simpan["sesi"].items()
                      if sekarang - float(v.get("waktu") or 0) > ONLINE_TTL_DETIK]:
             simpan["sesi"].pop(basi, None)
+        if kunci_jejak:
+            simpan["jejak"][kunci_jejak] = {
+                "waktu": sekarang, "menu": str(menu or "").strip(),
+                "peran": str(peran or "").strip(), "nama": str(nama or "").strip(),
+                "perangkat": perangkat}
+        for basi_jejak in [k for k, v in simpan["jejak"].items()
+                           if sekarang - float(v.get("waktu") or 0) > ONLINE_JEJAK_DETIK]:
+            simpan["jejak"].pop(basi_jejak, None)
 
 
 def _lupa_online():
@@ -699,7 +799,19 @@ def _lupa_online():
     simpan = _online_store()
     if id_sesi:
         with simpan["kunci"]:
-            simpan["sesi"].pop(id_sesi, None)
+            # RONDE CC: logout = langsung Offline, tapi orangnya tetap muncul
+            # di panel dengan "Terakhir aktif: <jam terakhir>" (bukan hilang
+            # tanpa jejak) karena qori_online_leave_save menghapus barisnya di
+            # Supabase.
+            pergi = simpan["sesi"].pop(id_sesi, None) or {}
+            kunci_pergi = _kunci_online(pergi)
+            if kunci_pergi:
+                simpan["jejak"][kunci_pergi] = {
+                    "waktu": float(pergi.get("waktu") or time.time()),
+                    "menu": str(pergi.get("menu") or ""),
+                    "peran": str(pergi.get("peran") or ""),
+                    "nama": str(pergi.get("nama") or ""),
+                    "perangkat": str(pergi.get("perangkat") or "")}
     token = str(st.session_state.get("supabase_session_token") or "")
     if token:
         try:
@@ -730,7 +842,7 @@ def _tulis_online_supabase(username: str, nama: str, peran: str, menu: str) -> b
     data, galat = _rpc_konten(
         "qori_online_touch_save",
         {"p_token": token, "p_nama": nama, "p_role": peran, "p_menu": menu,
-         "p_device": _label_perangkat(), "p_ttl_detik": ONLINE_TTL_DETIK},
+         "p_device": _device_kirim(), "p_ttl_detik": ONLINE_TTL_DETIK},
         timeout=ONLINE_TIMEOUT_DETIK)
     if galat:
         st.session_state["_online_gagal_pada"] = sekarang
@@ -866,6 +978,104 @@ def _daftar_online(nama_saya: str = "", username_saya: str = "") -> list[dict]:
     return hasil
 
 
+def _daftar_hadir(nama_saya: str = "", username_saya: str = "",
+                  sekarang=None) -> dict:
+    """RONDE CC: daftar jujur {"online": [...], "offline": [...]} untuk panel 👥.
+
+    Beda dengan _daftar_online() yang mentah (tetap dipakai §AP
+    _pengelola_sedang_edit), di sini berlaku tiga aturan:
+      1. Online hanya bila heartbeat terakhir <= ONLINE_TTL_DETIK (30 detik);
+      2. satu perangkat/browser hanya menyumbang SATU akun Online, yaitu yang
+         paling baru berdetak - akun lain di browser yang sama tampil Offline;
+      3. sesi yang membuka panel ini tidak pernah ikut diturunkan.
+    Baris Offline datang dari "jejak" registry proses: akun yang belum pernah
+    terlihat sejak server ini hidup memang tidak muncul, karena tanpa
+    perubahan SQL tidak ada sumber "terakhir aktif" yang tersimpan permanen.
+    """
+    sekarang = float(sekarang) if sekarang is not None else time.time()
+    try:
+        _sesi_hidup = bool(st.session_state.get("_online_sesi_id"))
+    except Exception:
+        _sesi_hidup = False
+    per_orang: dict[str, dict] = {}
+    for r in get_online_users():
+        k = _kunci_online(r)
+        if not k:
+            continue
+        lama = per_orang.get(k)
+        if lama is None or float(r.get("waktu") or 0) > float(lama.get("waktu") or 0):
+            per_orang[k] = r
+    simpan = _online_store()
+    with simpan["kunci"]:
+        jejak = {kk: dict(vv) for kk, vv in (simpan.get("jejak") or {}).items()}
+    for k, r in per_orang.items():
+        if sekarang - float(r.get("waktu") or 0) <= ONLINE_TTL_DETIK:
+            jejak[k] = {f: r.get(f) for f in
+                        ("waktu", "menu", "peran", "nama", "perangkat")}
+    kunci_saya = {_kunci_online({"nama": nama_saya}),
+                  _kunci_online({"username": username_saya})}
+    kunci_saya.discard("")
+    online, offline, juara, semua = [], [], {}, []
+    for k in set(per_orang) | set(jejak):
+        r = dict(per_orang.get(k) or {})
+        j = dict(jejak.get(k) or {})
+        for f in ("nama", "peran", "menu", "perangkat"):
+            if not str(r.get(f) or "").strip():
+                r[f] = str(j.get(f) or "").strip()
+        if not str(r.get("nama") or "").strip():
+            r["nama"] = k.split(":", 1)[-1]
+        if not str(r.get("username") or "").strip() and k.startswith("u:"):
+            # jejak lama tidak menyimpan username: pulihkan dari kunci supaya
+            # label peran (Pengelola 1 vs 2) tetap benar untuk baris Offline.
+            r["username"] = k[2:]
+        r["waktu"] = max(float(r.get("waktu") or 0), float(j.get("waktu") or 0))
+        r["saya"] = k in kunci_saya
+        # RONDE CD: sesi yang HIDUP dan sedang membaca daftar tidak pernah bisa
+        # Offline. Bukti "hidup" = _online_sesi_id, kunci registry yang ditulis
+        # setiap heartbeat dan dihapus saat logout (lihat _lupa_online): jadi
+        # cap waktu yang tertinggal — tab tertidur, TTL kelewatan, registry
+        # kosong sehabis server restart — tidak lagi menampilkan "Offline" untuk
+        # orang yang sedang melihat layarnya sendiri. Permintaan pemilik:
+        # "kalau admin sedang buka Dashboard, statusnya harus HIJAU Online".
+        hidup = (_sesi_hidup and r["saya"]) or (
+            k in per_orang and 0.0 <= sekarang - r["waktu"] <= ONLINE_TTL_DETIK)
+        r["status"] = "online" if hidup else "offline"
+        if hidup:
+            pk = _perangkat_kunci(r)
+            if pk and not r.get("saya"):
+                # RONDE CC: satu browser hanya menyumbang SATU akun Online,
+                # yaitu yang paling baru berdetak. Sesi yang sedang membaca
+                # panel ini dikecualikan: tab-nya terbukti hidup (barusan
+                # berdetak), jadi menurunkannya justru kebohongan baru.
+                penunggu = juara.get(pk)
+                if penunggu is None:
+                    juara[pk] = r
+                elif r["waktu"] > float(penunggu.get("waktu") or 0):
+                    penunggu["status"] = "offline"
+                    juara[pk] = r
+                else:
+                    r["status"] = "offline"
+        semua.append(r)
+    # RONDE CC: pemisahan online/offline dilakukan SETELAH loop. Di dalam loop
+    # juara berikutnya masih bisa menurunkan baris yang sudah masuk daftar,
+    # sehingga satu browser bisa menampilkan 2 akun Online sekaligus.
+    for r in semua:
+        if r["status"] == "online":
+            online.append(r)
+        elif sekarang - float(r.get("waktu") or 0) <= ONLINE_JEJAK_DETIK:
+            offline.append(r)
+    online[:] = _urut_hadir(online)
+    offline.sort(key=lambda r: -float(r.get("waktu") or 0))
+    return {"online": online, "offline": offline[:60]}
+
+
+def _urut_hadir(rows: list[dict]) -> list[dict]:
+    """Urutan daftar: Pengelola 1 > Pengelola 2 > Siswa > lain, baru nama."""
+    return sorted(rows, key=lambda r: ({"Pengelola 1": 0, "Pengelola 2": 1,
+                                        "Siswa": 2}.get(_label_peran_online(r), 3),
+                                       str(r.get("nama") or "").lower()))
+
+
 def _tera_aktif_online(ts: float) -> str:
     """RONDE AO: relatif + stempel WIB -> "3 menit lalu · 08 Des 2026, 20:47 WIB".
     Panel Sedang Online sebelumnya hanya menampilkan kata relatif saja."""
@@ -901,20 +1111,46 @@ def _label_peran_online(row: dict) -> str:
 
 
 def render_panel_online(nama_saya: str, username_saya: str = ""):
-    # Urutan daftar: Pengelola 1 > Pengelola 2 > Siswa > lain, baru nama.
-    rows = sorted(
-        _daftar_online(nama_saya, username_saya),
-        key=lambda r: ({"Pengelola 1": 0, "Pengelola 2": 1, "Siswa": 2}.get(
-            _label_peran_online(r), 3), str(r.get("nama") or "").lower()))
+    # RONDE CC: dua kelompok jujur. ONLINE = heartbeat <= 30 detik dan satu akun
+    # per perangkat; OFFLINE = masih ada jejak "terakhir aktif" (<= 2 hari).
+    hadir = _daftar_hadir(nama_saya, username_saya)
+    rows = _urut_hadir(hadir["online"]) + _urut_hadir(hadir["offline"])
     orang_lain = [r for r in rows if not r.get("saya")]
     judul = (T("Sedang Online", "Currently Online", "متصل الآن")
-             + f": {len(rows)} " + T("orang", "people", "شخص"))
+             + f": {len(hadir['online'])} " + T("orang", "people", "شخص"))
+    if hadir["offline"]:
+        judul += (" · " + T("Offline", "Offline", "غير متصل")
+                  + f": {len(hadir['offline'])}")
     st.markdown(f'<div class="online-title">🟢 {judul}</div>', unsafe_allow_html=True)
-    if not orang_lain:
+    # RONDE CD: umur daftar ditulis apa adanya. Kalau tab tertidur (heartbeat
+    # peramban dihemat) atau server baru restart, DOM lama bisa diam
+    # menampilkan cap waktu basi; baris ini bergerak setiap kali panel SUNGGUH
+    # digambar ulang, jadi "diam di jam lama" kelihatan dalam satu lirik dan
+    # peringatan muncul begitu detak terbaru orang lain lewat 3 x TTL.
+    _sekarang_cd = time.time()
+    _detak_lain = [float(r.get("waktu") or 0) for r in rows if not r.get("saya")]
+    _terbaru_lain = max(_detak_lain) if _detak_lain else 0.0
+    if _terbaru_lain and _sekarang_cd - _terbaru_lain > 3 * ONLINE_TTL_DETIK:
+        st.markdown('<div class="online-segar basi">' + chr(9888) + chr(65039) + " "
+                    + T("Detak terbaru ", "Latest beat ", "آخر نبضة ")
+                    + opsi_aman(_waktu_tampil(_terbaru_lain))
+                    + T(" — kalau angkanya diam, tab ini sedang tertidur: "
+                        "muat ulang halaman (F5).",
+                        " — if this number stops moving, this tab is asleep: "
+                        "reload the page (F5).",
+                        " — إذا كان هذا الرقم ثابتًا فجدّد الصفحة (F5).")
+                    + '</div>', unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="online-segar">'
+                    + T("Diperbarui ", "Updated ", "آخر تحديث ")
+                    + opsi_aman(_waktu_tampil(_sekarang_cd)) + '</div>',
+                    unsafe_allow_html=True)
+    if not orang_lain and not hadir["offline"]:
         st.markdown(
             '<div class="online-kosong">'
             + T("Hanya Anda yang sedang online.", "Only you are online.",
-                "أنت متصل وحدك الآن.") + '</div>', unsafe_allow_html=True)
+                "أنت متصل وحدك الآن.")
+            + '</div>', unsafe_allow_html=True)
         return
 
     for r in rows:
@@ -926,13 +1162,36 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
                       f'{foto_data_uri(foto)}"/>')
         else:
             avatar = f'<span class="online-avatar">{opsi_aman(inisial)}</span>'
-        baris_dua = (
-            T("Sedang buka", "Viewing", "يفتح") + ": "
-            + (opsi_aman(r.get("menu") or T("belum ada halaman", "no page yet",
-                                            "لا صفحة بعد"))) + " | "
-            + T("Terakhir aktif", "Last active", "آخر نشاط") + ": "
-            + opsi_aman(_tera_aktif_online(r.get("waktu"))) + " | 🟢 "
-            + T("Online", "Online", "متصل"))
+        # RONDE CD: bulatan status HIJAU (Online) / MERAH (Offline) menempel di
+        # pojok kanan-bawah avatar. Warnanya CSS eksplisit, bukan emoji, supaya
+        # tidak ada lagi lingkaran putih/abu-abu di panel ini.
+        _titik = ('<span class="online-dot '
+                  + ("hidup" if r.get("status") == "online" else "mati")
+                  + '"></span>')
+        avatar = f'<span class="online-ava">{avatar}{_titik}</span>'
+        if r.get("status") == "online":
+            # RONDE CC: yang Online tidak lagi ditulis "Terakhir aktif: Baru
+            # saja" - cukup status sekarang + halaman yang sedang dibuka.
+            baris_dua = (
+                T("Sedang aktif sekarang", "Active now",
+                  "نشط الآن") + " · "
+                + T("Sedang buka", "Viewing", "يفتح") + ": "
+                + (opsi_aman(r.get("menu") or T("belum ada halaman", "no page yet",
+                                                "لا صفحة بعد"))))
+        else:
+            # >= 60 detik: "3 menit lalu · 20 Des 2026, 21:04 WIB" (_tera_aktif_online
+            # §AO tetap terpakai). Di bawah 60 detik hanya jamnya: kata "Baru saja"
+            # tidak boleh muncul di baris Offline.
+            _laku = (_tera_aktif_online(r.get("waktu"))
+                     if time.time() - float(r.get("waktu") or 0) >= 60
+                     else _waktu_tampil(float(r.get("waktu") or 0)))
+            baris_dua = (
+                T("Offline", "Offline", "غير متصل") + " · "
+                + T("Terakhir aktif", "Last active", "آخر نشاط") + ": "
+                + opsi_aman(_laku)
+                + ((" · " + T("Sedang buka", "Viewing", "يفتح") + ": "
+                    + opsi_aman(str(r.get("menu") or "")))
+                   if str(r.get("menu") or "") else ""))
         if r.get("perangkat"):
             baris_dua += " · 💻 " + opsi_aman(_perangkat_tampil(r["perangkat"]))
         st.markdown(
@@ -949,11 +1208,11 @@ def render_panel_online(nama_saya: str, username_saya: str = ""):
     if not str(st.session_state.get("supabase_session_token") or ""):
         st.caption(T("Sesi ini belum punya token Supabase, jadi kehadirannya baru "
                      "tercatat di server ini saja dan perangkat lain belum melihat "
-                     "Anda. Sesi hilang otomatis setelah 5 menit tidak aktif atau "
+                     "Anda. Sesi hilang otomatis setelah 30 detik tidak aktif atau "
                      "saat logout.",
                      "This session has no Supabase token yet, so its presence is "
                      "recorded on this server only and other devices cannot see it. "
-                     "A session drops after 5 minutes of inactivity or on logout.",
+                     "A session drops after 30 seconds of inactivity or on logout.",
                      "لم يحصل هذه الجلسة على رمز Supabase بعد، لذا يُسجَّل حضوره في هذا "
                      "الخادم فقط ولا تراك الأجهزة الأخرى. تختفي الجلسة بعد ٥ دقائق من "
                      "عدم النشاط أو عند تسجيل الخروج."))
@@ -1197,12 +1456,150 @@ QORI_AUDIO = [
 
 
 def audio_qori(pilihan: str, nomor_surah: int):
-    """Nama qori aktif + URL audio surah yang bisa langsung diputar st.audio."""
+    """Nama qori aktif + sumber audio surah yang bisa langsung diputar st.audio.
+
+    RONDE CB: qori tambahan (hasil unggahan Admin) dicek lebih dulu. Kalau ada
+    rekaman untuk surah itu, sumbernya penanda "aset:<key>" yang diselesaikan
+    _qori_audio() menjadi berkas Supabase. Kalau tidak ada, qori bawaan dipakai
+    dan NAMA yang dikembalikan adalah qori yang benar-benar diputar, jadi
+    keterangan layar tidak pernah mengklaim suara yang salah.
+    """
+    try:
+        nomor_cb = int(nomor_surah or 0)
+    except (TypeError, ValueError):
+        nomor_cb = 0
+    rekaman = (qori_kustom_peta().get(str(pilihan)) or {}).get(nomor_cb)
+    if rekaman:
+        return _aset_nama(rekaman) or str(pilihan), QORI_KUSTOM_PUL + rekaman
     for kata, nama, pola in QORI_AUDIO:
         if kata in pilihan:
             return nama, pola.format(n=nomor_surah)
     nama, pola = QORI_AUDIO[0][1], QORI_AUDIO[0][2]
     return nama, pola.format(n=nomor_surah)
+
+
+# ---------------------------------------------------------------------------
+# RONDE CB - QORI TAMBAHAN HASIL UNGGAHAN (ADMIN SAJA, LINTAS PERANGKAT)
+# ---------------------------------------------------------------------------
+# Kontrak dibaca dari fungsi TERPASANG (supabase_autosave_aset_bersama_2026-11-
+# 29.sql): qori_shared_asset_save :110 menolak peran selain 'Pengelola', :116
+# memaksa asset_key ^(student|materi):[^/[:cntrl:]]+$ tanpa "/" dan <=220 karakter,
+# :127 membatasi materi: ke audio/mpeg|wav|pdf|jpg|png dan <=5242880 byte, dan
+# qori_shared_assets_load :78 hanya mengembalikan kunci bermula "materi:". Karena
+# itu qori tambahan memakai namespace "materi:qori-kustom-<slug>-<NNN>.mp3":
+# nol SQL baru, dan otomatis terlihat di semua perangkat.
+QORI_KUSTOM_PUL = "aset:"
+QORI_KUSTOM_BATAS = 5 * 1024 * 1024
+QORI_KUSTOM_DEPAN = "materi:qori-kustom-"
+
+
+def _qori_kustom_key(slug, nomor):
+    return "%s%s-%03d.mp3" % (QORI_KUSTOM_DEPAN, slug, int(nomor))
+
+
+def _qori_kustom_pecah(key):
+    """(slug, nomor) dari asset_key qori tambahan, atau None kalau bukan qori."""
+    nama = str(key or "")
+    if not nama.startswith(QORI_KUSTOM_DEPAN) or not nama.endswith(".mp3"):
+        return None
+    inti = nama[len(QORI_KUSTOM_DEPAN):-len(".mp3")]
+    slug, _, nomor = inti.rpartition("-")
+    if not slug or not nomor.isdigit() or not 1 <= int(nomor) <= 114:
+        return None
+    return slug, int(nomor)
+
+
+def qori_kustom_peta():
+    """{nama tampil: {nomor surah: asset_key}} dari lampiran bersama yang termuat."""
+    peta = {}
+    for key in (st.session_state.get("_asset_supabase") or {}):
+        pecah = _qori_kustom_pecah(key)
+        if not pecah:
+            continue
+        slug, nomor = pecah
+        label = _aset_nama(key) or slug.replace("_", " ")
+        peta.setdefault(label, {})[nomor] = str(key)
+    return peta
+
+
+def qori_kustom_nama():
+    return sorted(qori_kustom_peta())
+
+
+def qori_opsi():
+    """Semua nama yang sah untuk selectbox set_suara: bawaan + tambahan."""
+    return list(QORI_LIST) + qori_kustom_nama()
+
+
+def _aset_nama(rel):
+    return str((st.session_state.get("_aset_nama_supabase") or {}).get(str(rel)) or "")
+
+
+def _qori_audio(sumber, **kw):
+    """st.audio untuk URL jauh maupun penanda "aset:<key>" (berkas Supabase)."""
+    if isinstance(sumber, str) and sumber.startswith(QORI_KUSTOM_PUL):
+        aset = _aset_data(sumber[len(QORI_KUSTOM_PUL):])
+        if aset is None:
+            st.warning(T(
+                "Rekaman qori ini belum termuat di perangkat ini. Muat ulang halaman, "
+                "atau pilih qori bawaan dulu.",
+                "This recitation has not loaded on this device yet. Reload the page, or "
+                "pick a built-in qari.",
+                "هذا التلاوة لم تُحمَّل على هذا الجهاز؛ أعد تحميل الصفحة أو اختر قارئًا أصليًا."))
+            return
+        data, mime, _ = aset
+        st.audio(data, format=mime or "audio/mpeg", **kw)
+        return
+    st.audio(sumber, **kw)
+
+
+def _qori_kustom_simpan(nama, nomor, berkas):
+    """Antre unggahan qori. Mengembalikan "" bila sah, kalau tidak: pesan galat."""
+    nama = str(nama or "").strip()
+    try:
+        nomor = int(nomor)
+    except (TypeError, ValueError):
+        nomor = 0
+    if not nama:
+        return T("Nama qori wajib diisi.", "The qari name is required.", "اسم القارئ مطلوب.")
+    if not 1 <= nomor <= 114:
+        return T("Pilih nomor surah 1-114.", "Pick a surah number 1-114.", "اختر رقم السورة 1-114.")
+    if berkas is None:
+        return T("Pilih berkas MP3 dulu.", "Choose an MP3 file first.", "اختر ملف MP3 أولًا.")
+    if Path(str(getattr(berkas, "name", "") or "")).suffix.lower() != ".mp3":
+        return T("Hanya berkas MP3 yang diterima.", "Only MP3 files are accepted.",
+                 "يُقبل ملف MP3 فقط.")
+    raw = bytes(berkas.getbuffer())
+    if not raw:
+        return T("Berkas audio kosong.", "The audio file is empty.", "الملف الصوتي فارغ.")
+    if len(raw) > QORI_KUSTOM_BATAS:
+        return T("Audio qori maksimal 5 MB (batas server untuk lampiran bersama).",
+                 "Qari audio is limited to 5 MB (the server's shared-attachment cap).",
+                 "صوت القارئ محدود بـ 5 ميغابايت (حد المرفقات المشتركة في الخادم).")
+    slug = _slug_nama(nama)[:40].strip("_")
+    key = _qori_kustom_key(slug, nomor)
+    if not slug or len(key) > 220:
+        return T("Nama qori terlalu panjang.", "The qari name is too long.",
+                 "اسم القارئ طويل جدًا.")
+    if [l for l in qori_kustom_nama() if _slug_nama(l)[:40].strip("_") == slug
+            and str(l).strip().casefold() != nama.casefold()]:
+        # Slug sama = kunci Supabase sama = rekaman qori lain tertimpa diam-diam.
+        return T("Nama qori ini menghasilkan kunci yang sama dengan qori lain. "
+                 "Pakai nama yang berbeda.",
+                 "This qari name produces the same key as another qari. "
+                 "Use a different name.",
+                 "اسم القارئ ينتج مفتاحًا مطابقًا لقارئ آخر؛ استخدم اسمًا مختلفًا.")
+    _antre_autosave_bersama({
+        "rpc": "qori_shared_asset_save", "asset_key": key, "nama": nama[:255],
+        "mime": "audio/mpeg", "content_base64": base64.b64encode(raw).decode("ascii"),
+        "checksum": hashlib.sha256(raw).hexdigest(),
+    })
+    return ""
+
+
+def _qori_kustom_hapus(key):
+    _antre_autosave_bersama({"rpc": "qori_shared_asset_delete",
+                             "asset_key": str(key or "")})
 
 # ---------------------------------------------------------------------------
 # RONDE AN - SATU SUMBER AUDIO MUROTTAL YANG TETAP JALAN LINTAS HALAMAN
@@ -1256,7 +1653,7 @@ def _an_slot():
     d = _an_status()
     with st.sidebar.container(key="qori_slot_audio"):
         if d.get("jalan") and d.get("url"):
-            st.audio(d["url"], autoplay=True)
+            _qori_audio(d["url"], autoplay=True)
 
 
 def _an_tombol(url, qori, surah, key, label_putar, label_henti, petunjuk=True):
@@ -4172,9 +4569,9 @@ def _kumpulkan_pengaturan() -> dict:
     mirror = st.session_state.get("_tampilan_aktif", {}) or {}
     sebelumnya = st.session_state.get("data_tersimpan") or {}
     qori = st.session_state.get("set_suara")
-    if qori not in QORI_LIST:
+    if qori not in qori_opsi():
         qori = sebelumnya.get("qori")
-    if qori not in QORI_LIST:
+    if qori not in qori_opsi():
         qori = QORI_LIST[0]
     tema_aktif = next(
         (v for v in (st.session_state.get("tema_aplikasi"), mirror.get("tema"),
@@ -4226,10 +4623,10 @@ def _kumpulkan_pengaturan() -> dict:
 
 def qori_terpilih() -> str:
     pilihan = st.session_state.get("set_suara")
-    if pilihan in QORI_LIST:
+    if pilihan in qori_opsi():
         return pilihan
     pilihan = (st.session_state.get("data_tersimpan") or {}).get("qori")
-    return pilihan if pilihan in QORI_LIST else QORI_LIST[0]
+    return pilihan if pilihan in qori_opsi() else QORI_LIST[0]
 
 _CSS_TEMA = ""
 if tema == "Gelap":
@@ -7433,6 +7830,8 @@ def _jalankan_autosave_bersama(token: str, actions: list[dict]):
                     st.session_state.setdefault("_asset_supabase", {})[
                         str(action.get("asset_key") or "")] = (
                             f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}")
+                    st.session_state.setdefault("_aset_nama_supabase", {})[
+                        str(action.get("asset_key") or "")] = str(action.get("nama") or "")
                 except (ValueError, TypeError):
                     pass
         if rpc == "qori_shared_asset_delete":
@@ -8058,6 +8457,9 @@ def _muat_aset_global_supabase():
             if parsed and key:
                 data, mime = parsed
                 remote[key] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+                # RONDE CB: nama tampil qori tambahan ikut dibawa (0 SQL baru).
+                st.session_state.setdefault("_aset_nama_supabase", {})[key] = \
+                    str(row.get("nama") or "")
         st.session_state["_asset_shared_token"] = token
         _log_konten_supabase("qori_shared_assets_load", "ok", len(shared_rows))
     st.session_state["_asset_supabase"] = remote
@@ -8869,7 +9271,7 @@ def _tahap8_terapkan_settings(rows: list[dict]) -> bool:
     elif reset_categories:
         _terapkan_reset_terpilih_lokal(reset_categories)
     _tahap8_terapkan_pengaturan_widget(remote)
-    if st.session_state.get("set_suara") not in QORI_LIST:
+    if st.session_state.get("set_suara") not in qori_opsi():
         st.session_state["set_suara"] = QORI_LIST[0]
     try:
         target = int(st.session_state.get("set_target") or 30)
@@ -11244,8 +11646,15 @@ def render_login():
                     st.stop()
 
 
+# RONDE CB5: dipakai dari tingkat modul di dua galat tahap7/tahap8 di bawah,
+# jadi definisinya WAJIB mendahului pemakaian itu.
+def opsi_aman(teks: str) -> str:
+    return html.escape(str(teks))
+
+
 if "user_name" not in st.session_state:
     st.session_state.user_name = ""
+
 if "user_role" not in st.session_state:
     st.session_state.user_role = ""
 
@@ -11968,10 +12377,6 @@ def selesaikan_sesi():
     q.pop("gagal_simpan", None)
     q["finished"] = True
     st.rerun()
-
-
-def opsi_aman(teks: str) -> str:
-    return html.escape(str(teks))
 
 
 # --- RONDE AH: MENU KOLOM TABEL + JUDUL KOLOM IKUT SETELAN BAHASA ---
@@ -13087,6 +13492,21 @@ st.markdown(
     "border:2px solid var(--chip-ring);box-shadow:0 2px 8px #163c7020;background:linear-gradient(135deg,"
     "#5aa9f5,#0b4fa8);color:#fff;font-size:12px;font-weight:800;display:inline-flex;"
     "align-items:center;justify-content:center;overflow:hidden;}"
+    ".online-ava{position:relative;display:inline-flex;flex:none;}"
+    ".online-dot{position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;"
+    "border-radius:50%;box-sizing:content-box;flex:none;"
+    "border:2px solid var(--chip-bg);}"
+    ".online-dot.hidup{background:#22c55e !important;"
+    "box-shadow:0 0 0 1px #22c55e66,0 0 9px #22c55e99;}"
+    ".online-dot.mati{background:#ef4444 !important;"
+    "box-shadow:0 0 0 1px #ef444466,0 0 7px #ef444480;}"
+    "[data-testid='stPopoverBody'] .online-dot.hidup,"
+    "[data-baseweb='popover'] .online-dot.hidup{background:#22c55e !important;}"
+    "[data-testid='stPopoverBody'] .online-dot.mati,"
+    "[data-baseweb='popover'] .online-dot.mati{background:#ef4444 !important;}"
+    ".online-segar{font-size:10.5px;font-weight:700;color:var(--chip-meta);"
+    "margin:-2px 0 8px;}"
+    ".online-segar.basi{color:#f59e0b;}"
     ".online-meta{font-size:10.5px;color:var(--chip-meta);margin-top:2px;}"
     ".notif-title{font-size:15px;font-weight:800;color:var(--heading-color);margin:2px 0 8px;background:var(--head-bg);padding:var(--head-pad);border-radius:var(--head-radius);}"
     ".notif-item{display:flex;gap:8px;padding:7px 9px;border-radius:10px;font-size:12.5px;"
@@ -13178,6 +13598,27 @@ st.markdown(
 # Ulangi tema setelah CSS paksa agar mode Gelap benar-benar menang.
 if _CSS_TEMA:
     st.markdown(arab_css(_CSS_TEMA), unsafe_allow_html=True)
+# RONDE CE: khusus akun Pengelola. Dropdown "pilih kolom" dan kotak "Type to search"
+# punya Streamlit dirender dengan tema TERANG (config.toml base="light") dan dropdownnya
+# keluar lewat portal di luar [data-testid="stApp"], sementara aturan global mode Gelap
+# (h1..span,label -> var(--text-color) = #FAFAFA) tidak bersyaratkan stApp jadi tetap
+# menimpa isinya -> tulisan putih di atas wadah terang, tidak terbaca. Ditulis SETELAH
+# blok tema supaya menang kaskade; selector label/span lebih spesifik dari aturan global.
+# "label span:not([aria-hidden])" sengaja menyisakan kotak centang (span aria-hidden)
+# agar tanda centang putih di kotak biru tidak ikut berubah.
+if aku_pengelola():
+    st.markdown(
+        "<style>"
+        "[data-testid='stDataFrameColumnVisibilityMenu'] label,"
+        "[data-testid='stDataFrameColumnVisibilityMenu'] label span:not([aria-hidden]){"
+        "color:#0E1726 !important;}"
+        ".gdg-search-bar label{color:#0E1726 !important;}"
+        ".gdg-search-bar input[data-testid='search-input']{color:#0E1726 !important;}"
+        ".gdg-search-bar input[data-testid='search-input']::placeholder{"
+        "color:#5A6577 !important;}"
+        "</style>",
+        unsafe_allow_html=True,
+    )
 if notif_belum:
     lencana = angka_arab(str(notif_belum) if notif_belum < 10 else "9+")
     st.markdown(
@@ -13190,6 +13631,54 @@ if notif_belum:
         "</style>",
         unsafe_allow_html=True,
     )
+
+@st.fragment(run_every=ONLINE_JEDA_JANTUNG_DETIK)
+def _jantung_online():
+    """RONDE CC: heartbeat tab-hidup; identitas sesi dibaca dari session_state.
+
+    Diam = Offline. Fragment ini TIDAK menggambar apa pun: dipanggil di dalam
+    st.empty() supaya tidak menambah baris ke halaman.
+    """
+    siapa = st.session_state.get("_online_siapa")
+    if not isinstance(siapa, (tuple, list)) or not any(str(x or "") for x in siapa):
+        return
+    u_, n_, r_ = (list(siapa) + ["", "", ""])[:3]
+    try:
+        update_online(str(u_ or ""), str(n_ or ""), str(r_ or ""),
+                      str(st.session_state.get("menu") or ""))
+    except Exception:
+        pass
+
+
+@st.fragment(run_every=ONLINE_JEDA_PANEL_DETIK)
+def _panel_online_uji():
+    """RONDE CC: isi popover 👥 disegar sendiri tiap 10 detik selama tab masih
+    terbuka, tanpa menjalankan ulang seluruh skrip. Tanpa fragment ini angka
+    "Sedang Online" basi sampai pengguna mengklik sesuatu."""
+    siapa = st.session_state.get("_panel_online_siapa")
+    if not isinstance(siapa, (tuple, list)):
+        siapa = ("", "")
+    siapa = (list(siapa) + ["", ""])[:2]
+    # RONDE CD: membuka panel = berdetak. Fragment jantung utama bisa tertahan
+    # (tab di latar belakang, jeda gagal 15 detik, atau registry baru kosong
+    # sehabis server restart). Selama panel ini digambar, kehadiran sesi ini
+    # dicatat lagi, jadi "saya" segar di registry DAN di Supabase (throttle
+    # 10 detik yang lama tetap membatasi jumlah RPC-nya).
+    _siapa_cd = st.session_state.get("_online_siapa")
+    if isinstance(_siapa_cd, (tuple, list)) and any(str(x or "") for x in _siapa_cd):
+        _cu, _cn, _cr = (list(_siapa_cd) + ["", "", ""])[:3]
+        try:
+            update_online(str(_cu or ""), str(_cn or ""), str(_cr or ""),
+                          str(st.session_state.get("menu") or ""))
+        except Exception:
+            pass
+    try:
+        render_panel_online(str(siapa[0] or ""), str(siapa[1] or ""))
+    except Exception:
+        st.caption(T("Daftar online belum bisa dimuat ulang.",
+                     "The online list could not be refreshed.",
+                     "تعذّر تحديث قائمة."))
+
 
 def _bulat_online(angka: int, ada_orang_lain: bool, nama_saya: str,
                   username_saya: str):
@@ -13222,7 +13711,8 @@ def _bulat_online(angka: int, ada_orang_lain: bool, nama_saya: str,
             unsafe_allow_html=True,
         )
         with st.popover("👥"):
-            render_panel_online(nama_saya, username_saya)
+            st.session_state["_panel_online_siapa"] = (nama_saya, username_saya)
+            _panel_online_uji()
 
 
 menu = st.session_state.menu
@@ -13230,7 +13720,8 @@ menu = st.session_state.menu
 # Presence OTOMATIS: login, pindah menu, klik, dan refresh memperbarui cap waktu
 # sesi di registry proses DAN di Supabase (qori_online_touch_save). Logout
 # memanggil qori_online_leave_save; sesi yang diam lebih dari ONLINE_TTL_DETIK
-# (5 menit) hilang sendiri di kedua tingkat. Tidak ada tombol: cukup masuk.
+# (RONDE CC: 30 detik) hilang sendiri di kedua tingkat. Tidak ada tombol: cukup
+# masuk, dan fragment _jantung_online() yang membuat cap waktunya tetap segar.
 # Kunci presence HARUS bentuk normalisasi (huruf kecil + satu spasi): profil di
 # Supabase sudah tersimpan seperti itu, jadi "Miftahul Jannah" dan
 # "miftahul jannah" tidak pernah dianggap dua orang.
@@ -13238,12 +13729,26 @@ online_username = " ".join(str(st.session_state.get("user_username") or "").lowe
 if not online_username:
     online_username = " ".join(str(nama_tampil or "").lower().split())
 update_online(online_username, nama_tampil, peran_tampil, menu)
+# RONDE CC: presence selama ini hanya berdetak saat pengguna BERINTERAKSI, jadi
+# tab yang dibiarkan terbuka tampak Offline dan tab yang sudah ditutup masih
+# tampak Online sampai 5 menit. Fragment di bawah berdetak sendiri tiap 10 detik
+# selama tab-nya masih hidup dan berhenti dengan sendirinya begitu tab ditutup
+# atau jaringan putus -> Offline dalam <= 30 detik.
+st.session_state["_online_siapa"] = (online_username, str(nama_tampil or ""),
+                                     str(peran_tampil or ""))
+_jantung_kotak = st.empty()
+with _jantung_kotak:
+    _jantung_online()
 # RONDE T: yang dihitung dan dibaca hanya Pengelola 1 (Kendar Sultoni).
 # update_online() di atas tetap dipanggil untuk SEMUA akun, sehingga siswa
 # dan Pengelola 2-7 tercatat di Supabase tanpa pernah melihat daftarnya.
 boleh_pantau_online = aku_super_admin()
-online_daftar = _daftar_online(nama_tampil, online_username) \
-    if boleh_pantau_online else []
+# RONDE CC: lencana 👥 memakai daftar JUJUR (_daftar_hadir): heartbeat <= 30
+# detik dan satu akun Online per perangkat. _daftar_online() yang mentah tetap
+# dipakai §AP (_pengelola_sedang_edit) supaya perilaku itu tidak berubah.
+online_hadir = _daftar_hadir(nama_tampil, online_username) \
+    if boleh_pantau_online else {"online": [], "offline": []}
+online_daftar = online_hadir["online"]
 online_angka = len(online_daftar)
 online_lain = sum(1 for r in online_daftar if not r.get("saya"))
 
@@ -32265,7 +32770,7 @@ def _ujian_render_soal(u):
 
     if soal["tipe"] == "audio":
         if soal.get("audio_url"):
-            st.audio(soal["audio_url"], format="audio/mpeg")
+            _qori_audio(soal["audio_url"], format="audio/mpeg")
             st.caption(T("Dengarkan potongan audio surah berikut.",
                          "Listen to the surah audio clip.",
                          "استمع إلى مقطع صوتي من السورة."))
@@ -35286,7 +35791,7 @@ def _kartu_materi(mat, status, selesai):
             surah = mat.get("surah")
             if surah:
                 nama_qori, url = audio_qori(qori_terpilih(), int(surah))
-                st.audio(url, autoplay=True)
+                _qori_audio(url, autoplay=True)
                 st.caption("🎧 " + nama_qori + " · " + T(
                     "Sesuai Pengaturan > Suara Qori",
                     "From Settings > Qori Voice",
@@ -37033,7 +37538,7 @@ def page_pengaturan():
             st.session_state[k] = simpan_cfg.get(k, v)
     if "set_jam_input" not in st.session_state and "set_jam_input" in simpan_cfg:
         st.session_state["set_jam_input"] = simpan_cfg["set_jam_input"]
-    if st.session_state.get("set_suara") not in QORI_LIST:
+    if st.session_state.get("set_suara") not in qori_opsi():
         st.session_state["set_suara"] = qori_terpilih()
 
     with st.expander(T("👤 A. Profil Saya", "👤 A. My Profile", "👤 أ. ملفي الشخصي"),
@@ -37171,7 +37676,7 @@ def page_pengaturan():
             st.selectbox(T("Pilih Suara Qori Laki-laki - Pembaca Al-Qur'an Dunia",
                            "Choose Male Qori Voice - World Qur'an Reciters",
                            "اختر صوت قارئ - قرّاء القرآن العالميون"),
-                         QORI_LIST, key="set_suara", on_change=autosave_supabase)
+                         qori_opsi(), key="set_suara", on_change=autosave_supabase)
             st.selectbox(T("Kecepatan Baca", "Reading Speed", "سرعة القراءة"),
                          ["Lambat (0.75x)", "Normal (1x)", "Cepat (1.25x)"], key="set_kecepatan",
                          on_change=autosave_supabase)
@@ -37194,7 +37699,87 @@ def page_pengaturan():
         if st.button(T("▶️ Tes Suara Qori - Putar Al-Fatihah",
                        "▶️ Test Qori Voice - Play Al-Fatihah",
                        "▶️ اختبار صوت القارئ - تشغيل الفاتحة")):
-            st.audio(url_tes)
+            _qori_audio(url_tes)
+
+        # --- RONDE CB: Tambah Qori Sendiri (satu MP3 per surah, Admin saja) ---
+        st.markdown("---")
+        if st.session_state.get("user_role") != "Pengelola":
+            st.caption(T("➕ Qori tambahan diunggah oleh Admin. Suara qori pilihanmu tetap "
+                         "berfungsi seperti biasa.",
+                         "➕ Extra qaris are uploaded by the Admin. Your selected qari voice "
+                         "keeps working as usual.",
+                         "➔ يرفع المشرف القراء الإضافيين، ويظل صوت القارئ المختار يعمل."))
+        else:
+            st.markdown("➕ **" + T("Tambah Qori Sendiri", "Add Your Own Qori",
+                                    "أضف قارئًا خاصًا") + "**")
+            st.caption(T("Satu berkas MP3 untuk satu surah (maks 5 MB). Qori ini langsung "
+                         "masuk ke daftar \"Pilih Suara Qori\" dan diputar untuk surah yang "
+                         "diunggah; surah lain memakai qori bawaan. Tersimpan di server "
+                         "sehingga terlihat dari HP juga.",
+                         "One MP3 per surah (max 5 MB). It joins the \"Choose Male Qori "
+                         "Voice\" list and plays for the surah you uploaded; other surahs "
+                         "still use a built-in qari. Stored on the server, so it is visible "
+                         "on your phone too.",
+                         "ملف MP3 واحد لكل سورة (بحد ٥ ميغابايت). ينضم إلى قائمة اختيار القارئ "
+                         "ويُشغَّل للسورة المرفوعة؛ السور الأخرى تستخدم القارئ الأصلي."))
+            kol_cb1, kol_cb2 = st.columns(2)
+            with kol_cb1:
+                nama_cb = st.text_input(
+                    T("Nama Qori Baru", "New Qari Name", "اسم القارئ الجديد"),
+                    placeholder=T("Contoh: Salah Musally", "Example: Salah Musally",
+                                  "مثال: صلاح مسلي"),
+                    key="cb_qori_nama")
+            with kol_cb2:
+                surah_cb = st.selectbox(
+                    T("Surah untuk Rekaman Ini", "Surah for This Recording",
+                      "السورة لهذا التسجيل"),
+                    list(range(1, 115)), index=0, key="cb_qori_surah",
+                    format_func=lambda n: (
+                        f"{n}. {SURAH_INFO[n][0]}" if n in SURAH_INFO
+                        else T("Surah %d" % n, "Surah %d" % n, "سورة %d" % n)))
+            berkas_cb = st.file_uploader(
+                T("Upload Audio MP3 Qori", "Upload Qari Audio (MP3)", "رفع صوت القارئ (MP3)"),
+                type=["mp3"], key="cb_qori_berkas")
+            if st.button("⬆️ " + T("Upload Qori", "Upload Qari", "رفع القارئ"),
+                         key="cb_qori_unggah",
+                         disabled=not str(nama_cb or "").strip() or berkas_cb is None):
+                galat_cb = _qori_kustom_simpan(nama_cb, surah_cb, berkas_cb)
+                if galat_cb:
+                    st.error(galat_cb)
+                else:
+                    autosave_supabase()
+                    st.success(T("Qori \"%s\" ditambahkan untuk Surah %d."
+                                 % (str(nama_cb).strip(), int(surah_cb)),
+                                 "Qari \"%s\" added for Surah %d."
+                                 % (str(nama_cb).strip(), int(surah_cb)),
+                                 "أُضيف القارئ \"%s\" للسورة %d."
+                                 % (str(nama_cb).strip(), int(surah_cb))))
+                    st.rerun()
+            st.markdown("**" + T("Daftar Qori Tambahan", "Added Qaris",
+                                 "القراء المضافون") + "**")
+            daftar_cb = qori_kustom_peta()
+            if not daftar_cb:
+                st.info(T("Belum ada qori tambahan.", "No extra qari yet.",
+                          "لا يوجد قارئ إضافي بعد."))
+            for label_cb in sorted(daftar_cb):
+                for nomor_cb in sorted(daftar_cb[label_cb]):
+                    key_cb = daftar_cb[label_cb][nomor_cb]
+                    isi_cb = _aset_data(key_cb)
+                    ukuran_cb = (len(isi_cb[0]) // 1024) if isi_cb else 0
+                    kol_cb3, kol_cb4 = st.columns([5, 1])
+                    with kol_cb3:
+                        st.write("🎧 %s - Surah %d%s" % (
+                            label_cb, nomor_cb,
+                            (" (%d KB)" % ukuran_cb) if ukuran_cb else ""))
+                    with kol_cb4:
+                        if st.button("🗑️ " + T("Hapus", "Delete", "حذف"),
+                                     key="cb_qori_hapus_%s_%d" % (label_cb, nomor_cb),
+                                     use_container_width=True):
+                            _qori_kustom_hapus(key_cb)
+                            autosave_supabase()
+                            # Pilihan yatim dibersihkan clamp qori di awal
+                            # page_pengaturan; menulisnya di sini menabrak widget hidup.
+                            st.rerun()
 
     with st.expander(T("🔔 D. Notifikasi & Pengingat", "🔔 D. Notifications & Reminders",
                        "🔔 د. الإشعارات والتذكيرات")):
@@ -38677,7 +39262,7 @@ def page_ai_assistant():
                                     "Play the answer in the selected Qori's voice",
                                     "شغّل الإجابة بصوت القارئ المختار")):
                     if m.get("audio"):
-                        st.audio(m["audio"], format="audio/mpeg", autoplay=True)
+                        _qori_audio(m["audio"], format="audio/mpeg", autoplay=True)
                         st.caption(("🎧 " + m.get("audio_nama", "")).strip(" ·"))
                     else:
                         teks = _bersihkan_tts(m["isi"])
@@ -38730,7 +39315,7 @@ def page_ai_assistant():
                 if m["peran"] == "assistant":
                     if m.get("audio"):
                         putar = st.session_state.get("ai_autoplay_id") == m["id"]
-                        st.audio(m["audio"], format="audio/mpeg", autoplay=putar)
+                        _qori_audio(m["audio"], format="audio/mpeg", autoplay=putar)
                         if putar:
                             st.session_state.ai_autoplay_id = ""
                         st.caption("🎧 " + m.get("audio_nama", ""))
